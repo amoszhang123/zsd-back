@@ -231,6 +231,22 @@ def import_contract(payload: ContractImport, db: Session = Depends(get_db)):
     for order_id in order_ids:
         db.add_all(_build_steps(order_id))
 
+    audit.record(
+        db, action="import", module="contracts",
+        target_id=contract.id, target_label=f"合同 {contract.purchase_no}",
+        summary=f"导入合同：{contract.party_a}，{len(order_ids)} 张工单"
+                + (f"（{contract.source_file}）" if contract.source_file else ""),
+        snapshot=[
+            {"label": "合同号", "value": contract.id},
+            {"label": "采购单号", "value": contract.purchase_no},
+            {"label": "甲方", "value": contract.party_a or ""},
+            {"label": "合同总额", "value": f"{contract.total_amount or 0:g}"},
+            {"label": "签订日期", "value": str(contract.signed_at or "")},
+            {"label": "工单数", "value": str(len(order_ids))},
+            {"label": "工单号", "value": "、".join(order_ids[:20]) + ("…" if len(order_ids) > 20 else "")},
+            {"label": "来源文件", "value": contract.source_file or ""},
+        ],
+    )
     db.commit()
     db.refresh(contract)
     return _to_detail(db, contract)
@@ -342,6 +358,7 @@ def update_contract_amount(
     if not contract:
         raise HTTPException(404, f"合同不存在: {contract_id}")
 
+    old_amount = contract.total_amount
     if req.reset:
         contract.total_amount = round(sum(i.amount for i in contract.items), 2)
         contract.amount_manual = False
@@ -351,6 +368,16 @@ def update_contract_amount(
         contract.total_amount = round(req.total_amount, 2)
         contract.amount_manual = True
 
+    if float(old_amount or 0) != float(contract.total_amount or 0):
+        audit.record(
+            db, action="update", module="contracts",
+            target_id=contract.id, target_label=f"合同 {contract.purchase_no}",
+            summary="修改合同总金额" + ("（按明细重算）" if req.reset else ""),
+            changes=[{
+                "field": "total_amount", "label": "合同总额",
+                "before": f"{old_amount or 0:g}", "after": f"{contract.total_amount or 0:g}",
+            }],
+        )
     db.commit()
     db.refresh(contract)
     return _to_detail(db, contract, _locked_item_ids(db, contract))
@@ -405,6 +432,12 @@ def update_contract_status(
             )
 
     contract.status = target
+    audit.record(
+        db, action="update", module="contracts",
+        target_id=contract.id, target_label=f"合同 {contract.purchase_no}",
+        summary=f"合同状态：{current} → {target}",
+        changes=[{"field": "status", "label": "合同状态", "before": current, "after": target}],
+    )
     db.commit()
     db.refresh(contract)
     return _to_detail(db, contract, _locked_item_ids(db, contract))

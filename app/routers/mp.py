@@ -36,6 +36,8 @@ from app.models.order import (
 )
 from app.models.production import (
     POSITION_ADMIN,
+    POSITION_SUPER_ADMIN,
+    ADMIN_POSITIONS,
     POSITION_OPERATOR,
     POSITION_PROGRAMMER,
     POSITION_QC,
@@ -988,7 +990,7 @@ def _require_operator(emp: Employee) -> None:
     """
     if emp.is_test:
         return
-    if emp.position not in (POSITION_OPERATOR, POSITION_ADMIN):
+    if emp.position not in (POSITION_OPERATOR, *ADMIN_POSITIONS):
         raise HTTPException(
             403,
             f"只有「{POSITION_OPERATOR}」或「{POSITION_ADMIN}」岗位可以操作开工单，"
@@ -1181,7 +1183,7 @@ def list_my_work_orders(
     query = db.query(WorkOrder).options(joinedload(WorkOrder.items))
 
     is_demo = emp.is_test
-    can_view_all = is_demo or emp.position == POSITION_ADMIN
+    can_view_all = is_demo or emp.position in ADMIN_POSITIONS
     if not can_view_all:
         scope = "mine"
     elif scope not in ("mine", "all"):
@@ -1255,7 +1257,7 @@ def get_my_work_order(
         raise HTTPException(404, f"工单不存在: #{work_order_id}")
     if emp.id in [link.employee_id for link in work_order.employees]:
         return _work_order_detail(db, work_order)
-    if emp.position == POSITION_ADMIN or emp.is_test:
+    if emp.position in ADMIN_POSITIONS or emp.is_test:
         # 管理员 / 演示账号可只读查看任意工单，动作开关由 readonly 关掉
         return _work_order_detail(db, work_order, readonly=True)
     raise HTTPException(403, f"工单 {_wo_label(work_order)} 不在你名下，无权操作")
@@ -1302,7 +1304,7 @@ def quick_scan(req: MpScanRequest, user=Depends(_get_mp_user), db: Session = Dep
     """
     emp = _current_employee(user, db)
     if emp.position not in (
-        POSITION_OPERATOR, POSITION_PROGRAMMER, POSITION_QC, POSITION_ADMIN
+        POSITION_OPERATOR, POSITION_PROGRAMMER, POSITION_QC, *ADMIN_POSITIONS
     ):
         raise HTTPException(403, f"「{emp.position}」岗位不支持快捷扫码")
 
@@ -1352,14 +1354,14 @@ def quick_scan(req: MpScanRequest, user=Depends(_get_mp_user), db: Session = Dep
         out.action = "order_detail"
         return out
 
-    if emp.position in (POSITION_OPERATOR, POSITION_ADMIN):
+    if emp.position in (POSITION_OPERATOR, *ADMIN_POSITIONS):
         # 操作工与管理员共用同一条开工链路：能开工就加进本人未完工开工单
         # （没有就新建一张），工时与参与度都记在扫码人自己头上。
         # 加不进去时管理员仍跳订单详情（还能看一眼这张单），操作工只弹提示。
         err = _order_add_error(db, order)
         if err:
             out.message = err
-            if emp.position == POSITION_ADMIN:
+            if emp.position in ADMIN_POSITIONS:
                 out.action = "order_detail"
             return out
         work_order, is_new = _get_or_create_open_work_order(db, emp)
@@ -1368,7 +1370,7 @@ def quick_scan(req: MpScanRequest, user=Depends(_get_mp_user), db: Session = Dep
         err = _work_order_add_error(db, work_order, order)
         if err:
             out.message = err
-            if emp.position == POSITION_ADMIN:
+            if emp.position in ADMIN_POSITIONS:
                 out.action = "order_detail"
             return out
         db.add(WorkOrderItem(work_order_id=work_order.id, order_id=order.id))
@@ -1816,7 +1818,7 @@ def _require_programmer(emp: Employee) -> None:
     """
     if emp.is_test:
         return
-    if emp.position not in (POSITION_PROGRAMMER, POSITION_ADMIN):
+    if emp.position not in (POSITION_PROGRAMMER, *ADMIN_POSITIONS):
         raise HTTPException(
             403,
             f"只有「{POSITION_PROGRAMMER}」或「{POSITION_ADMIN}」岗位可以填写程序时间，"
@@ -1893,7 +1895,7 @@ MY_ORDER_STATS = [
 ]
 
 # 能进「我的订单」的三个岗位。操作工不在其中 —— 他看「我的工单」。
-MY_ORDER_POSITIONS = (POSITION_ADMIN, POSITION_PROGRAMMER, POSITION_QC)
+MY_ORDER_POSITIONS = (*ADMIN_POSITIONS, POSITION_PROGRAMMER, POSITION_QC)
 
 
 def _can_open_my_orders(emp: Employee) -> bool:
@@ -1953,7 +1955,7 @@ def _my_order_ids(
 
     操作工不开放，调用方先用 _can_open_my_orders 拦掉，这里兜底抛 403。
     """
-    if emp.position == POSITION_ADMIN or emp.is_test:
+    if emp.position in ADMIN_POSITIONS or emp.is_test:
         # 测试账号按管理员口径看全厂：演示库里就十几张单，审核员要能一次看全
         # 各个阶段的样例单，而不是只有他"参与过"的那几张
         return [row[0] for row in db.query(Order.id).all()]
@@ -2018,7 +2020,7 @@ def _order_accessible(db: Session, order_id: str, emp: Employee) -> bool:
     回看，编程编完、已经开工的单同理 —— 否则从扫码或聊天里点进来就 403，
     人会以为系统坏了。
     """
-    if emp.position == POSITION_ADMIN or emp.is_test:
+    if emp.position in ADMIN_POSITIONS or emp.is_test:
         return True
     if emp.position == POSITION_PROGRAMMER:
         pending = db.query(Order.id).filter(
@@ -2123,7 +2125,7 @@ def _order_detail(db: Session, order: Order, emp: Employee) -> MpOrderDetailOut:
         estimated_hours=order.estimated_hours,
         # 绿色编辑按钮只给编程岗与管理员，否则质检员会看到一个点了就 403 的按钮
         can_edit=_can_edit_program(order)
-        and (emp.position in (POSITION_PROGRAMMER, POSITION_ADMIN) or emp.is_test),
+        and (emp.position in (POSITION_PROGRAMMER, *ADMIN_POSITIONS) or emp.is_test),
         can_judge=is_qc and qc_pending_qty > 0,
         qc_stage=qc_stage,
         qc_stage_label=STAGE_LABELS.get(qc_stage, ""),
@@ -2163,7 +2165,7 @@ def my_order_badge(user=Depends(_get_mp_user), db: Session = Depends(get_db)):
     emp = _current_employee(user, db)
     if not _can_open_my_orders(emp):
         return MpMyOrderBadgeOut(can_open=False)
-    if emp.position == POSITION_ADMIN or emp.is_test:
+    if emp.position in ADMIN_POSITIONS or emp.is_test:
         return MpMyOrderBadgeOut(can_open=True)
 
     if emp.position == POSITION_PROGRAMMER:
@@ -2208,10 +2210,10 @@ def my_orders(user=Depends(_get_mp_user), db: Session = Depends(get_db)):
     全部岗位都只保留**当前有效合同**（状态=正常）下的订单，见下面的 blocked 过滤。
     """
     emp = _current_employee(user, db)
-    factory_wide = emp.position == POSITION_ADMIN or emp.is_test
+    factory_wide = emp.position in ADMIN_POSITIONS or emp.is_test
     # 管理员也算编程视角：不给 program_state 的话，界面上看不出哪张待编程。
     is_programmer = (
-        emp.position in (POSITION_PROGRAMMER, POSITION_ADMIN) or emp.is_test
+        emp.position in (POSITION_PROGRAMMER, *ADMIN_POSITIONS) or emp.is_test
     )
     is_qc = emp.position == POSITION_QC or emp.is_test
     # 待检标注给质检岗和全厂口径（管理员要知道哪张在等检），
@@ -2410,7 +2412,7 @@ def _require_admin(user, db: Session, feature: str = "报价管理") -> Employee
     这里只负责把门。feature 只用于把报错文案说对，别让人以为是权限配错了。
     """
     emp = _current_employee(user, db)
-    if emp.position != POSITION_ADMIN:
+    if emp.position not in ADMIN_POSITIONS:
         raise HTTPException(
             403,
             f"只有「{POSITION_ADMIN}」岗位可以访问{feature}，"

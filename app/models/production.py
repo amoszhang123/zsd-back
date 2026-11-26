@@ -23,6 +23,15 @@ POSITION_OPERATOR = "操作工"
 POSITION_PROGRAMMER = "编程"
 POSITION_QC = "质检"
 POSITION_ADMIN = "管理员"
+# 超级管理员：继承管理员的全部数据权限，另外多一项「操作记录」（审计日志）的查看权。
+# 之所以单列一个岗位而不是给管理员加个布尔标记：权限是按「工种」配置的，
+# 用布尔标记会让权限矩阵多一个维度，而且 web 账号绑定的是工种，天然就能区分。
+POSITION_SUPER_ADMIN = "超级管理员"
+
+# 「管理员级」岗位。凡是要判断「这个职位能不能看全厂数据 / 操作开工单」的地方，
+# 都应该用这个元组而不是单独比 POSITION_ADMIN —— 否则新增一个更高权限的岗位时，
+# 得把散落在各处的 15 个判断挨个找一遍，漏一个就是权限错配。
+ADMIN_POSITIONS = (POSITION_ADMIN, POSITION_SUPER_ADMIN)
 
 
 class Employee(TenantScoped, Base):

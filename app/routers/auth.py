@@ -225,6 +225,19 @@ def require_admin(user: dict = Depends(get_current_user)):
     return user
 
 
+def require_super_admin(user: dict = Depends(get_current_user)):
+    """超管门禁：操作记录（审计日志）只给「超级管理员」岗位。
+
+    管理员工种虽然全模块可见，但**不含审计** —— 谁能改数据、谁就能掩盖痕迹，
+    让管理员看完整账本等于让被审计的人自己审自己。
+    """
+    from app.models.production import POSITION_SUPER_ADMIN
+
+    if user.get("position") != POSITION_SUPER_ADMIN:
+        raise HTTPException(403, "只有超级管理员可以查看操作记录")
+    return user
+
+
 def _issue_session(username: str, user: dict) -> LoginResponse:
     """签发一个 24 小时的 web 会话。账号密码登录与扫码登录共用，避免两处各写一份。
 

@@ -5,7 +5,12 @@ from sqlalchemy.orm import Session
 from app import audit
 from app.database import get_db
 from app.models.permission import PositionModulePermission
-from app.models.production import POSITION_ADMIN, Employee
+from app.models.production import (
+    ADMIN_POSITIONS,
+    POSITION_ADMIN,
+    POSITION_SUPER_ADMIN,
+    Employee,
+)
 from app.routers.auth import get_current_user, require_admin
 from app.schemas.permission import (
     MyPermissionsResponse,
@@ -19,6 +24,19 @@ router = APIRouter(prefix="/api/permissions", tags=["permissions"])
 # 权限管理页自身只对「管理员」工种开放：读写配置的接口要求 web admin，而 web admin
 # 账号绑定的工种就是管理员（恒全可见），其它工种给了也只会得到一个 403 的空菜单项
 SELF_MODULE_KEY = "permissions"
+
+# 「操作记录」= 审计日志，超管专属。它既不出现在工种权限矩阵里（不能配给别人），
+# 也不被管理员的「全可见」自动包含。
+AUDIT_MODULE_KEY = "audit"
+
+# 可配置模块全集（与前端 config/modules.js 对齐）。后端并不认识前端注册表，
+# 这份清单只在「管理员该看到哪些模块」这一处用到，新增模块时要同步。
+ALL_CONFIGURABLE_MODULES = [
+    "orders", "contracts", "quotes", "shipping",
+    "program", "production", "quality1", "surface", "quality2",
+    "costs", "cashflow", "revenue", "inventory", "bank",
+    "materials", "machines", "employees", "attendance", "permissions",
+]
 
 # 工种从没被配置过时的预置可见范围，与改造前车间实际在用的页面保持一致。
 # 表里没列到的新工种默认什么都看不到，由管理员在权限管理页逐个放开。
@@ -42,7 +60,8 @@ def _known_positions(db: Session) -> list[str]:
     configured = {
         p for (p,) in db.query(PositionModulePermission.position).distinct().all() if p
     }
-    positions = (from_employees | configured | set(PRESET_POSITIONS)) - {POSITION_ADMIN}
+    # 管理员与超管都不参与配置：前者恒全可见（除审计），后者恒全集
+    positions = (from_employees | configured | set(PRESET_POSITIONS)) - set(ADMIN_POSITIONS)
     # 预置工种按固定顺序排在前面（操作工 → 质检 → 编程），其余按名称兜底排序。
     # 直接 sorted 中文是按 unicode 码位排，页签顺序会看着莫名其妙。
     preset = [p for p in PRESET_POSITIONS if p in positions]
@@ -56,9 +75,15 @@ def _employee_counts(db: Session) -> dict[str, int]:
 
 def _load(db: Session, position: str) -> tuple[bool, list[str]]:
     """返回 (是否全部可见, 可见模块 key 列表)。"""
-    if position == POSITION_ADMIN:
-        # 管理员工种恒全可见，不读配置 —— 否则管理员可能被配得进不了管理页
+    if position == POSITION_SUPER_ADMIN:
+        # 超管：真正全集，包含「操作记录」（审计日志）
         return True, []
+    if position == POSITION_ADMIN:
+        # 管理员工种不读配置（否则可能被配得进不了管理页），但**不含操作记录**：
+        # 审计日志是超管专属，管理员连菜单都不该看到。
+        # 这里返回 False + 显式列表，而不是 True —— True 会被前端展开成注册表全集，
+        # 里面就有 audit。前端也知道 audit 属于 superOnly，两边口径一致。
+        return False, [k for k in ALL_CONFIGURABLE_MODULES if k != AUDIT_MODULE_KEY]
 
     rows = (
         db.query(PositionModulePermission)
@@ -107,8 +132,8 @@ def update_position_modules(
     user: dict = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    if position == POSITION_ADMIN:
-        raise HTTPException(400, "管理员工种恒全可见，无需配置")
+    if position in ADMIN_POSITIONS:
+        raise HTTPException(400, f"「{position}」权限固定，无需配置")
     if position not in _known_positions(db):
         raise HTTPException(404, "工种不存在")
 

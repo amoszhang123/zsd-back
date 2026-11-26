@@ -149,6 +149,9 @@ def list_machines(
     )
 
 
+_MACHINE_LABELS = {"name": "名称", "model": "型号", "active": "启用"}
+
+
 @router.post("", response_model=MachineOut)
 def create_machine(req: MachineCreate, db: Session = Depends(get_db)):
     """建档。编号自动生成，重名允许（不同车间可能都叫「加工中心 1」）。"""
@@ -168,6 +171,7 @@ def create_machine(req: MachineCreate, db: Session = Depends(get_db)):
             target_id=machine.id, target_label=f"机台 {machine.name}（{machine.id}）",
             summary=f"新增机台：{machine.name}"
                     + (f"（{machine.model}）" if machine.model else ""),
+            snapshot=audit.snapshot_of(machine, _MACHINE_LABELS),
         )
         try:
             db.commit()

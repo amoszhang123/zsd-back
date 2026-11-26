@@ -256,6 +256,12 @@ def start_work(req: StartWorkRequest, db: Session = Depends(get_db)):
         target_id=str(work_order.id), target_label=f"开工单 {work_order.code}",
         summary=f"开工：{len(employee_ids)} 名员工、{len(order_ids)} 个订单（{', '.join(order_ids[:3])}"
                 + ("…" if len(order_ids) > 3 else "") + "）",
+        snapshot=[
+            {"label": "开工单号", "value": work_order.code or ""},
+            {"label": "员工", "value": "、".join(employee_ids)},
+            {"label": "订单", "value": "、".join(order_ids)},
+            {"label": "机台分配", "value": "、".join(f"{k}={v}" for k, v in machine_map.items()) or "无"},
+        ],
     )
 
     db.commit()

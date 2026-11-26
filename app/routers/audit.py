@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from app.audit import parse_changes
+from app.audit import parse_changes, parse_snapshot
 from app.database import get_db, scoped
 from app.models.audit import AuditLog
 from app.models.production import Employee
@@ -65,6 +65,7 @@ def _out(row: AuditLog) -> AuditLogOut:
         target_label=row.target_label or "",
         summary=row.summary or "",
         changes=parse_changes(row.changes or ""),
+        snapshot=parse_snapshot(row.snapshot or ""),
         ip=row.ip or "",
     )
 

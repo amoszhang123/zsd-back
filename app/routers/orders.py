@@ -401,6 +401,15 @@ def batch_confirm(req: BatchConfirmRequest, db: Session = Depends(get_db)):
         steps[target].status = "processing"
         confirmed.append(order_id)
 
+    if confirmed:
+        audit.record(
+            db, action="approve", module="orders",
+            target_id="", target_label=f"{len(confirmed)} 张工单",
+            summary=f"批量接单 {len(confirmed)} 张（类型：{req.order_type or '默认'}）",
+            snapshot=[{"label": "工单号", "value": "、".join(confirmed[:50]) + ("…" if len(confirmed) > 50 else "")},
+                      {"label": "接单类型", "value": req.order_type or "默认"},
+                      {"label": "跳过备料", "value": "是" if req.skip_material else "否"}],
+        )
     db.commit()
 
     missing = [oid for oid in order_ids if oid not in by_id]

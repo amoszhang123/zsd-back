@@ -256,6 +256,7 @@ def create_material(req: MaterialCreate, db: Session = Depends(get_db)):
                 target_id=str(material.id),
                 target_label=f"物料 {material.code} {material.name}",
                 summary=f"新建物料：{material.code} {material.name}（{material.unit}）",
+                snapshot=audit.snapshot_of(material, _MAT_LABELS),
             )
             db.commit()
             break
@@ -547,6 +548,13 @@ def create_issue(req: IssueCreate, db: Session = Depends(get_db)):
         target_id=str(order.id), target_label=f"领料单 {order.order_no}",
         summary=f"物料领用：{len(merged)} 种，共 {_f(sum(merged.values()))} 件"
                 + (f"，领料人 {employee.name}" if employee else ""),
+        snapshot=[
+            {"label": "领料单号", "value": order.order_no or ""},
+            {"label": "领料人", "value": employee.name if employee else ""},
+            {"label": "物料种类", "value": "、".join(materials[m].name for m in merged)},
+            {"label": "总数量", "value": f"{_f(sum(merged.values())):g}"},
+            {"label": "备注", "value": req.remark or ""},
+        ],
     )
     db.commit()
     db.refresh(order)

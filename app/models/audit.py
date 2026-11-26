@@ -41,4 +41,9 @@ class AuditLog(TenantScoped, Base):
     # 用 Text 而不是 MySQL JSON 列：逻辑库里也要能跑，且这里不需要在 SQL 里查 JSON 内部
     changes: Mapped[str] = mapped_column(Text, default="")
 
+    # 新增/删除时的完整字段快照：[{"label": "产品", "value": "XZ-12"}, ...]
+    # 只记有中文名的业务字段，不记 is_test / created_at 这类内部列。
+    # 为什么删除也要记：删掉之后数据就没了，事后再想知道「丢的是什么」只能靠这张快照。
+    snapshot: Mapped[str] = mapped_column(Text, default="")
+
     ip: Mapped[str] = mapped_column(String(64), default="")

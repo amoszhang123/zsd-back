@@ -119,6 +119,14 @@ def create_cash_entry(req: CashEntryIn, db: Session) -> CashEntryOut:
         target_label=f"{_dir_cn(entry.direction)} {entry.category} ¥{entry.amount:g}",
         summary=f"新增{_dir_cn(entry.direction)}：{entry.category} ¥{entry.amount:g}"
                 + (f"（{entry.counterparty}）" if entry.counterparty else ""),
+        snapshot=[
+            {"label": "收/付", "value": _dir_cn(entry.direction)},
+            {"label": "类别", "value": entry.category or ""},
+            {"label": "金额", "value": f"{entry.amount:g}"},
+            {"label": "往来单位", "value": entry.counterparty or ""},
+            {"label": "日期", "value": str(entry.entry_date or "")},
+            {"label": "备注", "value": entry.remark or ""},
+        ],
     )
     db.commit()
     db.refresh(entry)
@@ -159,6 +167,14 @@ def delete_cash_entry(entry: CashEntry, db: Session) -> int:
         target_id=str(entry_id),
         target_label=f"{_dir_cn(entry.direction)} {entry.category} ¥{entry.amount:g}",
         summary=f"删除{_dir_cn(entry.direction)}：{entry.category} ¥{entry.amount:g}（{entry.entry_date}）",
+        snapshot=[
+            {"label": "收/付", "value": _dir_cn(entry.direction)},
+            {"label": "类别", "value": entry.category or ""},
+            {"label": "金额", "value": f"{entry.amount:g}"},
+            {"label": "往来单位", "value": entry.counterparty or ""},
+            {"label": "日期", "value": str(entry.entry_date or "")},
+            {"label": "备注", "value": entry.remark or ""},
+        ],
     )
     paths = [
         v.file_path

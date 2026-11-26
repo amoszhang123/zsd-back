@@ -227,6 +227,13 @@ def _create_disposition(
         target_label=f"{TYPE_LABELS[doc_type]} #{doc.id}（订单 {order.id}）",
         summary=f"新建{TYPE_LABELS[doc_type]}：订单 {order.id}，{doc.quantity:g} 件，"
                 f"{len(owners)} 名责任人",
+        snapshot=[
+            {"label": "单据类型", "value": TYPE_LABELS[doc_type]},
+            {"label": "订单", "value": order.id},
+            {"label": "数量", "value": f"{doc.quantity:g}"},
+            {"label": "阶段", "value": doc.stage or ""},
+            {"label": "责任人", "value": "、".join(o.employee_id for o in owners)},
+        ],
     )
     db.commit()
     db.refresh(doc)

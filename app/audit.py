@@ -89,6 +89,7 @@ def record(
     target_label: str = "",
     summary: str = "",
     changes: list[dict] | None = None,
+    snapshot: list[dict] | None = None,
     actor: dict | None = None,
 ) -> AuditLog | None:
     """记一条审计日志（不提交，跟着业务事务走）。
@@ -108,6 +109,7 @@ def record(
             target_label=(target_label or "")[:120],
             summary=(summary or "")[:300],
             changes=json.dumps(clean_changes(changes), ensure_ascii=False) if changes else "",
+            snapshot=json.dumps(snapshot, ensure_ascii=False) if snapshot else "",
             ip=str(who.get("ip") or ""),
         )
         db.add(row)
@@ -137,6 +139,28 @@ def changes_of(before: dict, after: dict, labels: dict[str, str] | None = None) 
     return out
 
 
+def snapshot_of(obj, labels: dict[str, str]) -> list[dict]:
+    """把一个模型对象按中文字段名抽成快照。
+
+    labels 是各模块已有的「字段名 → 中文名」映射，只抽里面列到的字段 ——
+    这样不会把 is_test、created_at 这些内部列也塞进日志，
+    也不会因为模型加了新字段就自动泄露。
+    """
+    out = []
+    for field, label in (labels or {}).items():
+        value = getattr(obj, field, None)
+        if value is None:
+            text = ""
+        elif isinstance(value, bool):
+            text = "是" if value else "否"
+        elif isinstance(value, (int, float)):
+            text = f"{value:g}" if isinstance(value, float) else str(value)
+        else:
+            text = str(value)
+        out.append({"label": label, "value": text})
+    return out
+
+
 def describe(changes: list[dict] | None) -> str:
     """把 changes 压成一句话，让列表页不用展开就能看懂。
 
@@ -156,6 +180,16 @@ def describe(changes: list[dict] | None) -> str:
         return "；".join(parts)
     names = "、".join(it["label"] for it in items[:5])
     return f"修改 {len(items)} 项：{names}"
+
+
+def parse_snapshot(raw: str) -> list[dict]:
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, list) else []
+    except (ValueError, TypeError):
+        return []
 
 
 def parse_changes(raw: str) -> list[dict]:

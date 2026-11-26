@@ -448,6 +448,14 @@ def create_shipment(req: ShipmentCreate, db: Session = Depends(get_db)):
                         + (f" 等 {len(created)} 张" if len(created) > 1 else ""),
             summary=f"新建出货：合同 {req.contract_id}，"
                     f"{len(created)} 张送货单，共 {sum(len(s.items) for s in created)} 个工单",
+            snapshot=[
+                {"label": "合同", "value": req.contract_id},
+                {"label": "送货单号", "value": "、".join(s.doc_no for s in created)},
+                {"label": "出货日期", "value": str(created[0].ship_date or "")},
+                {"label": "工单", "value": "、".join(
+                    f"{it.order_id}({getattr(it, 'quantity', '')})"
+                    for s in created for it in s.items)[:300]},
+            ],
         )
     db.commit()
     for shipment in created:

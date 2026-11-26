@@ -195,6 +195,7 @@ def create_cost_record(req: CostRecordIn, db: Session) -> CostRecordOut:
         target_label=f"成本 {record.category} ¥{(record.quantity or 0) * (record.unit_price or 0):g}",
         summary=f"新增成本：{record.category} {record.quantity:g}×{record.unit_price:g}"
                 + (f"（{record.supplier}）" if record.supplier else ""),
+        snapshot=audit.snapshot_of(record, _COST_LABELS),
     )
     db.commit()
     db.refresh(record)
@@ -297,6 +298,7 @@ def delete_cost(record_id: int, db: Session = Depends(get_db)):
         target_id=str(record.id),
         target_label=f"成本 {record.category} ¥{(record.quantity or 0) * (record.unit_price or 0):g}",
         summary=f"删除成本：{record.category} {record.quantity:g}×{record.unit_price:g}（{record.purchase_date}）",
+        snapshot=audit.snapshot_of(record, _COST_LABELS),
     )
 
     # 连图一起真删：软删留着文件的话，「删了又传」会不停堆孤儿文件，

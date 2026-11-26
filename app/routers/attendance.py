@@ -73,12 +73,33 @@ def save_settings(req: AttendanceSettingsIn, db: Session = Depends(get_db)):
         raise HTTPException(400, "下班时间要晚于上班时间")
     row = get_settings_row(db)
     payload = req.model_dump()
+    _SETTING_LABELS = {
+        "work_start": "上班时间", "work_end": "下班时间", "rest_minutes": "午休分钟",
+        "late_grace": "迟到宽限", "workdays": "工作日", "half_day_hours": "半天折算",
+    }
     if row is None:
         row = AttendanceSettings(**payload)
         db.add(row)
+        db.flush()
+        audit.record(
+            db, action="create", module="attendance",
+            target_id=str(row.id), target_label="考勤设置",
+            summary="首次配置考勤规则",
+            snapshot=audit.snapshot_of(row, _SETTING_LABELS),
+        )
     else:
+        before = {k: getattr(row, k, None) for k in payload}
         for field, value in payload.items():
             setattr(row, field, value)
+        diff = audit.changes_of(
+            before, {k: getattr(row, k, None) for k in payload}, _SETTING_LABELS
+        )
+        if diff:
+            audit.record(
+                db, action="update", module="attendance",
+                target_id=str(row.id), target_label="考勤设置",
+                summary="修改考勤规则：" + audit.describe(diff), changes=diff,
+            )
     db.commit()
     db.refresh(row)
     return AttendanceSettingsOut(**calc.settings_dict(row))
@@ -99,6 +120,12 @@ def _type_out(t: LeaveType) -> LeaveTypeOut:
     )
 
 
+_LEAVE_TYPE_LABELS = {
+    "name": "名称", "annual_quota": "年度额度", "active": "启用",
+    "need_approval": "需要审批", "sort": "排序", "remark": "备注",
+}
+
+
 @router.get("/types", response_model=list[LeaveTypeOut])
 def list_types(db: Session = Depends(get_db)):
     rows = db.query(LeaveType).order_by(LeaveType.sort, LeaveType.id).all()
@@ -112,6 +139,13 @@ def create_type(req: LeaveTypeIn, db: Session = Depends(get_db)):
         raise HTTPException(400, f"已经有叫「{req.name}」的假期类型了")
     row = LeaveType(**req.model_dump())
     db.add(row)
+    db.flush()
+    audit.record(
+        db, action="create", module="attendance",
+        target_id=str(row.id), target_label=f"假期类型 {row.name}",
+        summary=f"新增假期类型：{row.name}",
+        snapshot=audit.snapshot_of(row, _LEAVE_TYPE_LABELS),
+    )
     db.commit()
     db.refresh(row)
     return _type_out(row)
@@ -136,8 +170,18 @@ def update_type(type_id: int, req: LeaveTypeUpdate, db: Session = Depends(get_db
         if dup:
             raise HTTPException(400, f"已经有叫「{name}」的假期类型了")
         changes["name"] = name
+    before = {k: getattr(row, k, None) for k in changes}
     for field, value in changes.items():
         setattr(row, field, value)
+    diff = audit.changes_of(
+        before, {k: getattr(row, k, None) for k in changes}, _LEAVE_TYPE_LABELS
+    )
+    if diff:
+        audit.record(
+            db, action="update", module="attendance",
+            target_id=str(row.id), target_label=f"假期类型 {row.name}",
+            summary=audit.describe(diff), changes=diff,
+        )
     db.commit()
     db.refresh(row)
     return _type_out(row)
@@ -157,8 +201,20 @@ def delete_type(type_id: int, db: Session = Depends(get_db)):
     )
     if used:
         row.active = False
+        audit.record(
+            db, action="update", module="attendance",
+            target_id=str(row.id), target_label=f"假期类型 {row.name}",
+            summary=f"停用假期类型：{row.name}（有 {used} 张请假单引用，不能删只能停）",
+            changes=[{"field": "active", "label": "启用", "before": "是", "after": "否"}],
+        )
         db.commit()
         return {"deleted": False, "deactivated": True, "used": used}
+    audit.record(
+        db, action="delete", module="attendance",
+        target_id=str(row.id), target_label=f"假期类型 {row.name}",
+        summary=f"删除假期类型：{row.name}",
+        snapshot=audit.snapshot_of(row, _LEAVE_TYPE_LABELS),
+    )
     db.delete(row)
     db.commit()
     return {"deleted": True, "deactivated": False, "used": 0}
@@ -233,6 +289,7 @@ def set_balance(
         )
         .first()
     )
+    old_granted = row.granted if row is not None else None
     if row is None:
         row = LeaveBalance(
             employee_id=employee_id, year=year, type_id=type_id, granted=req.granted, used=0
@@ -240,6 +297,20 @@ def set_balance(
         db.add(row)
     else:
         row.granted = req.granted
+    audit.record(
+        db, action="update", module="attendance",
+        target_id=f"{employee_id}:{type_id}:{year}",
+        target_label=f"{emp.name} {year}年{ltype.name}额度",
+        summary=f"调整 {emp.name} {year}年「{ltype.name}」额度"
+                + (f"：{old_granted:g} → {req.granted:g}" if old_granted is not None else f"：设为 {req.granted:g}"),
+        changes=([{"field": "granted", "label": "额度", "before": f"{old_granted:g}",
+                   "after": f"{req.granted:g}"}] if old_granted is not None else []),
+        snapshot=([{"label": "员工", "value": f"{emp.name}（{emp.id}）"},
+                   {"label": "假期类型", "value": ltype.name},
+                   {"label": "年度", "value": str(year)},
+                   {"label": "额度", "value": f"{req.granted:g}"}]
+                  if old_granted is None else None),
+    )
     db.commit()
     db.refresh(row)
     return LeaveBalanceOut(
@@ -628,6 +699,20 @@ def delete_record(record_id: int, db: Session = Depends(get_db)):
     row = db.query(AttendanceRecord).filter(AttendanceRecord.id == record_id).first()
     if not row:
         raise HTTPException(404, "打卡记录不存在")
+    emp = db.query(Employee).filter(Employee.id == row.employee_id).first()
+    audit.record(
+        db, action="delete", module="attendance",
+        target_id=str(record_id),
+        target_label=f"打卡记录 {emp.name if emp else row.employee_id} {row.work_date}",
+        summary=f"删除打卡记录：{emp.name if emp else row.employee_id} {row.work_date}",
+        snapshot=[
+            {"label": "员工", "value": f"{emp.name}（{emp.id}）" if emp else row.employee_id},
+            {"label": "日期", "value": str(row.work_date)},
+            {"label": "上班打卡", "value": str(row.clock_in or "")},
+            {"label": "下班打卡", "value": str(row.clock_out or "")},
+            {"label": "来源", "value": row.source or ""},
+        ],
+    )
     db.delete(row)
     db.commit()
     return {"deleted": record_id}

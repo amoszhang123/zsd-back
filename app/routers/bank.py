@@ -276,6 +276,13 @@ def delete_statement(statement_id: int, db: Session = Depends(get_db)):
         target_label=f"对账单 {statement.account_name or statement.account_no} {statement.period_start}~{statement.period_end}",
         summary=f"删除对账单导入批次：{statement.account_name or statement.account_no}，"
                 f"同时移除 {deleted} 条流水",
+        snapshot=[
+            {"label": "账号", "value": statement.account_no or ""},
+            {"label": "账户名", "value": statement.account_name or ""},
+            {"label": "账期", "value": f"{statement.period_start} ~ {statement.period_end}"},
+            {"label": "流水条数", "value": str(deleted)},
+            {"label": "来源文件", "value": statement.source_file or ""},
+        ],
     )
     db.delete(statement)
     db.commit()

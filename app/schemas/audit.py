@@ -10,6 +10,13 @@ class AuditChangeOut(BaseModel):
     after: str = ""
 
 
+class AuditDataItem(BaseModel):
+    """新增/删除时的字段快照。"""
+
+    label: str
+    value: str = ""
+
+
 class AuditLogOut(BaseModel):
     id: int
     created_at: datetime
@@ -25,6 +32,8 @@ class AuditLogOut(BaseModel):
     target_label: str = ""
     summary: str = ""
     changes: list[AuditChangeOut] = []
+    # 新增/删除的完整数据。老记录产生于快照功能上线前，这里会是空列表
+    snapshot: list[AuditDataItem] = []
     ip: str = ""
 
 

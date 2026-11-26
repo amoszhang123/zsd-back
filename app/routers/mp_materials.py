@@ -27,7 +27,7 @@ from app.models.inventory import (
     Material,
     MaterialMovement,
 )
-from app.models.production import Employee
+from app.models.production import ADMIN_POSITIONS, Employee
 from app.routers.materials import (
     ZERO,
     _d,
@@ -44,12 +44,11 @@ router = APIRouter(prefix="/api/mp/materials", tags=["mp-materials"])
 # 记录页要展示的三类流水。入库/撤销入库是仓管的事，员工看不到也不关心。
 RECORD_TYPES = (MOVE_ISSUE, MOVE_RETURN, MOVE_SCRAP)
 
-POSITION_ADMIN = "管理员"
 
 
 def _require_admin(emp: Employee) -> None:
     """全厂库存只给管理员看。前端只决定入口显不显示，这里必须是硬拦。"""
-    if emp.position != POSITION_ADMIN:
+    if emp.position not in ADMIN_POSITIONS:
         raise HTTPException(403, "只有管理员可以查看全厂库存")
 
 
@@ -448,7 +447,7 @@ def material_stock(user=Depends(_get_mp_user), db: Session = Depends(get_db)):
 def material_alerts(user=Depends(_get_mp_user), db: Session = Depends(get_db)):
     """首页入口上的告警角标。只回数字，不拉全量 —— 工作台每次 onShow 都会调它。"""
     emp = _current_employee(user, db)
-    if emp.position != POSITION_ADMIN:
+    if emp.position not in ADMIN_POSITIONS:
         return {"warn_count": 0, "is_admin": False}
     materials = db.query(Material).filter(Material.active.is_(True)).all()
     warn_count = sum(
