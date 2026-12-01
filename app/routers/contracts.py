@@ -1,12 +1,14 @@
+import json
 import re
 import time
 from datetime import date, datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from sqlalchemy.orm import Session, joinedload
 
-from app import audit
-from app.database import get_db
+from app import audit, contract_parse
+from app.database import get_db, scoped
+from app.models.contract_template import ContractTemplate
 from app.models.contract import (
     ALLOWED_STATUS_TRANSITIONS,
     CONTRACT_STATUS_CANCELLED,
@@ -24,6 +26,7 @@ from app.schemas.contract import (
     ContractAmountUpdate,
     ContractDetail,
     ContractImport,
+    ContractParseOut,
     ContractItemOut,
     ContractItemQuantityUpdate,
     ContractStatusUpdate,
@@ -159,6 +162,70 @@ def _to_detail(
         delivery_unparsed=unparsed,
         items=items,
     )
+
+
+@router.post("/parse", response_model=ContractParseOut)
+async def parse_contract(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    """解析上传的合同文件（xlsx / pdf），**不入库**。
+
+    解析放在后端有三个必须的理由：AI 的 Key 不能进前端代码；
+    PDF 的表格要靠 pdfplumber 按坐标还原；模板沉淀要落库。
+    返回的是候选数据，前端让人确认（可编辑）之后才调 /import 提交。
+    """
+    content = await file.read()
+    if not content:
+        raise HTTPException(400, "文件是空的")
+    if len(content) > 15 * 1024 * 1024:
+        raise HTTPException(400, "文件超过 15MB，请确认是不是导错了文件")
+
+    def lookup(fp: str):
+        row = (
+            db.query(ContractTemplate)
+            .filter(scoped(db, ContractTemplate), ContractTemplate.fingerprint == fp)
+            .first()
+        )
+        if not row:
+            return None
+        try:
+            return json.loads(row.mapping or "{}")
+        except ValueError:
+            return None
+
+    try:
+        result = contract_parse.parse_contract_file(file.filename or "", content, lookup)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+    # 沉淀映射：下次同一模板直接命中，不用再过一遍 AI（省钱也省时间）
+    fp = result.get("fingerprint") or ""
+    if fp:
+        row = (
+            db.query(ContractTemplate)
+            .filter(scoped(db, ContractTemplate), ContractTemplate.fingerprint == fp)
+            .first()
+        )
+        if row:
+            row.hit_count = (row.hit_count or 0) + 1
+            row.last_used_at = datetime.now()
+        else:
+            db.add(
+                ContractTemplate(
+                    fingerprint=fp,
+                    header_text=str(result.get("sheet_name") or "")[:500],
+                    mapping=json.dumps(
+                        {"header_row": result.get("header_row"), "columns": result.get("columns")},
+                        ensure_ascii=False,
+                    ),
+                )
+            )
+        db.commit()
+
+    return ContractParseOut(**{k: v for k, v in result.items() if k in ContractParseOut.model_fields})
 
 
 @router.post("/import", response_model=ContractDetail)

@@ -20,4 +20,7 @@ xlrd>=2.0,<3
 # （WebKit #190351，文件名会变 Unknown），所以改成后端出附件、
 # 小程序 downloadFile + openDocument 原生打开。
 openpyxl>=3.1,<4
+# 合同 PDF 导入：PDF 里没有"表格"，只有散落的文字块加坐标，得按坐标还原行列。
+# pdfplumber 专门做这件事（extract_tables），比自己在前端算坐标可靠得多。
+pdfplumber>=0.11
 gunicorn>=23.0.0

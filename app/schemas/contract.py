@@ -107,3 +107,42 @@ class ContractDetail(ContractSummary):
     deadline_synced: int = 0
     delivery_unparsed: int = 0
     items: list[ContractItemOut] = []
+
+
+class ContractParseItem(BaseModel):
+    """解析出来的一条明细（还没入库，允许人工改）。"""
+
+    seq: int = 0
+    project_no: str = ""
+    brand: str = ""
+    product: str = ""
+    material_no: str = ""
+    model: str = ""
+    unit: str = ""
+    quantity: float = 0
+    unit_price: float = 0
+    amount: float = 0
+    delivery: str = ""
+
+
+class ContractParseOut(BaseModel):
+    """解析结果。engine 告诉前端这份是"规则认得"还是"AI 猜的"，
+    后者要提示人工核对数量与金额。"""
+
+    party_a: str = ""
+    purchase_no: str = ""
+    signed_at: str | None = None
+    address: str = ""
+    bank_name: str = ""
+    bank_account: str = ""
+    tax_no: str = ""
+    phone: str = ""
+    total_amount: float = 0
+    items: list[ContractParseItem] = []
+    skipped: list[dict] = []
+    # rule / template / ai
+    engine: str = "rule"
+    confidence: float = 1.0
+    warnings: list[str] = []
+    fingerprint: str = ""
+    sheet_name: str = ""

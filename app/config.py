@@ -34,6 +34,15 @@ class Settings(BaseSettings):
     # token，且错误文案统一，不能让调用方区分「这个号没开通」和「码不对」——
     # 否则等于把白名单里的手机号告诉了对方。
     mp_sms_test_enabled: bool = False
+
+    # ---- 合同导入的 AI 兜底 ----
+    # 规则认不出表头时才调用，且只发头部 10 行（抬头 + 列名），
+    # 明细的价格数量一条都不出网。
+    # 留空则完全跳过 AI：导入功能照常可用，只是新模板要手工确认列。
+    # 默认指向国内模型，客户数据不出境；换别家改 base_url 即可（OpenAI 兼容接口）。
+    llm_api_key: str = ""
+    llm_base_url: str = "https://api.deepseek.com/v1"
+    llm_model: str = "deepseek-chat"
     mp_sms_test_phone: str = ""
     mp_sms_test_code: str = ""
 

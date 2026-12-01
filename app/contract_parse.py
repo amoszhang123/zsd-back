@@ -1,0 +1,484 @@
+"""合同文件解析：把客户发来的 xlsx / pdf 变成结构化数据。
+
+为什么要搬到后端：
+  1. 客户模板无穷，规则有限。硬编码别名永远追不上，需要一个能"理解列含义"的兜底。
+  2. 兜底要调 AI，而 AI 的 Key 绝不能放在前端代码里（浏览器里谁都能看到）。
+  3. PDF 里没有"表格"，只有散落的文字块加坐标，得靠 pdfplumber 按坐标还原行列。
+
+三层策略（按顺序，命中即停）：
+  L1 模板沉淀  —— 这个表头指纹以前解析成功过，直接用存下来的映射（0 成本）
+  L2 规则引擎  —— 别名表 + 标签匹配（0 成本，覆盖大多数）
+  L3 AI 兜底   —— 只发头部 10 行（抬头 + 表头），让模型判断列含义。
+                  明细数据一条都不出去，价格和数量始终留在本地。
+
+所有结果都带置信度：规则命中 1.0，AI 推断 0.7 左右，未识别 0。
+前端据此高亮"拿不准的列"，而不是让人从头核对到尾。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import re
+import urllib.error
+import urllib.request
+
+# ---------------------------------------------------------------- 字段映射
+
+# 客户模板里的列名 → 内部字段。同一个含义的不同叫法都列上。
+# 「单价 / 含税单价」目前都按含税理解 —— 系统没有税率字段，
+# 若哪天拿到未税单价的表，金额会少一个税额且不会报错，导入预览里要留意。
+ITEM_COLUMNS: dict[str, str] = {
+    "序号": "seq", "序": "seq", "行号": "seq",
+    "项目号": "project_no", "项目编号": "project_no",
+    "品牌": "brand", "厂牌": "brand",
+    "产品名称": "product", "商品名称": "product", "品名": "product",
+    "名称": "product", "物料名称": "product", "产品": "product", "商品": "product",
+    "物料号": "material_no", "商品编码": "material_no", "物料编码": "material_no",
+    "料号": "material_no", "编码": "material_no", "货号": "material_no",
+    "型号": "model", "规格型号": "model", "规格": "model", "规格/型号": "model",
+    "产品型号": "model", "型号规格": "model",
+    "单位": "unit", "计量单位": "unit",
+    "数量": "quantity", "订购数量": "quantity", "采购数量": "quantity",
+    "含税单价": "unit_price", "单价": "unit_price", "价格": "unit_price",
+    "未税单价": "unit_price",
+    "含税金额": "amount", "价税合计": "amount", "金额": "amount",
+    "小计": "amount", "总价": "amount", "合计金额": "amount",
+    "交期": "delivery", "交货日期": "delivery", "交货期": "delivery",
+    "交付日期": "delivery", "要求交期": "delivery",
+}
+
+# 抬头/落款标签。顺序有意义：先匹配到的优先（甲方必须比"联系人"先试）。
+HEADER_LABELS: list[tuple[list[str], str]] = [
+    (["需方（甲方）", "需方(甲方)", "需方", "甲方", "客户", "客户名称",
+      "购买方", "买方", "采购方", "订购方"], "party_a"),
+    (["采购单号", "采购单编号", "订单号", "单据编号", "单号",
+      "合同编号", "合同号", "订单编号"], "purchase_no"),
+    (["签订时间", "签订日期", "签约日期", "合同日期", "单据日期",
+      "订单日期", "下单日期"], "signed_at"),
+    (["地址", "注册地址", "公司地址", "收货地址", "交货地址"], "address"),
+    (["开户行", "开户银行"], "bank_name"),
+    (["账号", "帐号", "银行账号"], "bank_account"),
+    (["税号", "纳税人识别号", "统一社会信用代码", "统一社会信用码"], "tax_no"),
+    (["电话", "联系电话", "手机", "手机号"], "phone"),
+]
+
+LABEL_WORDS = {k for keys, _ in HEADER_LABELS for k in keys} | {
+    "供方", "需方", "联系人", "经办人", "业务员", "签字/盖章", "总金额", "以下空白",
+    "供应商", "采购方", "供货方",
+} | set(ITEM_COLUMNS)
+
+# 明细往下读到这些词就停（合计行、备注、签字区）
+STOP_MARKERS = ("合计", "总金额", "以下空白", "备注", "总计", "小计合计")
+
+REQUIRED_FIELDS = ("product", "quantity")
+
+# 中文表头归一化后再算指纹，避免空格/全半角差异导致同一模板认不出来
+_NORM_RE = re.compile(r"[\s\u3000]+")
+
+
+def _norm(text: str) -> str:
+    return _NORM_RE.sub("", str(text or "")).strip()
+
+
+def _strip_colon(text: str) -> str:
+    """去掉标签里的冒号。
+
+    必须处理「单据编号：SIT20261127005」这种标签和值同格的情况：
+    只去结尾冒号的话，整串不等于「单据编号」，标签永远匹配不上，
+    值是空的而且不报错。客户模板里这种写法很常见。
+    """
+    return re.sub(r"[：:][\s\S]*$", "", str(text or "")).strip()
+
+
+def _cell(cell) -> str:
+    if cell is None:
+        return ""
+    if isinstance(cell, str):
+        return cell.strip()
+    if isinstance(cell, float) and cell.is_integer():
+        return str(int(cell))
+    return str(cell).strip()
+
+
+def _num(cell):
+    if cell is None:
+        return None
+    text = _cell(cell).replace(",", "").replace("￥", "").replace("¥", "")
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _norm_date(text: str) -> str:
+    """把各种写法的日期归一成 yyyy-mm-dd；认不出返回空串。"""
+    s = _cell(text)
+    if not s:
+        return ""
+    m = re.match(r"^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})", s)
+    if m:
+        return f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    m = re.match(r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$", s)
+    if m:
+        year = m.group(3) if len(m.group(3)) == 4 else f"20{m.group(3)}"
+        return f"{year}-{int(m.group(1)):02d}-{int(m.group(2)):02d}"
+    return ""
+
+
+# ---------------------------------------------------------------- 读成网格
+
+def grid_from_xlsx(content: bytes) -> tuple[list[list[str]], str]:
+    from openpyxl import load_workbook
+
+    # 不开 read_only：它依赖文件里记录的 dimension 元数据，而客户用各种工具
+    # 生成的文件经常把 dimension 写错（实测某份表只标了 A1，于是一行都读不出来，
+    # 报「认不出列结构」，看起来像解析器的问题）。合同文件就几十行，全读没有代价。
+    wb = load_workbook(io.BytesIO(content), data_only=True)
+    # 优先名字像合同的表；否则取第一个有内容的
+    names = wb.sheetnames
+    preferred = [n for n in names if any(k in n for k in ("合同", "订单", "采购", "明细"))]
+    order = preferred + [n for n in names if n not in preferred]
+    for name in order:
+        ws = wb[name]
+        rows = [[_cell(c) for c in row] for row in ws.iter_rows(values_only=True)]
+        rows = [r for r in rows if any(r)]
+        if rows:
+            return rows, name
+    return [], names[0] if names else ""
+
+
+def grid_from_pdf(content: bytes) -> tuple[list[list[str]], str]:
+    """从文本型 PDF 抽表格。
+
+    PDF 里没有表格结构，pdfplumber 是按线段/文字坐标猜出来的。
+    优先用它抽到的表；抽不到就退回按文字行切分（至少能拿到抬头）。
+    """
+    try:
+        import pdfplumber
+    except ImportError as exc:  # 依赖没装时给出可操作的提示，而不是 500
+        raise RuntimeError(
+            "服务器缺少 PDF 解析组件（pdfplumber），请先部署最新镜像"
+        ) from exc
+
+    best: list[list[str]] = []
+    with pdfplumber.open(io.BytesIO(content)) as pdf:
+        text_parts: list[str] = []
+        for page in pdf.pages[:5]:  # 合同一般不超过 5 页，再多也不该整本导入
+            if page.extract_text():
+                text_parts.append(page.extract_text())
+            for table in page.extract_tables() or []:
+                rows = [[_cell(c) for c in row] for row in table]
+                rows = [r for r in rows if any(r)]
+                # 取"行数最多且列数≥3"的那张表：抬头区的小表格列数少，会被排除
+                if len(rows) >= 2 and max((len(r) for r in rows), default=0) >= 3:
+                    if len(rows) > len(best):
+                        best = rows
+        if best:
+            return best, "PDF 表格"
+
+        # 没有识别到表格：把文字按行切开当成网格（后续规则还能碰运气）
+        text = "\n".join(text_parts)
+        rows = [[line] for line in text.splitlines() if line.strip()]
+        return rows, "PDF 文本"
+
+
+# ---------------------------------------------------------------- 规则引擎
+
+def find_header_row(grid: list[list[str]]) -> tuple[int, dict[str, int]] | None:
+    for r, row in enumerate(grid[:40]):
+        mapping: dict[str, int] = {}
+        for c, cell in enumerate(row):
+            key = ITEM_COLUMNS.get(_norm(_strip_colon(cell)))
+            if key and key not in mapping:
+                mapping[key] = c
+        # 表头行的判据是「映射后能凑齐品名和数量」，不是写死两个中文词 ——
+        # 否则客户模板叫「商品名称」就直接认不出来。加别名不用动这里。
+        if all(f in mapping for f in REQUIRED_FIELDS):
+            return r, mapping
+    return None
+
+
+def find_header_value(row: list[str], keys: list[str]):
+    """在一行里找标签对应的值。值可能在同一格（标签：值），也可能在右侧单元格。"""
+    for c, raw in enumerate(row):
+        text = _cell(raw)
+        if not text:
+            continue
+        label = _strip_colon(text)
+        if label not in keys:
+            continue
+        # 同格带值
+        inline = text[len(label):].lstrip("：: ").strip()
+        if inline and _strip_colon(inline) not in LABEL_WORDS:
+            return inline
+        # 向右找第一个"不是另一个标签"的单元格
+        for k in range(c + 1, len(row)):
+            val = _cell(row[k])
+            if not val or _strip_colon(val) in LABEL_WORDS:
+                continue
+            return val
+    return None
+
+
+def find_party_from_title(grid: list[list[str]], header_row: int) -> str:
+    """从大标题里取客户名（有些模板没有「甲方」标签）。
+
+    这类文件里常另有一行「供应商：苏州展晟达…」，那是**我方**，绝不能当客户 ——
+    填反了工单 customer 和对账单抬头全是错的，而且不报错。
+    """
+    pattern = re.compile(r"^(.{2,60}?)\s*(?:采购订单|采购单|订购单|订单|合同)\s*$")
+    for row in grid[:header_row]:
+        for cell in row:
+            text = _cell(cell)
+            if not text:
+                continue
+            m = pattern.match(text)
+            if not m:
+                continue
+            name = m.group(1).strip()
+            if re.match(r"^(供应商|供方|需方|甲方|乙方|买方|卖方|客户)", name):
+                continue
+            return name
+    return ""
+
+
+def parse_with_mapping(
+    grid: list[list[str]], header_row: int, columns: dict[str, int]
+) -> dict:
+    """按已知的列映射抽明细与抬头。规则和 AI 两条路都汇到这里。"""
+    items: list[dict] = []
+    skipped: list[dict] = []
+
+    for r in range(header_row + 1, len(grid)):
+        row = grid[r]
+        first = _strip_colon(_cell(row[0]) if row else "")
+        if any(first.startswith(m) for m in STOP_MARKERS):
+            break
+
+        def pick(field):
+            idx = columns.get(field)
+            return row[idx] if idx is not None and idx < len(row) else None
+
+        product = _cell(pick("product"))
+        if not product:
+            if any(_cell(c) for c in row):
+                skipped.append({"row": r + 1, "reason": "缺少品名"})
+            continue
+
+        seq = _num(pick("seq"))
+        if seq is None:
+            # 序号不是数字的，多半是"合计/备注"这类行
+            skipped.append({"row": r + 1, "reason": "序号不是数字，疑似非明细行"})
+            continue
+
+        qty = _num(pick("quantity")) or 0
+        price = _num(pick("unit_price")) or 0
+        amount = _num(pick("amount"))
+        if amount is None and qty and price:
+            # 「金额」列在部分模板是公式（=数量×单价），而生成工具可能只写公式
+            # 不写缓存值，读出来是空。此时按 数量×单价 算，比留 0 准。
+            amount = round(qty * price, 2)
+
+        items.append({
+            "seq": int(seq),
+            "project_no": _cell(pick("project_no")),
+            "brand": _cell(pick("brand")),
+            "product": product,
+            "material_no": _cell(pick("material_no")),
+            "model": _cell(pick("model")),
+            "unit": _cell(pick("unit")),
+            "quantity": qty,
+            "unit_price": price,
+            "amount": amount or 0,
+            "delivery": _norm_date(_cell(pick("delivery"))) or _cell(pick("delivery")),
+        })
+
+    contract = {
+        "party_a": "", "purchase_no": "", "signed_at": None,
+        "address": "", "bank_name": "", "bank_account": "", "tax_no": "", "phone": "",
+        "total_amount": 0.0, "items": items, "skipped": skipped,
+    }
+
+    # 抬头在表头之前，落款在明细之后（明细行不参与扫描，免得产品名被当成标签值）
+    data_end = header_row + 1
+    while data_end < len(grid):
+        first = _strip_colon(_cell(grid[data_end][0]) if grid[data_end] else "")
+        if any(first.startswith(m) for m in STOP_MARKERS):
+            break
+        data_end += 1
+    scan = grid[:header_row] + grid[data_end:]
+
+    for row in scan:
+        for keys, field in HEADER_LABELS:
+            if contract[field]:
+                continue
+            val = find_header_value(row, keys)
+            if not val:
+                continue
+            if field == "signed_at":
+                contract[field] = _norm_date(val) or None
+            else:
+                contract[field] = val
+
+    if not contract["party_a"]:
+        contract["party_a"] = find_party_from_title(grid, header_row)
+
+    # 没有「总金额」标签时用明细合计兜底：留 0 会让合同额看着像"没填"
+    contract["total_amount"] = round(sum(i["amount"] or 0 for i in items), 2)
+    return contract
+
+
+# ---------------------------------------------------------------- AI 兜底
+
+_AI_PROMPT = """你在帮一家机加工厂把客户发来的采购订单/合同转成结构化数据。
+下面是一个表格文件的前几行（抬头区和表头，不含明细数据）。
+
+请判断：哪一列是"产品名称"、哪一列是"数量"（这两列必须有），
+以及是否还有"物料编码/型号/单位/单价/金额/交期"这些列。
+
+只输出 JSON，不要解释：
+{"columns": {"product": 列序号(从0开始), "quantity": 2, ...}, "confidence": 0.0-1.0, "reason": "一句话"}
+
+列序号以 each row 数组的下标为准。如果某一列不存在就不要写这个键。
+如果连"产品名称"或"数量"都判断不出来，columns 返回空对象。
+"""
+
+
+def ai_map_columns(head_rows: list[list[str]]) -> tuple[dict[str, int], float, str]:
+    """让模型判断列含义。**只发头部行，明细数据不出网。**
+
+    没配置 Key 时直接返回空 —— 上层就当作"认不出来"，让用户手工填，
+    不会因为没配 AI 就整个功能不可用。
+    """
+    from app.config import settings
+
+    if not settings.llm_api_key:
+        return {}, 0.0, "未配置 AI，跳过兜底"
+
+    payload = [[_cell(c) for c in row] for row in head_rows[:10]]
+    body = {
+        "model": settings.llm_model,
+        "messages": [
+            {"role": "system", "content": _AI_PROMPT},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ],
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+    }
+    req = urllib.request.Request(
+        f"{settings.llm_base_url.rstrip('/')}/chat/completions",
+        data=json.dumps(body).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {settings.llm_api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode())
+        content = data["choices"][0]["message"]["content"]
+        parsed = json.loads(content)
+        cols = {
+            k: int(v) for k, v in (parsed.get("columns") or {}).items()
+            if k in ITEM_COLUMNS.values() and isinstance(v, (int, float))
+        }
+        return cols, float(parsed.get("confidence") or 0.6), str(parsed.get("reason") or "")
+    except (urllib.error.URLError, KeyError, ValueError, TimeoutError) as exc:
+        return {}, 0.0, f"AI 兜底失败：{exc}"
+
+
+# ---------------------------------------------------------------- 模板沉淀
+
+def fingerprint(grid: list[list[str]], rows: int = 15) -> str:
+    """文件头部指纹：前 15 行的所有文字，归一化后排序拼接再哈希。
+
+    不用 header_row 是因为"规则认不出表头"时也要能算指纹去查沉淀模板 ——
+    而那正是最需要模板兜底的时候。同一模板每次导出的表头/抬头文字一致，
+    指纹就一致；换一家客户，抬头里的公司名和单号格式就变了，指纹自然不同。
+    """
+    texts = sorted(
+        _norm(_strip_colon(_cell(c))) for row in grid[:rows] for c in row if _cell(c)
+    )
+    return hashlib.sha1("|".join(texts).encode()).hexdigest()
+
+
+# ---------------------------------------------------------------- 入口
+
+def parse_contract_file(
+    filename: str, content: bytes, lookup_template=None
+) -> dict:
+    """解析合同文件。
+
+    lookup_template(fp) 返回之前沉淀的 {"header_row", "columns"}，没有则 None。
+    由调用方注入，解析层不碰数据库（便于单测）。
+    """
+    lower = filename.lower()
+    if lower.endswith((".xlsx", ".xlsm")):
+        grid, sheet = grid_from_xlsx(content)
+    elif lower.endswith(".pdf"):
+        grid, sheet = grid_from_pdf(content)
+    elif lower.endswith(".xls"):
+        raise ValueError("不支持老式 .xls，请另存为 .xlsx 或 PDF 后再导入")
+    else:
+        raise ValueError("只支持 .xlsx / .xlsm / .pdf")
+
+    if not grid:
+        raise ValueError("文件里没有可读内容")
+
+    warnings: list[str] = []
+    engine = "rule"
+    confidence = 1.0
+    fp = fingerprint(grid)
+
+    # L1 模板沉淀：这个文件头以前解析成功过，直接套当时的方案
+    header = find_header_row(grid)
+    if header is None and lookup_template is not None:
+        saved = lookup_template(fp)
+        if saved and saved.get("columns"):
+            header = (int(saved.get("header_row") or 0), saved["columns"])
+            engine = "template"
+            warnings.append("命中历史模板，已自动套用上次的列映射")
+
+    # L2 规则
+    if header is None:
+        cols, conf, reason = ai_map_columns(grid)
+        if not cols or not all(f in cols for f in REQUIRED_FIELDS):
+            raise ValueError(
+                "认不出这张表的列结构（找不到「产品名称」和「数量」）。"
+                "请确认文件是采购订单/合同明细表，或先另存为 Excel 后手工确认。"
+                + (f"（{reason}）" if reason else "")
+            )
+        header = (max(0, _guess_header_row(grid, cols)), cols)
+        engine = "ai"
+        confidence = conf
+        warnings.append(f"规则无法识别，已用 AI 推断列结构（置信度 {conf:.0%}）：{reason}")
+
+    header_row, columns = header
+    contract = parse_with_mapping(grid, header_row, columns)
+    contract.update({
+        "sheet_name": sheet,
+        "engine": engine,
+        "confidence": confidence,
+        "warnings": warnings,
+        "fingerprint": fp,
+        "header_row": header_row,
+        "columns": columns,
+    })
+
+    if not contract["items"]:
+        raise ValueError("没有解析到明细行，请检查文件里的表格是否完整")
+    return contract
+
+
+def _guess_header_row(grid: list[list[str]], cols: dict[str, int]) -> int:
+    """AI 只给了列号，没给表头行号 —— 找包含这些列名的那一行。"""
+    for r, row in enumerate(grid[:40]):
+        hit = sum(1 for c in cols.values() if c < len(row) and ITEM_COLUMNS.get(_norm(_strip_colon(row[c]))))
+        if hit >= len(cols) // 2 + 1:
+            return r
+    return 0

@@ -14,6 +14,7 @@ from app.models.quality import (
     ReworkOrder,
     ScrapOrder,
 )
+from app.models.contract_template import ContractTemplate
 from app.models.contract import Contract, ContractItem
 from app.models.quote import Quote, QuoteItem
 from app.models.shipment import Shipment, ShipmentItem
@@ -44,7 +45,7 @@ __all__ = [
     "Employee", "Machine", "WorkOrder", "WorkOrderEmployee", "WorkOrderItem",
     "OrderContribution",
     "ReworkOrder", "ScrapOrder", "RepairOrder", "QcInspection", "DispositionOwner",
-    "Contract", "ContractItem",
+    "Contract", "ContractItem", "ContractTemplate",
     "Quote", "QuoteItem",
     "Shipment", "ShipmentItem",
     "CostRecord",
