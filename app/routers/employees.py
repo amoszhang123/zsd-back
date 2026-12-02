@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 
 from app import audit
 from app.database import TenantScoped, get_db, scoped
+from app.routers.auth import require_super_admin
 from app.models.inventory import IssueOrder, MaterialMovement, MaterialScrapOrder
 from app.models.production import (
     Employee,
@@ -18,7 +19,13 @@ from app.models.quality import (
     ReworkOrder,
     ScrapOrder,
 )
-from app.schemas.employee import EmployeeCreate, EmployeeResponse, EmployeeUpdate
+from app.schemas.employee import (
+    EmployeeCreate,
+    EmployeeResponse,
+    EmployeeUpdate,
+    EmployeeWebAccessIn,
+    EmployeeWebAccessOut,
+)
 
 router = APIRouter(prefix="/api/employees", tags=["employees"])
 
@@ -120,7 +127,9 @@ def list_employees(
         q = q.filter(Employee.status == status)
     if position:
         q = q.filter(Employee.position == position)
-    return q.order_by(Employee.id).all()
+    # 显式转换而不是直接返回 ORM 对象：can_login 要从 web_password 推导，
+    # ORM 上没有这个属性，靠 from_attributes 会变成恒 False
+    return [EmployeeResponse.from_employee(e) for e in q.order_by(Employee.id).all()]
 
 
 @router.get("/{employee_id}", response_model=EmployeeResponse)
@@ -137,6 +146,75 @@ _EMP_LABELS = {
     "employee_type": "用工性质", "work_start": "上班时间", "work_end": "下班时间",
     "rest_minutes": "午休分钟",
 }
+
+
+@router.put("/{employee_id}/web-access", response_model=EmployeeWebAccessOut)
+def set_web_access(
+    employee_id: str,
+    req: EmployeeWebAccessIn,
+    db: Session = Depends(get_db),
+    _super: dict = Depends(require_super_admin),
+):
+    """授权/收回员工的 web 后台权限。**只有超级管理员能操作。**
+
+    这是权限体系里风险最高的一个接口：它能把人变成超级管理员。
+    因此：
+      * 只能由超管调用（require_super_admin），管理员也调不了
+      * 每次变更都记审计，含"把谁变成了什么"——授权这件事本身必须留痕
+      * 收回时清空密码哈希，不只是把标记置 false
+    """
+    from app.security import hash_password
+
+    emp = db.query(Employee).filter(Employee.id == employee_id).first()
+    if not emp:
+        raise HTTPException(404, f"员工不存在: {employee_id}")
+
+    before_pass = bool(emp.web_password)
+    before_super = bool(emp.is_super_admin)
+
+    if not req.enabled:
+        emp.web_password = ""
+        emp.is_super_admin = False
+    else:
+        if req.password:
+            if len(req.password) < 8:
+                raise HTTPException(400, "后台密码至少 8 位")
+            emp.web_password = hash_password(req.password)
+        if not emp.web_password:
+            # 第一次开通必须给密码，否则账号建了也登不进来
+            raise HTTPException(400, "首次开通后台权限需要设置密码")
+        emp.is_super_admin = bool(req.is_super_admin)
+
+    changes = []
+    if before_pass != bool(emp.web_password):
+        changes.append({
+            "field": "web_password", "label": "后台登录",
+            "before": "可登录" if before_pass else "不可登录",
+            "after": "可登录" if emp.web_password else "不可登录",
+        })
+    if before_super != bool(emp.is_super_admin):
+        changes.append({
+            "field": "is_super_admin", "label": "超级管理员",
+            "before": "是" if before_super else "否",
+            "after": "是" if emp.is_super_admin else "否",
+        })
+
+    if changes:
+        audit.record(
+            db, action="update", module="employees",
+            target_id=emp.id, target_label=f"后台权限 {emp.name}",
+            summary=f"调整 {emp.name} 的后台权限："
+                    + "；".join(f"{c['label']} {c['before']}→{c['after']}" for c in changes),
+            changes=changes,
+        )
+    db.commit()
+    db.refresh(emp)
+
+    return EmployeeWebAccessOut(
+        employee_id=emp.id,
+        can_login=bool(emp.web_password),
+        is_super_admin=bool(emp.is_super_admin),
+    )
 
 
 @router.post("", response_model=EmployeeResponse)

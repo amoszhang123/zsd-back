@@ -54,6 +54,15 @@ class Employee(TenantScoped, Base):
     work_end: Mapped[str] = mapped_column(String(5), default="")
     rest_minutes: Mapped[int] = mapped_column(Integer, default=-1)
 
+    # ---- web 后台登录（默认谁都不能登，由超管逐个授权）----
+    # 用手机号 + 密码登录，与 .env 里的 WEB_USERS 并存。
+    # 空串 = 没有后台权限，这是默认值：新员工不该因为"是管理员工种"就自动能进后台。
+    web_password: Mapped[str] = mapped_column(String(200), default="")
+    # 超管标记：独立于 position。
+    # 不能直接把人岗位改成「超级管理员」—— position 只有一个值，改了工种就丢了
+    # 小程序里操作工/质检该有的权限。这是个叠加的授权，不是身份替换。
+    is_super_admin: Mapped[bool] = mapped_column(Boolean, default=False)
+
 
 class Machine(TenantScoped, Base):
     """加工机台。

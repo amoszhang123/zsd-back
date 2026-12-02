@@ -73,9 +73,15 @@ def _employee_counts(db: Session) -> dict[str, int]:
     return {p: n for p, n in rows if p}
 
 
-def _load(db: Session, position: str) -> tuple[bool, list[str]]:
-    """返回 (是否全部可见, 可见模块 key 列表)。"""
-    if position == POSITION_SUPER_ADMIN:
+def _load(
+    db: Session, position: str, is_super: bool = False
+) -> tuple[bool, list[str]]:
+    """返回 (是否全部可见, 可见模块 key 列表)。
+
+    is_super 是员工表上的超管标记：被授权的员工岗位仍是操作工/质检，
+    不能靠 position 判断，否则他要么看不到操作记录，要么丢了小程序的工种权限。
+    """
+    if is_super or position == POSITION_SUPER_ADMIN:
         # 超管：真正全集，包含「操作记录」（审计日志）
         return True, []
     if position == POSITION_ADMIN:
@@ -102,7 +108,7 @@ def get_my_permissions(
     user: dict = Depends(get_current_user), db: Session = Depends(get_db)
 ):
     position = user.get("position", "")
-    all_modules, modules = _load(db, position)
+    all_modules, modules = _load(db, position, bool(user.get("is_super")))
     return MyPermissionsResponse(
         position=position, all_modules=all_modules, modules=modules
     )

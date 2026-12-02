@@ -71,7 +71,7 @@ def _set_token(token: str, info: dict) -> None:
         _save_tokens(data)
 
 
-def _get_token(token: str) -> dict | None:
+def _get_token(token: str, db: Session | None = None) -> dict | None:
     info = _load_tokens().get(token)
     if not info:
         return None
@@ -93,8 +93,24 @@ def _get_token(token: str) -> dict | None:
         return info
 
     pv = info.get("pv")
+    if not pv:
+        return None
+
+    # 员工账号（手机号登录）不在 USERS 里，指纹要去库里比对自己那条 web_password。
+    # 不这样做的话，员工登录会成功但下一个请求就被判失效 —— 表现是"刚登进去就被踢出来"。
+    emp_id = info.get("employee_id")
+    if emp_id:
+        if db is None:      # 没有 db 的调用点（扫码轮询等）不做指纹校验
+            return info
+        from app.models.production import Employee
+
+        emp = db.query(Employee).filter(Employee.id == emp_id).first()
+        if not emp or not emp.web_password:
+            return None
+        return info if password_fingerprint(emp.web_password) == pv else None
+
     user = USERS.get(info.get("username", ""))
-    if not pv or not user or password_fingerprint(user["password"]) != pv:
+    if not user or password_fingerprint(user["password"]) != pv:
         return None
     return info
 
@@ -116,6 +132,9 @@ class LoginResponse(BaseModel):
     name: str
     role: str
     position: str
+    # 是否超级管理员。前端据此决定要不要显示「授超管」这类入口 ——
+    # 注意这只是界面控制，真正的权限判定在后端每个接口上，前端不可信。
+    is_super: bool = False
 
 
 class UserInfo(BaseModel):
@@ -123,39 +142,6 @@ class UserInfo(BaseModel):
     name: str
     role: str
     position: str
-
-
-@router.post("/login", response_model=LoginResponse)
-def login(req: LoginRequest, request: Request):
-    """账号密码登录。
-
-    失败一律报同一句话，不区分「账号不存在」和「密码错」—— 分开报等于告诉别人
-    哪些账号是真的。失败计数按 IP 与账号分别累计，任一超限就锁 5 分钟。
-    """
-    ip = _client_ip(request)
-    wait = login_throttle.blocked_for(ip, req.username)
-    if wait:
-        raise HTTPException(
-            429,
-            f"密码错误次数太多，请 {max(1, wait // 60)} 分钟后再试",
-            headers={"Retry-After": str(wait)},
-        )
-
-    user = USERS.get(req.username)
-    stored = user["password"] if user else ""
-    if is_hashed(stored):
-        ok = verify_password(req.password, stored)
-    else:
-        # 明文只在本地开发/漏配 WEB_USERS 时出现（启动日志会警告），
-        # 仍用定长比较，避免按字符提前返回泄露时序
-        ok = bool(stored) and hmac.compare_digest(req.password, stored)
-    if not ok:
-        login_throttle.record_failure(ip, req.username)
-        raise HTTPException(401, "用户名或密码错误")
-
-    login_throttle.clear(ip, req.username)
-    # 会话签发与扫码登录共用 _issue_session，两种方式拿到的 token 完全同构
-    return _issue_session(req.username, user)
 
 
 def _client_ip(request: Request) -> str:
@@ -170,18 +156,67 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-@router.get("/me", response_model=UserInfo)
-def get_me(authorization: str = Header("")):
-    token = authorization.replace("Bearer ", "")
-    info = _get_token(token)
-    if not info:
-        raise HTTPException(401, "未登录或已过期")
-    return UserInfo(
-        username=info["username"],
-        name=info["name"],
-        role=info["role"],
-        position=info.get("position", ""),
-    )
+@router.post("/login", response_model=LoginResponse)
+def login(
+    req: LoginRequest, request: Request, db: Session = Depends(get_db)
+):
+    """账号密码登录。两套账号并存：
+
+      * .env 的 WEB_USERS —— 后台固定账号（管理员/超管）
+      * 员工表 —— 超管在「员工管理」里逐个授权，用**手机号 + 密码**登录
+
+    失败一律报同一句话，不区分「账号不存在」和「密码错」—— 分开报等于告诉别人
+    哪些账号是真的。失败计数按 IP 与账号分别累计，任一超限就锁 5 分钟。
+    """
+    from app.models.production import Employee
+
+    ip = _client_ip(request)
+    wait = login_throttle.blocked_for(ip, req.username)
+    if wait:
+        raise HTTPException(
+            429,
+            f"密码错误次数太多，请 {max(1, wait // 60)} 分钟后再试",
+            headers={"Retry-After": str(wait)},
+        )
+
+    user = USERS.get(req.username)
+    if user is not None:
+        stored = user["password"]
+        if is_hashed(stored):
+            ok = verify_password(req.password, stored)
+        else:
+            # 明文只在本地开发/漏配 WEB_USERS 时出现（启动日志会警告），
+            # 仍用定长比较，避免按字符提前返回泄露时序
+            ok = bool(stored) and hmac.compare_digest(req.password, stored)
+        payload = user
+    else:
+        # 员工账号：用手机号登录。web_password 为空 = 从没被授权，直接算失败 ——
+        # 这样「员工存在但没授权」和「员工不存在」对外表现一致。
+        emp = db.query(Employee).filter(Employee.phone == req.username).first()
+        stored = (emp.web_password or "") if emp else ""
+        ok = bool(stored) and verify_password(req.password, stored)
+        payload = (
+            {
+                "name": emp.name,
+                # 只用于生成密码指纹（改密码后旧 token 失效），不会出现在响应里
+                "password": stored,
+                # 超管才给 admin 角色；普通授权的员工仍按自己的工种看模块
+                "role": "admin" if emp.is_super_admin else "employee",
+                "position": emp.position,
+                "is_super": bool(emp.is_super_admin),
+                "employee_id": emp.id,
+            }
+            if emp
+            else {}
+        )
+
+    if not ok:
+        login_throttle.record_failure(ip, req.username)
+        raise HTTPException(401, "用户名或密码错误")
+
+    login_throttle.clear(ip, req.username)
+    # 会话签发与扫码登录共用 _issue_session，两种方式拿到的 token 完全同构
+    return _issue_session(req.username, payload)
 
 
 def get_current_user(
@@ -190,7 +225,7 @@ def get_current_user(
     db: Session = Depends(get_db),
 ):
     token = authorization.replace("Bearer ", "")
-    info = _get_token(token)
+    info = _get_token(token, db)
     if not info:
         raise HTTPException(401, "未登录或已过期")
     # 把操作者挂在本次请求的 Session 上，业务代码写审计日志时不必再层层传 user
@@ -228,7 +263,11 @@ def require_admin(user: dict = Depends(get_current_user)):
     # role 没写 admin，就会被挡在权限页外，提示"需要管理员权限"。
     from app.models.production import ADMIN_POSITIONS
 
-    if user.get("role") == "admin" or user.get("position") in ADMIN_POSITIONS:
+    if (
+        user.get("role") == "admin"
+        or user.get("position") in ADMIN_POSITIONS
+        or user.get("is_super")
+    ):
         return user
     raise HTTPException(403, "需要管理员权限")
 
@@ -241,7 +280,9 @@ def require_super_admin(user: dict = Depends(get_current_user)):
     """
     from app.models.production import POSITION_SUPER_ADMIN
 
-    if user.get("position") != POSITION_SUPER_ADMIN:
+    # OR 上 is_super：超管既能由 .env 账号的岗位授予，也能由「员工被授权为超管」
+    # 得到（那种情况下员工岗位还是操作工/质检，不能改，否则丢了小程序权限）
+    if user.get("position") != POSITION_SUPER_ADMIN and not user.get("is_super"):
         raise HTTPException(403, "只有超级管理员可以查看操作记录")
     return user
 
@@ -258,18 +299,28 @@ def _issue_session(username: str, user: dict) -> LoginResponse:
         "name": user["name"],
         "role": user["role"],
         "position": user["position"],
+        # 只有员工账号（手机号登录）会带这两个；配置账号靠 position 判定
+        "is_super": bool(user.get("is_super")),
+        "employee_id": str(user.get("employee_id") or ""),
         "is_test": False,
         # 会话类型标记。之前靠「有没有 username」区分 web 与小程序，
         # 结果小程序的 username 是手机号，被当成 web 会话拿去校验密码指纹，
         # 校验必然失败 → 登录后被立刻踢出去。现在两边显式打标记。
         "kind": "web",
         # 密码指纹：改密码后这里对不上，旧 token 自动失效（不用维护吊销表）
-        "pv": password_fingerprint(user["password"]),
+        # 员工账号的 payload 也带 web_password 哈希，指纹才有效 ——
+        # 超管重置某员工密码后，他手上的旧 token 会立刻失效
+        "pv": password_fingerprint(user.get("password") or ""),
         # 12 小时：车间公用电脑挂着登录过夜，等于整晚敞着门
         "expires": (datetime.now() + timedelta(hours=12)).isoformat(),
     })
     return LoginResponse(
-        token=token, name=user["name"], role=user["role"], position=user["position"]
+        token=token,
+        name=user["name"],
+        role=user["role"],
+        position=user["position"],
+        is_super=bool(user.get("is_super"))
+        or user.get("position") == "超级管理员",
     )
 
 
