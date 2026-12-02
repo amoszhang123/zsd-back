@@ -220,9 +220,17 @@ def require_admin(user: dict = Depends(get_current_user)):
     此前 web 侧的 CRUD 路由都没挂鉴权，只有 /api/mp/* 自己校验岗位；权限配置的读写
     会直接决定别人能看到哪些模块，所以这里必须挡住非 admin。
     """
-    if user.get("role") != "admin":
-        raise HTTPException(403, "需要管理员权限")
-    return user
+    # 以**岗位**为准，role 只作兼容。
+    #
+    # 系统里有两个身份字段：role（admin/operator，历史遗留）和 position（岗位）。
+    # 权限系统一直按 position 走（模块可见性、审计日志门禁都是），
+    # 但这里原本只认 role —— 于是新建「超级管理员」账号时，岗位写对了、
+    # role 没写 admin，就会被挡在权限页外，提示"需要管理员权限"。
+    from app.models.production import ADMIN_POSITIONS
+
+    if user.get("role") == "admin" or user.get("position") in ADMIN_POSITIONS:
+        return user
+    raise HTTPException(403, "需要管理员权限")
 
 
 def require_super_admin(user: dict = Depends(get_current_user)):
