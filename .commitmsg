@@ -1,0 +1,25 @@
+修 ensure_schema 永远补不上 TEXT 列（audit_logs.snapshot 缺了一周）
+
+现象：操作记录页面打开就 500，报 Unknown column 'audit_logs.snapshot'。
+表里确实缺列，而 ensure_schema 每次启动都在跑、每次都在失败。
+
+根因（三个问题叠加，互相掩护）：
+1. _TYPE_DEFAULT 给 TEXT 配了 ''，生成的 DDL 是
+   ADD COLUMN snapshot TEXT NOT NULL DEFAULT ''，
+   而 MySQL 不允许 TEXT/BLOB/JSON 带默认值（错误 1101）→ 必然失败
+2. 失败被记成 warning「补列失败（并发时属正常）」——
+   把「语法上不可能成功」伪装成「正常现象」，一周没人管
+3. deploy.sh 里写的是管道接 tail 再判断，管道退出码取 tail 的，
+   永远为 0，所以部署时一直显示「表结构已对齐」
+
+修：
+- TEXT/TINYTEXT/MEDIUMTEXT/LONGTEXT/BLOB/JSON/GEOMETRY 不再生成默认值，
+  这类列一律放宽为可空（宁可少一个约束，也不能让它永远加不上）
+- 失败分级：撞 Duplicate column（并发）走 info，其它走 ERROR，
+  不再混在 warning 里
+- deploy.sh 改为 if 包裹命令接退出码（脚本开了 set -e，
+  直接命令替换失败会终止部署，走不到告警）
+
+验证：_column_ddl 对 Text 生成 ADD COLUMN a TEXT（无 NOT NULL 无 DEFAULT）；
+VARCHAR/INTEGER 仍带 NOT NULL DEFAULT。
+线上已手动 ALTER 补上 snapshot，本修复保证以后加 TEXT 列不再踩。

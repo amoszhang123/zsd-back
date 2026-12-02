@@ -109,10 +109,21 @@ ok "容器已启动"
 # 结果就是「代码上线、库没改」→ 查询报 Unknown column → 全站 500。
 # ensure_schema 只补缺失的列（不删不改），幂等，失败也不阻断部署。
 info "4.5/6 对齐表结构（补齐模型新增的列）..."
-if $COMPOSE exec -T web python -m app.ensure_schema 2>&1 | tail -20; then
+# 注意不能写成 `if ... | tail -20; then`：管道的退出码取的是 tail 的，
+# 永远为 0，ensure_schema 失败也会显示"已对齐"。必须单独接退出码。
+# 也不能写成 `SCHEMA_OUT=$(...)` 再取 $?：脚本开了 set -e，
+# 命令替换失败会直接终止整个部署，后面的告警根本执行不到。
+# if 条件里的命令失败不触发 set -e，所以用这种方式接退出码。
+if SCHEMA_OUT=$($COMPOSE exec -T web python -m app.ensure_schema 2>&1); then
+    SCHEMA_RC=0
+else
+    SCHEMA_RC=1
+fi
+printf '%s\n' "$SCHEMA_OUT" | tail -20
+if [ "$SCHEMA_RC" -eq 0 ]; then
     ok "表结构已对齐"
 else
-    warn "表结构对齐失败，服务仍会启动，但涉及新列的接口会报错，请检查上面的输出"
+    warn "表结构对齐失败（上面带 ! 的行就是原因）：服务仍会启动，但涉及新列的接口会 500"
 fi
 
 #----------- 5. 健康检查 -----------#

@@ -208,17 +208,29 @@ def _column_ddl(table: str, col) -> str:
 
     ddl = str(CreateColumn(col).compile(dialect=engine.dialect))
     if not col.nullable and col.server_default is None:
-        lit = _TYPE_DEFAULT.get(type(col.type).__name__.upper())
+        type_name = type(col.type).__name__.upper()
+        lit = None if type_name in _NO_DEFAULT_TYPES else _TYPE_DEFAULT.get(type_name)
         if lit is None:
-            # 复合类型（枚举、JSON 等）拿不准，就地放宽为可空，宁可少约束也别卡住启动
+            # TEXT/BLOB/JSON 不能有默认值，复合类型（枚举等）也拿不准 ——
+            # 就地放宽为可空：宁可少一个约束，也别让这一列永远加不上
             ddl = ddl.replace(" NOT NULL", "")
         else:
             ddl += f" DEFAULT {lit}"
     return f"ALTER TABLE `{table}` ADD COLUMN {ddl}"
 
 
+# MySQL 不允许 TEXT/BLOB/JSON 列带默认值（错误 1101）。
+# 这里原本给 TEXT 配了 ''，导致**所有后加的 TEXT 列永远补不上**，
+# 而失败提示写的是「并发时属正常」，把真原因盖住了一周
+# （audit_logs.snapshot 就这样一直缺列，页面打开就 500）。
+_NO_DEFAULT_TYPES = {
+    "TEXT", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT",
+    "BLOB", "TINYBLOB", "MEDIUMBLOB", "LONGBLOB",
+    "JSON", "GEOMETRY",
+}
+
 _TYPE_DEFAULT = {
-    "STRING": "''", "VARCHAR": "''", "TEXT": "''", "CHAR": "''",
+    "STRING": "''", "VARCHAR": "''", "CHAR": "''",
     "INTEGER": "0", "BIGINT": "0", "SMALLINT": "0", "TINYINT": "0",
     "BOOLEAN": "0",
     "NUMERIC": "0", "DECIMAL": "0", "FLOAT": "0", "REAL": "0", "DOUBLE": "0",
@@ -243,7 +255,7 @@ def ensure_schema(apply: bool = True) -> dict[str, list[str]]:
     import app.models  # noqa: F401  确保所有模型都已注册到 metadata
     from sqlalchemy import inspect
 
-    result: dict[str, list[str]] = {"added": [], "failed": [], "extra": []}
+    result: dict[str, list[str]] = {"added": [], "failed": [], "raced": [], "extra": []}
     try:
         insp = inspect(engine)
         existing_tables = set(insp.get_table_names())
@@ -262,16 +274,25 @@ def ensure_schema(apply: bool = True) -> dict[str, list[str]]:
                     with engine.begin() as conn:
                         conn.execute(text(_column_ddl(table_name, col)))
                     result["added"].append(f"{table_name}.{col.name}")
-                except Exception as e:  # 并发 ADD 撞 Duplicate column 属正常
-                    result["failed"].append(f"{table_name}.{col.name}: {str(e)[:90]}")
+                except Exception as e:
+                    msg = str(e)[:120]
+                    # 多 worker 同时启动会撞 Duplicate column，属正常；
+                    # 其它错误（比如 TEXT 不能带默认值）是真问题，必须醒目
+                    if "Duplicate column" in msg or "1060" in msg:
+                        result["raced"].append(f"{table_name}.{col.name}")
+                    else:
+                        result["failed"].append(f"{table_name}.{col.name}: {msg}")
             result["extra"].extend(
                 f"{table_name}.{c}" for c in sorted(have - {c.name for c in table.columns})
             )
         if apply and result["added"]:
             logging.warning("表结构已补齐: %s", ", ".join(result["added"]))
         if apply:
+            # 并发撞列名的走 info；真正的失败用 ERROR，别让它在 warning 堆里沉底
+            for item in result.get("raced", []):
+                logging.info("列已存在（并发添加，正常）: %s", item)
             for item in result["failed"]:
-                logging.warning("补列失败（并发时属正常）: %s", item)
+                logging.error("补列失败（需人工处理）: %s", item)
     except Exception as e:
         logging.warning("检查表结构失败，跳过: %s", e)
     return result
