@@ -32,6 +32,11 @@ class CostRecord(TenantScoped, Base):
     remark: Mapped[str] = mapped_column(String(500), default="")
     purchase_date: Mapped[date] = mapped_column(Date, index=True)
 
+    # 经办人 = 录入这条账的人（不是采购人去买的那个"经办"，是系统里的操作人）。
+    # 存快照而不是每次 join 员工表：员工离职被删后，历史账上的人名不能跟着消失。
+    created_by_id: Mapped[str] = mapped_column(String(40), default="", index=True)
+    created_by_name: Mapped[str] = mapped_column(String(50), default="")
+
     # —— 纳入物料库存（见 routers/materials.py 的 stock-in 接口）——
     # 入库的唯一来源就是这里：一条成本记录最多只能纳入一次，撤销后这三列清空。
     # stocked_qty 单独存而不是直接用 quantity：以后若允许「一条成本只纳一部分」，

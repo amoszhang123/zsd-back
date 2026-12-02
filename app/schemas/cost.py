@@ -73,6 +73,9 @@ class CostInvoiceOut(BaseModel):
 
 class CostRecordOut(BaseModel):
     id: int
+    # 经办人（录入人）。历史记录可能为空 —— 这两列是后加的，老账没法准确补
+    created_by_id: str = ""
+    created_by_name: str = ""
     category: str
     spec: str = ""
     quantity: float = 0.0

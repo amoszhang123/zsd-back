@@ -63,6 +63,8 @@ def _to_out(
     items = invoices or []
     return CostRecordOut(
         id=record.id,
+        created_by_id=record.created_by_id or "",
+        created_by_name=record.created_by_name or "",
         category=record.category,
         spec=record.spec,
         quantity=record.quantity,
@@ -186,7 +188,14 @@ def create_cost_record(req: CostRecordIn, db: Session) -> CostRecordOut:
     新建时必然是「未入库」，两个端都不可能绕过那道流程。
     is_test 不用管 —— Session 的 before_flush 会按当前 token 自动打标。
     """
-    record = CostRecord(**req.model_dump())
+    # 经办人 = 当前登录人（谁录的这笔账）。web 端是后台账号，小程序是员工，
+    # 都从同一个 actor 取，不在入参里让前端传 —— 传了就能被伪造成别人。
+    who = audit.current_actor(db)
+    record = CostRecord(
+        **req.model_dump(),
+        created_by_id=str(who.get("user_id") or ""),
+        created_by_name=audit.display_name(db, str(who.get("user_name") or ""))[:50],
+    )
     db.add(record)
     db.flush()
     audit.record(
