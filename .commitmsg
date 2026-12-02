@@ -1,25 +1,18 @@
-修 ensure_schema 永远补不上 TEXT 列（audit_logs.snapshot 缺了一周）
+操作记录里的操作人显示成手机号，改为姓名
 
-现象：操作记录页面打开就 500，报 Unknown column 'audit_logs.snapshot'。
-表里确实缺列，而 ensure_schema 每次启动都在跑、每次都在失败。
+根因：小程序登录时 token 的 name 直接写成了 phone
+（wx_login / sms_login 两处都是 "name": phone），审计日志照抄，
+于是「操作人」全是一串号码，看日志还得拿手机号反查员工，等于没记操作人。
 
-根因（三个问题叠加，互相掩护）：
-1. _TYPE_DEFAULT 给 TEXT 配了 ''，生成的 DDL 是
-   ADD COLUMN snapshot TEXT NOT NULL DEFAULT ''，
-   而 MySQL 不允许 TEXT/BLOB/JSON 带默认值（错误 1101）→ 必然失败
-2. 失败被记成 warning「补列失败（并发时属正常）」——
-   把「语法上不可能成功」伪装成「正常现象」，一周没人管
-3. deploy.sh 里写的是管道接 tail 再判断，管道退出码取 tail 的，
-   永远为 0，所以部署时一直显示「表结构已对齐」
+三层修：
+1. audit.display_name：落库前如果 user_name 是手机号就查员工表补姓名。
+   放这一层是因为已签发的 token 还有效（24 小时），只改登录接口治不了旧 token；
+   也避免 web / 小程序 / 扫码几条路径各改一遍漏掉一条。
+   结果按手机号缓存在 Session 上，一次请求只查一次库。
+2. 两个登录接口查一次 Employee，token 里直接放姓名（新 token 源头就对）。
+3. /api/audit/options 的人员下拉补手机号索引 —— 从 mp 来的日志 user_id
+   也是手机号，只按工号查会继续显示号码。
 
-修：
-- TEXT/TINYTEXT/MEDIUMTEXT/LONGTEXT/BLOB/JSON/GEOMETRY 不再生成默认值，
-  这类列一律放宽为可空（宁可少一个约束，也不能让它永远加不上）
-- 失败分级：撞 Duplicate column（并发）走 info，其它走 ERROR，
-  不再混在 warning 里
-- deploy.sh 改为 if 包裹命令接退出码（脚本开了 set -e，
-  直接命令替换失败会终止部署，走不到告警）
-
-验证：_column_ddl 对 Text 生成 ADD COLUMN a TEXT（无 NOT NULL 无 DEFAULT）；
-VARCHAR/INTEGER 仍带 NOT NULL DEFAULT。
-线上已手动 ALTER 补上 snapshot，本修复保证以后加 TEXT 列不再踩。
+验证：手机号能查到员工 → 返回姓名；查不到 → 原样保留（不吞数据）；
+非手机号与空值不受影响。
+存量数据用 SQL 按 employees.phone 回填（见部署说明）。

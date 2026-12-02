@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 
 from sqlalchemy.orm import Session
@@ -36,6 +37,38 @@ def set_actor(db: Session, actor: dict | None) -> None:
         db.info[_ACTOR_KEY] = actor or {}
     except Exception:  # noqa: BLE001 - 记不下来也不能影响业务
         pass
+
+
+_PHONE_RE = re.compile(r"^1[3-9]\d{9}$")
+
+
+def display_name(db: Session | None, raw: str) -> str:
+    """把手机号换成人名。
+
+    小程序 token 里的 name 一直是手机号（登录时只拿到了 phone），
+    于是审计日志的「操作人」全显示成一串数字 —— 看日志的人得再拿手机号去员工表
+    反查是谁，等于没记操作人。
+
+    在这里兜底而不是只改登录接口：已签发的 token 还有效（24 小时），
+    而且 web/小程序/扫码几条登录路径都要覆盖，放一处最不容易漏。
+    查到的结果按手机号缓存在 Session 上，一次请求只查一次。
+    """
+    raw = str(raw or "")
+    if not _PHONE_RE.match(raw):
+        return raw
+    if db is None:
+        return raw
+    cache = db.info.setdefault("_actor_name_cache", {})
+    if raw in cache:
+        return cache[raw]
+    try:
+        from app.models.production import Employee
+
+        emp = db.query(Employee).filter(Employee.phone == raw).first()
+        cache[raw] = emp.name if emp and emp.name else raw
+    except Exception:  # noqa: BLE001
+        cache[raw] = raw
+    return cache[raw]
 
 
 def current_actor(db: Session | None) -> dict:
@@ -101,7 +134,7 @@ def record(
         who = actor if actor is not None else current_actor(db)
         row = AuditLog(
             user_id=str(who.get("user_id") or ""),
-            user_name=str(who.get("user_name") or ""),
+            user_name=display_name(db, str(who.get("user_name") or "")),
             user_kind=str(who.get("user_kind") or ""),
             action=action,
             module=module,

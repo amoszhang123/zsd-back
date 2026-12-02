@@ -155,8 +155,14 @@ def options(db: Session = Depends(get_db)):
         .distinct()
         .all()
     )
-    # 有工号的补一次现名（改过名的用最新名字），查不到的保留日志里的名字
-    emp_names = {e.id: e.name for e in db.query(Employee).all()}
+    # 有工号的补一次现名（改过名的用最新名字），查不到的保留日志里的名字。
+    #
+    # 同时按手机号建一份索引：小程序 token 的 username 是手机号，
+    # 所以从 mp 来的日志 user_id 也是一串号码。只按工号查的话，
+    # 筛选列表里还是显示手机号 —— 看日志的人根本不知道那是谁。
+    all_emp = db.query(Employee).all()
+    emp_names = {e.id: e.name for e in all_emp}
+    emp_by_phone = {e.phone: e.name for e in all_emp if e.phone}
     people = []
     seen = set()
     for uid, name, kind in users:
@@ -165,7 +171,7 @@ def options(db: Session = Depends(get_db)):
         seen.add(uid)
         people.append({
             "user_id": uid,
-            "user_name": emp_names.get(uid) or name or uid,
+            "user_name": emp_names.get(uid) or emp_by_phone.get(uid) or name or uid,
             "user_kind": kind or "",
         })
     people.sort(key=lambda x: x["user_name"])

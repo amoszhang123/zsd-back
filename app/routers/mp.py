@@ -306,7 +306,7 @@ def _resolve_wx_phone(code: str) -> str:
 
 
 @router.post("/wx-login", response_model=WxLoginResponse)
-def wx_login(req: WxLoginRequest):
+def wx_login(req: WxLoginRequest, db: Session = Depends(get_db)):
     # 配了 AppID/Secret 就走真实 code2session；没配时用 .env 的 MP_MOCK_PHONE 兜底，
     # 方便开发者工具（测试号跑不通 code2session）与真机调试。
     # 线上（APP_ENV=production）绝不走 mock：否则任何人 POST 一个 code=mock 就能拿到
@@ -320,12 +320,17 @@ def wx_login(req: WxLoginRequest):
     else:
         raise HTTPException(503, "未配置 WX_APPID/WX_APP_SECRET，也未配置 MP_MOCK_PHONE")
 
+    # token 里的 name 要放**姓名**：审计日志、界面问候语都读它。
+    # 以前直接写 phone，导致操作记录的操作人是一串手机号。
+    emp = db.query(Employee).filter(Employee.phone == phone).first()
+    display = emp.name if emp and emp.name else phone
+
     token = secrets.token_hex(24)
     _set_token(token, {               # 原来 TOKENS[token] = {...}
         # kind=mp：小程序会话没有密码的概念，不能套用 web 的密码指纹校验
         "kind": "mp",
         "username": phone,
-        "name": phone,
+        "name": display,
         "role": "employee",
         "phone": phone,
         "expires": (datetime.now() + timedelta(hours=24)).isoformat(),
@@ -438,7 +443,7 @@ class MpSmsLoginRequest(BaseModel):
 
 
 @router.post("/sms-login", response_model=WxLoginResponse)
-def sms_login(req: MpSmsLoginRequest):
+def sms_login(req: MpSmsLoginRequest, db: Session = Depends(get_db)):
     """固定验证码登录。签发的 token 与 wx-login 完全同构，只多一个 is_test 标记 ——
     数据域由这个标记决定，登录之后的流程一行都不用改。"""
     _require_sms_enabled()
@@ -459,12 +464,15 @@ def sms_login(req: MpSmsLoginRequest):
         data.pop(phone, None)
         _save_sms_sent(data)
 
+    emp = db.query(Employee).filter(Employee.phone == phone).first()
+    display = emp.name if emp and emp.name else phone
+
     token = secrets.token_hex(24)
     _set_token(token, {
         # kind=mp：小程序会话没有密码的概念，不能套用 web 的密码指纹校验
         "kind": "mp",
         "username": phone,
-        "name": phone,
+        "name": display,
         "role": "employee",
         "phone": phone,
         "is_test": True,
