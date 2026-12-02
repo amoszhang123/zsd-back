@@ -595,7 +595,7 @@ def mp_qr_login_scan(
         # 测试账号岗位是「管理员」，不拦就会被映射到 web 的 admin 账号，
         # 等于把真实生产后台连同写权限一起交出去，隔离直接白做。
         raise HTTPException(403, "当前账号不支持登录管理后台")
-    return MpQrLoginScanOut(**scan_qr_login(req.challenge, emp.phone, emp.name, emp.position))
+    return MpQrLoginScanOut(**scan_qr_login(req.challenge, emp.phone, emp.name, emp.position, db))
 
 
 @router.post("/qr-login/confirm")
@@ -604,7 +604,7 @@ def mp_qr_login_confirm(
 ):
     """手机上点「确认登录」：签发 web 会话，web 端下一次轮询即登录成功。"""
     emp = _current_employee(user, db)
-    return {"ok": True, "account_name": confirm_qr_login(req.challenge, emp.phone)}
+    return {"ok": True, "account_name": confirm_qr_login(req.challenge, emp.phone, db)}
 
 
 @router.post("/qr-login/cancel")

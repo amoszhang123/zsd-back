@@ -466,8 +466,21 @@ def poll_qr_login(challenge: str):
     return QrLoginStatusResponse(status=record["status"])
 
 
-def scan_qr_login(challenge: str, phone: str, employee_name: str, position: str) -> dict:
-    """小程序扫码：按工种匹配 web 账号，标记为「已扫码待确认」。
+def scan_qr_login(
+    challenge: str,
+    phone: str,
+    employee_name: str,
+    position: str,
+    db: Session | None = None,
+) -> dict:
+    """小程序扫码：标记为「已扫码待确认」。
+
+    身份规则（按优先级）：
+      1. **本人有后台权限**（员工表里设过 web_password）→ 按本人身份登录。
+         这是后加的能力：以前后台只有 admin/operator 两个账号，扫码只能
+         「按工种借用」一个现成账号，于是被授权超管的操作工扫码进来还是「操作员」，
+         看不到操作记录；而质检/编程干脆被拒（没有对应工种账号）。
+      2. 本人没有后台权限 → 维持原逻辑，按工种借用 WEB_USERS 里的账号（向后兼容）。
 
     只由 routers/mp.py 的鉴权接口调用，扫码人身份取自小程序自己的 token。
     """
@@ -479,6 +492,34 @@ def scan_qr_login(challenge: str, phone: str, employee_name: str, position: str)
     if record["status"] != QR_STATUS_PENDING:
         raise HTTPException(409, "该二维码已被扫描")
 
+    # 先看本人有没有被授权过后台
+    emp = None
+    if db is not None:
+        from app.models.production import Employee
+
+        emp = db.query(Employee).filter(Employee.phone == phone).first()
+
+    if emp is not None and emp.web_password:
+        record.update({
+            "status": QR_STATUS_SCANNED,
+            "phone": phone,
+            "employee_name": employee_name,
+            "username": phone,
+            "name": emp.name,
+            "role": "admin" if emp.is_super_admin else "employee",
+            "position": emp.position,
+            "employee_id": emp.id,
+            "is_super": bool(emp.is_super_admin),
+        })
+        _write_challenge(challenge, record)
+        return {
+            "account_name": emp.name,
+            "username": phone,
+            "position": emp.position,
+            "employee_name": employee_name,
+        }
+
+    # 本人没有后台权限：退回「按工种借账号」，保持改造前的行为
     matched = account_for_position(position)
     if not matched:
         raise HTTPException(403, f"工种「{position}」还没有对应的网页登录账号，不能扫码登录")
@@ -502,8 +543,12 @@ def scan_qr_login(challenge: str, phone: str, employee_name: str, position: str)
     }
 
 
-def confirm_qr_login(challenge: str, phone: str) -> str:
-    """手机上确认登录，签发 web 会话，返回登录账号的显示名。"""
+def confirm_qr_login(challenge: str, phone: str, db: Session | None = None) -> str:
+    """手机上确认登录，签发 web 会话，返回登录账号的显示名。
+
+    扫的是本人身份就按本人签发；扫的是借用来的工种账号就按那个账号签发。
+    两者只差 payload，会话结构完全一致。
+    """
     record = _read_challenge(challenge)
     if not record or record["status"] == QR_STATUS_EXPIRED:
         raise HTTPException(400, "二维码已过期，请在网页上刷新后重新扫描")
@@ -515,7 +560,24 @@ def confirm_qr_login(challenge: str, phone: str) -> str:
     if record["phone"] != phone:
         raise HTTPException(403, "只有扫码本人可以确认这次登录")
 
-    session = _issue_session(record["username"], USERS[record["username"]])
+    employee_id = record.get("employee_id")
+    if employee_id and db is not None:
+        from app.models.production import Employee
+
+        emp = db.query(Employee).filter(Employee.id == employee_id).first()
+        # 扫码到确认之间可能被收权了 —— 这时不能只信 challenge 里那份快照
+        if not emp or not emp.web_password:
+            raise HTTPException(400, "你的后台权限已被收回，请重新扫码")
+        session = _issue_session(phone, {
+            "name": emp.name,
+            "password": emp.web_password,
+            "role": "admin" if emp.is_super_admin else "employee",
+            "position": emp.position,
+            "is_super": bool(emp.is_super_admin),
+            "employee_id": emp.id,
+        })
+    else:
+        session = _issue_session(record["username"], USERS[record["username"]])
     record.update({"status": QR_STATUS_CONFIRMED, "token": session.token})
     _write_challenge(challenge, record)
     return session.name
