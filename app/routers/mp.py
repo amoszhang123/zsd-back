@@ -81,6 +81,9 @@ from app.routers.contracts import (
     update_contract_status,
 )
 from app.routers.costs import (
+    create_batch,
+    list_batches,
+    upload_batch_invoice,
     attach_invoice,
     create_cost_record,
     get_cost_or_404,
@@ -142,6 +145,7 @@ from app.schemas.contract import (
     ContractSummary,
 )
 from app.schemas.cost import CostInvoiceOut, CostRecordIn, CostRecordOut
+from app.schemas.cost import CostBatchIn, CostBatchOut
 from app.schemas.attendance import (
     AttendanceCalendarOut,
     ClockIn,
@@ -2692,6 +2696,41 @@ def submit_my_judgment(
 # 改数、删记录、入库都涉及账实一致，错误代价高且需要看全局上下文，
 # 留在 web 端。现场真正高频的是两件事 —— 买完当场记一笔、拍张发票补上去。
 # 录错了不提供撤销，卡片展开区和列表顶部都提示「要改请到 web 端」。
+
+
+@router.get("/costs/batches", response_model=list[CostBatchOut])
+def mp_list_cost_batches(user=Depends(_get_mp_user), db: Session = Depends(get_db)):
+    """采购单列表（带发票与合计）。与 web 端同一个 list_batches。"""
+    _require_admin(user, db, "成本管理")
+    return list_batches(db)
+
+
+@router.post("/costs/batches", response_model=CostBatchOut)
+def mp_create_cost_batch(
+    req: CostBatchIn,
+    user=Depends(_get_mp_user),
+    db: Session = Depends(get_db),
+):
+    """建一张采购单。业务逻辑全走 costs.create_batch，与 web 同一条路径。
+
+    这里只负责把门：成本是财务数据，车间员工 403。
+    **不能省这一步**：web 的 /api/costs/batches 只要求登录，
+    小程序若直接调它，车间员工拿着自己的 mp token 就能建单录支出。
+    """
+    _require_admin(user, db, "成本管理")
+    return create_batch(req, db)
+
+
+@router.post("/costs/batches/{batch_id}/invoices", response_model=CostInvoiceOut)
+async def mp_upload_batch_invoice(
+    batch_id: int,
+    file: UploadFile = File(...),
+    user=Depends(_get_mp_user),
+    db: Session = Depends(get_db),
+):
+    """给采购单传发票（手机拍照/相册）。校验与落盘走 web 同一个实现。"""
+    _require_admin(user, db, "成本管理")
+    return await upload_batch_invoice(batch_id, file, source="mp", db=db)
 
 
 @router.get("/costs", response_model=list[CostRecordOut])
