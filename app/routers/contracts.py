@@ -28,6 +28,7 @@ from app.schemas.contract import (
     ContractImport,
     ContractParseOut,
     ContractItemOut,
+    ContractItemDeliveryUpdate,
     ContractItemQuantityUpdate,
     ContractStatusUpdate,
     ContractSummary,
@@ -403,6 +404,70 @@ def update_contract_item_quantity(
     )
     db.commit()
     db.refresh(contract)
+    return _to_detail(db, contract, _locked_item_ids(db, contract))
+
+
+@router.patch("/{contract_id}/items/{item_id}/delivery", response_model=ContractDetail)
+def update_contract_item_delivery(
+    contract_id: str,
+    item_id: int,
+    req: ContractItemDeliveryUpdate,
+    db: Session = Depends(get_db),
+):
+    """修改单条合同明细的交期，并同步到对应工单。
+
+    与改数量不同：**已开工的明细也允许改交期**。数量进生产记录后改了会让完工数、
+    质检批次对不上，而交期只是计划时间 —— 客户改期是常事，拦着反而要人工绕。
+    """
+    contract = (
+        db.query(Contract)
+        .options(joinedload(Contract.items))
+        .filter(Contract.id == contract_id)
+        .first()
+    )
+    if not contract:
+        raise HTTPException(404, f"合同不存在: {contract_id}")
+
+    item = next((i for i in contract.items if i.id == item_id), None)
+    if not item:
+        raise HTTPException(404, f"合同 {contract_id} 下没有明细 #{item_id}")
+
+    raw = (req.delivery or "").strip()
+    parsed = _parse_delivery_date(raw) if raw else None
+    if raw and parsed is None:
+        # 宁可拒绝也不要把工单交期清空：清空后这张单在生产管理里就不再参与超期预警
+        raise HTTPException(
+            400, f"「{raw}」不是有效日期，请按 2026-12-10 这样填写"
+        )
+
+    old = item.delivery or ""
+    old_deadline = None
+    order = db.get(Order, item.order_id) if item.order_id else None
+    if order:
+        old_deadline = order.deadline
+
+    if old == raw and (not order or old_deadline == parsed):
+        return _to_detail(db, contract, _locked_item_ids(db, contract))
+
+    item.delivery = raw
+    item.updated_at = datetime.now()
+    if order:
+        order.deadline = parsed
+
+    changes = [{
+        "field": "delivery", "label": "交期",
+        "before": str(old_deadline or old or "空"),
+        "after": str(parsed or raw or "空"),
+    }]
+    audit.record(
+        db, action="update", module="contracts",
+        target_id=f"{contract_id}#{item_id}",
+        target_label=f"合同 {contract.purchase_no or contract_id} 明细 #{item_id}",
+        summary=f"修改交期：{changes[0]['before']} → {changes[0]['after']}"
+                + (f"（已同步工单 {item.order_id}）" if order else "（该明细无工单）"),
+        changes=changes,
+    )
+    db.commit()
     return _to_detail(db, contract, _locked_item_ids(db, contract))
 
 

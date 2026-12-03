@@ -109,6 +109,17 @@ class ContractDetail(ContractSummary):
     items: list[ContractItemOut] = []
 
 
+class ContractItemDeliveryUpdate(BaseModel):
+    """改合同明细的交期。
+
+    空串表示清空交期（工单的 deadline 也会被清空）。
+    非空时必须是能解析成日期的写法 —— 解析不出来就拒绝，
+    否则会静默把工单交期置空，生产超期预警上就看不到这张单了。
+    """
+
+    delivery: str = Field(default="", max_length=20)
+
+
 class ContractParseItem(BaseModel):
     """解析出来的一条明细（还没入库，允许人工改）。"""
 
