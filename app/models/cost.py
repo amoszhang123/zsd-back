@@ -32,6 +32,11 @@ class CostRecord(TenantScoped, Base):
     remark: Mapped[str] = mapped_column(String(500), default="")
     purchase_date: Mapped[date] = mapped_column(Date, index=True)
 
+    # 属于哪张采购单。为空 = 改造前录入的单独一笔，列表里当单个物品展示。
+    # 明细仍冗余存 supplier / purchase_date：所有筛选、统计、导出都是按明细行算的，
+    # 只读批次的话这些 SQL 全部要改，而多存两个字段没有任何行为代价。
+    batch_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+
     # 经办人 = 录入这条账的人（不是采购人去买的那个"经办"，是系统里的操作人）。
     # 存快照而不是每次 join 员工表：员工离职被删后，历史账上的人名不能跟着消失。
     created_by_id: Mapped[str] = mapped_column(String(40), default="", index=True)
@@ -51,6 +56,39 @@ class CostRecord(TenantScoped, Base):
     )
 
 
+class CostBatch(TenantScoped, Base):
+    """一张采购单（批次）：一次买多个物品时，单头和发票挂这里，物品明细是 cost_records。
+
+    为什么要有这一层：一张发票可能对应十几个物品，而 cost_invoices 原来挂的是
+    单条 cost_record —— 买 10 个物品就要把同一张票传 10 次，或者只挂一条、
+    另外 9 条显示"无票"。供应商和购买日期同理，本来是一次采购的属性，却被
+    复制了 10 遍。
+
+    历史记录不迁移：batch_id 为空的老数据仍然当"单个物品"展示，
+    不动一行数据就没有算错账的风险。
+    """
+
+    __tablename__ = "cost_batches"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # 形如 CB20261203211605。用人眼能读出日期的格式，比自增 id 好沟通，
+    # 也不用额外维护每日序号（并发下自增序号会撞）。
+    batch_no: Mapped[str] = mapped_column(String(24), index=True, default="")
+
+    supplier: Mapped[str] = mapped_column(String(200), default="", index=True)
+    purchase_date: Mapped[date] = mapped_column(Date, index=True)
+    remark: Mapped[str] = mapped_column(String(500), default="")
+
+    # 发票上的金额，仅用于和明细合计对账（差额只提示不阻止：运费、折扣、
+    # 分次开票都会造成差异，硬校验会挡住正常录入）。0 = 没填。
+    invoice_amount: Mapped[float] = mapped_column(Double, default=0.0)
+    invoiced: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+
+    created_by_id: Mapped[str] = mapped_column(String(40), default="", index=True)
+    created_by_name: Mapped[str] = mapped_column(String(50), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
 class CostInvoice(TenantScoped, Base):
     """一张成本记录下的发票图片。
 
@@ -67,7 +105,10 @@ class CostInvoice(TenantScoped, Base):
     __tablename__ = "cost_invoices"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    cost_id: Mapped[int] = mapped_column(Integer, index=True)
+    # 老票挂在单条成本记录上，新票挂在采购单上 —— 两列并存，读的时候按批次优先。
+    # 不做数据迁移：老票的 cost_id 仍然有效，迁移反而多一次出错机会。
+    cost_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    batch_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
 
     file_path: Mapped[str] = mapped_column(String(200))
     filename: Mapped[str] = mapped_column(String(200), default="")

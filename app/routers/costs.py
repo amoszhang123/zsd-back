@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -10,9 +12,16 @@ from app.invoice_storage import (
     save_invoice_image,
     url_of,
 )
-from app.models.cost import CostInvoice, CostRecord
+from app.models.cost import CostBatch, CostInvoice, CostRecord
 from app.models.inventory import Material
-from app.schemas.cost import CostInvoiceOut, CostRecordIn, CostRecordOut, CostRecordUpdate
+from app.schemas.cost import (
+    CostBatchIn,
+    CostBatchOut,
+    CostInvoiceOut,
+    CostRecordIn,
+    CostRecordOut,
+    CostRecordUpdate,
+)
 
 router = APIRouter(prefix="/api/costs", tags=["costs"])
 
@@ -59,10 +68,14 @@ def _to_out(
     record: CostRecord,
     material: Material | None = None,
     invoices: list[CostInvoiceOut] | None = None,
+    batch: CostBatch | None = None,
 ) -> CostRecordOut:
     items = invoices or []
     return CostRecordOut(
         id=record.id,
+        batch_id=record.batch_id,
+        batch_no=batch.batch_no if batch else "",
+        batch_invoice_amount=batch.invoice_amount if batch else 0,
         created_by_id=record.created_by_id or "",
         created_by_name=record.created_by_name or "",
         category=record.category,
@@ -105,7 +118,8 @@ def get_cost_or_404(db: Session, record_id: int) -> CostRecord:
 def record_out(db: Session, record: CostRecord) -> CostRecordOut:
     """单条记录 → 出参（带物料名与发票）。web 与小程序共用，免得两边字段长得不一样。"""
     grouped = invoices_of(db, [record.id])
-    return _to_out(record, _material_of(db, record), grouped.get(record.id))
+    batch = db.get(CostBatch, record.batch_id) if record.batch_id else None
+    return _to_out(record, _material_of(db, record), grouped.get(record.id), batch)
 
 
 def list_cost_records(db: Session) -> list[CostRecordOut]:
@@ -121,7 +135,17 @@ def list_cost_records(db: Session) -> list[CostRecordOut]:
         .all()
     )
     grouped = invoices_of(db, [record.id for record, _ in rows])
-    return [_to_out(record, material, grouped.get(record.id)) for record, material in rows]
+    # 批次一次查完：列表可能有几百行，逐行 get 会把接口拖慢
+    batch_ids = {r.batch_id for r, _ in rows if r.batch_id}
+    batches = (
+        {b.id: b for b in db.query(CostBatch).filter(CostBatch.id.in_(batch_ids)).all()}
+        if batch_ids
+        else {}
+    )
+    return [
+        _to_out(record, material, grouped.get(record.id), batches.get(record.batch_id))
+        for record, material in rows
+    ]
 
 
 def attach_invoice(
@@ -218,6 +242,154 @@ _COST_LABELS = {
     "supplier": "供应商", "invoiced": "是否开票", "remark": "备注",
     "purchase_date": "采购日期",
 }
+
+
+# ============================ 采购单（批次） ============================
+
+def _batch_total(db: Session, batch_id: int) -> tuple[float, int]:
+    """一张单的明细合计与条数。金额按 单价×数量 现算，和明细口径一致。"""
+    rows = (
+        db.query(CostRecord.quantity, CostRecord.unit_price)
+        .filter(scoped(db, CostRecord), CostRecord.batch_id == batch_id)
+        .all()
+    )
+    return round(sum((q or 0) * (p or 0) for q, p in rows), 2), len(rows)
+
+
+def _batch_out(db: Session, batch: CostBatch) -> CostBatchOut:
+    invoices = (
+        db.query(CostInvoice)
+        .filter(scoped(db, CostInvoice), CostInvoice.batch_id == batch.id)
+        .order_by(CostInvoice.id.asc())
+        .all()
+    )
+    total, count = _batch_total(db, batch.id)
+    return CostBatchOut(
+        id=batch.id,
+        batch_no=batch.batch_no,
+        supplier=batch.supplier or "",
+        purchase_date=batch.purchase_date,
+        remark=batch.remark or "",
+        invoice_amount=batch.invoice_amount or 0,
+        total_amount=total,
+        item_count=count,
+        created_by_id=batch.created_by_id or "",
+        created_by_name=batch.created_by_name or "",
+        invoices=[_invoice_out(inv) for inv in invoices],
+    )
+
+
+@router.get("/batches", response_model=list[CostBatchOut])
+def list_batches(db: Session = Depends(get_db)):
+    """所有采购单（带发票与合计）。
+
+    与 /api/costs 分开：明细列表要的是"一行一个物品"，采购单要的是"一行一张单"，
+    排序与分页口径都不一样，混在一个接口里迟早互相牵制。
+    """
+    rows = (
+        db.query(CostBatch)
+        .order_by(CostBatch.purchase_date.desc(), CostBatch.id.desc())
+        .all()
+    )
+    return [_batch_out(db, b) for b in rows]
+
+
+@router.post("/batches", response_model=CostBatchOut)
+def create_batch(req: CostBatchIn, db: Session = Depends(get_db)):
+    """建一张采购单：一次买多个物品，发票挂在单上。
+
+    明细仍然各存一条 cost_records，所以入库（stock-in）逻辑一行都不用改 ——
+    每个物品还是单独选物料编码、单独入库。
+
+    明细冗余写单头的 supplier / purchase_date：列表筛选、分类统计、导出
+    都是按明细行算的，只读批次的话这些全要改，而多存两个字段没有行为代价。
+    """
+    if not req.items:
+        raise HTTPException(400, "至少要有 1 个物品")
+
+    now = datetime.now()
+    who = audit.current_actor(db)
+    by_id = str(who.get("user_id") or "")
+    by_name = audit.display_name(db, str(who.get("user_name") or ""))[:50]
+
+    batch = CostBatch(
+        batch_no=f"CB{now:%Y%m%d%H%M%S}",
+        supplier=req.supplier.strip(),
+        purchase_date=req.purchase_date,
+        remark=req.remark.strip(),
+        invoice_amount=req.invoice_amount or 0,
+        created_by_id=by_id,
+        created_by_name=by_name,
+    )
+    db.add(batch)
+    db.flush()
+
+    total = 0.0
+    for item in req.items:
+        record = CostRecord(
+            **item.model_dump(exclude={"supplier", "purchase_date"}),
+            supplier=req.supplier.strip(),
+            purchase_date=req.purchase_date,
+            batch_id=batch.id,
+            created_by_id=by_id,
+            created_by_name=by_name,
+        )
+        db.add(record)
+        total += (item.quantity or 0) * (item.unit_price or 0)
+
+    audit.record(
+        db, action="create", module="costs",
+        target_id=f"batch:{batch.id}",
+        target_label=f"采购单 {batch.batch_no}",
+        summary=f"新建采购单 {batch.batch_no}：{len(req.items)} 个物品，合计 ¥{total:g}"
+                + (f"（{batch.supplier}）" if batch.supplier else ""),
+    )
+    db.commit()
+    db.refresh(batch)
+    return _batch_out(db, batch)
+
+
+@router.post("/batches/{batch_id}/invoices", response_model=CostInvoiceOut)
+async def upload_batch_invoice(
+    batch_id: int,
+    file: UploadFile = File(...),
+    source: str = "web",
+    db: Session = Depends(get_db),
+):
+    """给采购单传发票。一张单可挂多张（专票 + 销货清单）。"""
+    batch = db.get(CostBatch, batch_id)
+    if not batch:
+        raise HTTPException(404, f"采购单不存在: #{batch_id}")
+
+    existing = (
+        db.query(func.count(CostInvoice.id))
+        .filter(scoped(db, CostInvoice), CostInvoice.batch_id == batch_id)
+        .scalar()
+        or 0
+    )
+    if existing >= MAX_INVOICES_PER_COST:
+        raise HTTPException(
+            400, f"一张采购单最多挂 {MAX_INVOICES_PER_COST} 张发票，请先删掉不需要的再传"
+        )
+
+    data = await file.read()
+    meta = save_invoice_image(data, file.filename or "")
+    invoice = CostInvoice(
+        cost_id=0,
+        batch_id=batch_id,
+        file_path=meta["file_path"],
+        filename=meta["filename"],
+        size=meta["size"],
+        content_type=meta["content_type"],
+        source=source,
+        uploaded_by=audit.current_actor(db).get("user_name", "")[:50],
+    )
+    db.add(invoice)
+    # 票到手就标记已开票，否则「只看缺票」永远捞不到它
+    batch.invoiced = True
+    db.commit()
+    db.refresh(invoice)
+    return _invoice_out(invoice)
 
 
 @router.post("", response_model=CostRecordOut)

@@ -73,6 +73,10 @@ class CostInvoiceOut(BaseModel):
 
 class CostRecordOut(BaseModel):
     id: int
+    # 所属采购单。为空 = 改造前录入的单独一笔（列表里当单个物品展示）
+    batch_id: int | None = None
+    batch_no: str = ""
+    batch_invoice_amount: float = 0
     # 经办人（录入人）。历史记录可能为空 —— 这两列是后加的，老账没法准确补
     created_by_id: str = ""
     created_by_name: str = ""
@@ -97,3 +101,30 @@ class CostRecordOut(BaseModel):
     invoice_missing: bool = False
     created_at: datetime
     updated_at: datetime
+
+
+class CostBatchIn(BaseModel):
+    """建一张采购单：单头 + 若干物品明细。"""
+
+    supplier: str = Field(default="", max_length=200)
+    purchase_date: date
+    remark: str = Field(default="", max_length=500)
+    # 发票上的金额，仅用于对账提示；0 = 没填
+    invoice_amount: float = Field(default=0, ge=0)
+    items: list[CostRecordIn] = Field(min_length=1)
+
+
+class CostBatchOut(BaseModel):
+    """一张采购单。items 单独由明细接口给，这里只带单头、汇总和发票。"""
+
+    id: int
+    batch_no: str
+    supplier: str = ""
+    purchase_date: date
+    remark: str = ""
+    invoice_amount: float = 0
+    total_amount: float = 0
+    item_count: int = 0
+    created_by_id: str = ""
+    created_by_name: str = ""
+    invoices: list[CostInvoiceOut] = []
