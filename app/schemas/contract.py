@@ -109,6 +109,16 @@ class ContractDetail(ContractSummary):
     items: list[ContractItemOut] = []
 
 
+class ContractDeliveryUpdate(BaseModel):
+    """整份合同的交期（一次改所有明细 + 所有工单）。
+
+    客户发来的合同通常一个交期，按条改是多余操作，也容易改漏几条。
+    空串 = 清空整单交期。
+    """
+
+    delivery: str = Field(default="", max_length=20)
+
+
 class ContractItemDeliveryUpdate(BaseModel):
     """改合同明细的交期。
 

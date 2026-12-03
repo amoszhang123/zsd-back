@@ -28,6 +28,7 @@ from app.schemas.contract import (
     ContractImport,
     ContractParseOut,
     ContractItemOut,
+    ContractDeliveryUpdate,
     ContractItemDeliveryUpdate,
     ContractItemQuantityUpdate,
     ContractStatusUpdate,
@@ -404,6 +405,71 @@ def update_contract_item_quantity(
     )
     db.commit()
     db.refresh(contract)
+    return _to_detail(db, contract, _locked_item_ids(db, contract))
+
+
+@router.patch("/{contract_id}/delivery", response_model=ContractDetail)
+def update_contract_delivery(
+    contract_id: str,
+    req: ContractDeliveryUpdate,
+    db: Session = Depends(get_db),
+):
+    """统一修改整份合同的交期，同步所有明细与它们对应的工单。
+
+    客户发来的合同基本都是一个交期，逐条改既多余又容易漏。
+    与单条改交期的规则一致：已开工的也允许改（交期是计划，不影响完工数）。
+
+    返回里带 items_updated / orders_updated 的统计放在审计摘要里，
+    前端另有一次二次确认，提示"即将改动 N 张工单"。
+    """
+    contract = (
+        db.query(Contract)
+        .options(joinedload(Contract.items))
+        .filter(Contract.id == contract_id)
+        .first()
+    )
+    if not contract:
+        raise HTTPException(404, f"合同不存在: {contract_id}")
+
+    raw = (req.delivery or "").strip()
+    parsed = _parse_delivery_date(raw) if raw else None
+    if raw and parsed is None:
+        raise HTTPException(400, f"「{raw}」不是有效日期，请按 2026-12-10 这样填写")
+
+    before = sorted({(i.delivery or "").strip() for i in contract.items if (i.delivery or "").strip()})
+    before_text = "、".join(before) if before else "空"
+    if len(before) == 1 and before[0] == raw:
+        return _to_detail(db, contract, _locked_item_ids(db, contract))
+
+    now = datetime.now()
+    items_touched = 0
+    for item in contract.items:
+        if (item.delivery or "") != raw:
+            items_touched += 1
+        item.delivery = raw
+        item.updated_at = now
+
+    order_ids = [i.order_id for i in contract.items if i.order_id]
+    orders_touched = 0
+    if order_ids:
+        orders = db.query(Order).filter(Order.id.in_(order_ids)).all()
+        for order in orders:
+            if order.deadline != parsed:
+                orders_touched += 1
+            order.deadline = parsed
+
+    audit.record(
+        db, action="update", module="contracts",
+        target_id=contract_id,
+        target_label=f"合同 {contract.purchase_no or contract_id}",
+        summary=f"统一修改交期：{before_text} → {raw or '空'}"
+                f"（{items_touched} 条明细 / {orders_touched} 张工单）",
+        changes=[{
+            "field": "delivery", "label": "合同交期",
+            "before": before_text, "after": raw or "空",
+        }],
+    )
+    db.commit()
     return _to_detail(db, contract, _locked_item_ids(db, contract))
 
 
