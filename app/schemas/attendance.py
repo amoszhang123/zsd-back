@@ -29,6 +29,15 @@ class AttendanceSettingsIn(BaseModel):
     # 逗号分隔的 1-7
     workdays: str = "1,2,3,4,5"
 
+    # 打卡点（地理围栏）
+    work_address: str = Field(default="", max_length=200)
+    work_lat: float | None = None
+    work_lng: float | None = None
+    # 下限 50：比这更小的半径在厂房里没有实际意义
+    radius_m: int = Field(default=300, ge=50, le=5000)
+    tolerance_ratio: float = Field(default=1.5, ge=1.0, le=3.0)
+    enforce_geofence: bool = False
+
     @field_validator("work_start")
     @classmethod
     def v_start(cls, v: str) -> str:
@@ -55,6 +64,23 @@ class AttendanceSettingsOut(BaseModel):
     rest_minutes: int = 60
     late_grace_minutes: int = 5
     workdays: str = "1,2,3,4,5"
+    # 打卡点（地理围栏）
+    work_address: str = ""
+    work_lat: float | None = None
+    work_lng: float | None = None
+    radius_m: int = 300
+    tolerance_ratio: float = 1.5
+    enforce_geofence: bool = False
+
+
+class GeocodeIn(BaseModel):
+    address: str = Field(min_length=2, max_length=200)
+
+
+class GeocodeOut(BaseModel):
+    lat: float
+    lng: float
+    address: str
 
 
 class LeaveTypeIn(BaseModel):

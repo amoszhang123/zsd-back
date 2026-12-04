@@ -65,6 +65,21 @@ class AttendanceSettings(TenantScoped, Base):
     # 周六是否上班写在这里，而不是在代码里假设「周末=休息」
     workdays: Mapped[str] = mapped_column(String(20), default="1,2,3,4,5")
 
+    # ---- 打卡点（地理围栏）----
+    # 全厂一个打卡点：机加工厂就一个厂区，多点会把配置和排查复杂度放大好几倍。
+    work_address: Mapped[str] = mapped_column(String(200), default="")
+    work_lat: Mapped[float | None] = mapped_column(Double, nullable=True)
+    work_lng: Mapped[float | None] = mapped_column(Double, nullable=True)
+    # 允许半径（米）。不建议小于 200：钢结构厂房里 GPS 误差本身就有 100-300 米，
+    # 设 50 米等于把正常打卡全判成越界。
+    radius_m: Mapped[int] = mapped_column(Integer, default=300)
+    # 容差倍数：半径的多少倍以内仍允许打卡，但标记「范围外」。
+    # 1.5 = 300m 内正常、300-450m 放行并标记、超过 450m 拒绝。
+    tolerance_ratio: Mapped[float] = mapped_column(Double, default=1.5)
+    # 是否启用校验。**默认关闭**：小程序的地理位置接口权限还在审核，
+    # 现在就打开会让所有人打不了卡。等权限批下来再在页面上开。
+    enforce_geofence: Mapped[bool] = mapped_column(Boolean, default=False)
+
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.now, onupdate=datetime.now
     )
@@ -179,6 +194,12 @@ class AttendanceRecord(TenantScoped, Base):
     in_lat: Mapped[float | None] = mapped_column(Double, nullable=True)
     in_lng: Mapped[float | None] = mapped_column(Double, nullable=True)
     in_addr: Mapped[str] = mapped_column(String(200), default="")
+    # 距打卡点多少米；越界但放行的记 out_of_range=1，便于事后核查。
+    # 老记录这两列为空，不影响任何统计。
+    in_distance: Mapped[float | None] = mapped_column(Double, nullable=True)
+    in_out_of_range: Mapped[bool] = mapped_column(Boolean, default=False)
+    out_distance: Mapped[float | None] = mapped_column(Double, nullable=True)
+    out_out_of_range: Mapped[bool] = mapped_column(Boolean, default=False)
     out_lat: Mapped[float | None] = mapped_column(Double, nullable=True)
     out_lng: Mapped[float | None] = mapped_column(Double, nullable=True)
     out_addr: Mapped[str] = mapped_column(String(200), default="")

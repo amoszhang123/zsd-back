@@ -12,6 +12,8 @@ from sqlalchemy.orm import Session
 
 from app import attendance_calc as calc
 from app import audit
+from app.routers.auth import require_admin
+from app.config import settings
 from app.database import get_db, scoped
 from app.models.attendance import (
     LEAVE_APPROVED,
@@ -27,6 +29,8 @@ from app.models.attendance import (
 )
 from app.models.production import Employee
 from app.schemas.attendance import (
+    GeocodeIn,
+    GeocodeOut,
     AttendanceCalendarOut,
     AttendancePersonOut,
     AttendanceRecordIn,
@@ -65,6 +69,22 @@ def settings_or_default(db: Session) -> dict:
 @router.get("/settings", response_model=AttendanceSettingsOut)
 def read_settings(db: Session = Depends(get_db)):
     return AttendanceSettingsOut(**settings_or_default(db))
+
+
+@router.post("/geocode", response_model=GeocodeOut)
+def geocode_address(req: GeocodeIn, _admin: dict = Depends(require_admin)):
+    """地址 → 经纬度。key 只在服务端，前端拿不到也不用配安全域名。
+
+    放在后端而不是前端调 JS API：JS API 要把 key 暴露在页面里、还要配安全域名；
+    WebService 接口没有这些限制，代价只是一次服务端转发。
+    """
+    from app.attendance_geo import geocode
+
+    try:
+        lat, lng, title = geocode(req.address.strip(), settings.tmap_key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return GeocodeOut(lat=lat, lng=lng, address=title)
 
 
 @router.put("/settings", response_model=AttendanceSettingsOut)

@@ -93,6 +93,13 @@ def settings_dict(row) -> dict:
         "rest_minutes": row.rest_minutes if row.rest_minutes is not None else 60,
         "late_grace_minutes": row.late_grace_minutes or 0,
         "workdays": row.workdays or DEFAULT_SETTINGS["workdays"],
+        # 打卡点（地理围栏）。老库没有这几列时由 ensure_schema 补，值为 NULL/默认。
+        "work_address": row.work_address or "",
+        "work_lat": row.work_lat,
+        "work_lng": row.work_lng,
+        "radius_m": row.radius_m if row.radius_m is not None else 300,
+        "tolerance_ratio": row.tolerance_ratio if row.tolerance_ratio is not None else 1.5,
+        "enforce_geofence": bool(row.enforce_geofence),
     }
 
 

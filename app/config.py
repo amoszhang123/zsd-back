@@ -40,6 +40,10 @@ class Settings(BaseSettings):
     # 明细的价格数量一条都不出网。
     # 留空则完全跳过 AI：导入功能照常可用，只是新模板要手工确认列。
     # 默认指向国内模型，客户数据不出境；换别家改 base_url 即可（OpenAI 兼容接口）。
+    # 腾讯位置服务 key（考勤打卡点「地址转坐标」用）。
+    # 留空则页面上按地址定位不可用，但仍可用「用我的当前位置」取坐标。
+    tmap_key: str = ""
+
     llm_api_key: str = ""
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_model: str = "deepseek-chat"

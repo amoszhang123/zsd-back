@@ -2975,6 +2975,14 @@ def mp_attendance_clock(
     if enabled_from and day < enabled_from:
         raise HTTPException(400, f"考勤从 {enabled_from} 起启用，今天还打不了卡")
 
+    # 地理围栏：配置了打卡点才判，且要 enforce_geofence 打开才真的拦人。
+    # 未启用时只记录距离，方便上线前观察真实的 GPS 漂移有多大。
+    from app.attendance_geo import judge
+
+    dist, flagged, reject = judge(settings, req.lat, req.lng)
+    if reject:
+        raise HTTPException(400, reject)
+
     row = (
         db.query(AttendanceRecord)
         .filter(AttendanceRecord.employee_id == emp.id, AttendanceRecord.work_date == day)
@@ -2993,6 +3001,8 @@ def mp_attendance_clock(
         row.in_lat = req.lat
         row.in_lng = req.lng
         row.in_addr = req.addr
+        row.in_distance = dist
+        row.in_out_of_range = flagged
     else:
         if row is None or not row.clock_in:
             raise HTTPException(400, "还没打上班卡，先打上班卡")
@@ -3002,6 +3012,8 @@ def mp_attendance_clock(
         row.out_lat = req.lat
         row.out_lng = req.lng
         row.out_addr = req.addr
+        row.out_distance = dist
+        row.out_out_of_range = flagged
 
     db.commit()
     return _today_payload(db, emp)
