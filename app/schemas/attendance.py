@@ -271,3 +271,6 @@ class TodayOut(BaseModel):
     status_label: str = ""
     leave_type: str = ""
     server_time: str = ""
+    # 是否已启用打卡范围校验（配了打卡点 + 打开开关）。
+    # 小程序据此决定「没定位要不要硬拦」：没启用时硬拦会把所有人挡在门外。
+    geofence_enabled: bool = False

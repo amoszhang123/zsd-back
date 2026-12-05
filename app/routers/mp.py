@@ -2942,6 +2942,7 @@ def _today_payload(db: Session, emp: Employee) -> TodayOut:
     cell = att_calc.day_status(day, emp, rec, leaves.get((emp.id, day)), settings, workdays)
     start_t, end_t, _rest = att_calc.shift_of(emp, settings)
     return TodayOut(
+        geofence_enabled=bool(settings.get("enforce_geofence")) and settings.get("work_lat") is not None,
         date=day.isoformat(),
         weekday_label=WEEKDAY_LABELS[day.isoweekday() - 1],
         work_start=start_t.strftime("%H:%M"),
