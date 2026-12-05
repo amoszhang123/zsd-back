@@ -18,6 +18,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
 from app.config import settings
+from app import audit
 from app.database import get_db, scoped
 from app.models.contract import blocked_orders
 from app.models.cash import CashVoucher
@@ -108,6 +109,7 @@ from app.routers.revenue import (
     withdraw_revenue,
 )
 from app.routers.attendance import (
+    makeup_out,
     WEEKDAY_LABELS,
     _balance_rows,
     _person_month,
@@ -118,7 +120,12 @@ from app.routers.attendance import (
     list_types,
     settings_or_default,
 )
-from app.models.attendance import AttendanceRecord, SOURCE_MP
+from app.models.attendance import (
+    AttendanceMakeup,
+    AttendanceRecord,
+    MAKEUP_PENDING,
+    SOURCE_MP,
+)
 from app import attendance_calc as att_calc
 from app.routers.orders import (
     batch_confirm,
@@ -152,6 +159,8 @@ from app.schemas.attendance import (
     LeaveRequestIn,
     LeaveRequestOut,
     LeaveTypeOut,
+    MakeupIn,
+    MakeupOut,
     TodayOut,
 )
 from app.schemas.cash import CashEntryIn, CashEntryOut, CashEntryUpdate
@@ -3018,6 +3027,82 @@ def mp_attendance_clock(
 
     db.commit()
     return _today_payload(db, emp)
+
+
+@router.get("/attendance/makeups", response_model=list[MakeupOut])
+def mp_list_makeups(user=Depends(_get_mp_user), db: Session = Depends(get_db)):
+    """我提交过的补卡申请。只能看自己的。"""
+    emp = _current_employee(user, db)
+    rows = (
+        db.query(AttendanceMakeup)
+        .filter(AttendanceMakeup.employee_id == emp.id)
+        .order_by(AttendanceMakeup.created_at.desc())
+        .limit(50)
+        .all()
+    )
+    return makeup_out(db, rows)
+
+
+@router.post("/attendance/makeups", response_model=MakeupOut)
+def mp_create_makeup(
+    req: MakeupIn,
+    user=Depends(_get_mp_user),
+    db: Session = Depends(get_db),
+):
+    """提交补卡申请。审批人是管理员，批准后才写进考勤记录。
+
+    当天已经打过这个卡时直接拒绝 —— 让人提交一张注定被驳的单子没有意义。
+    """
+    emp = _current_employee(user, db)
+    today = datetime.now().date()
+    if req.work_date > today:
+        raise HTTPException(400, "不能给未来日期补卡")
+    if req.work_date < today - timedelta(days=7):
+        raise HTTPException(400, "只能补最近 7 天内的卡，更早的请找管理员")
+
+    dup = (
+        db.query(AttendanceMakeup)
+        .filter(
+            AttendanceMakeup.employee_id == emp.id,
+            AttendanceMakeup.work_date == req.work_date,
+            AttendanceMakeup.action == req.action,
+            AttendanceMakeup.status == MAKEUP_PENDING,
+        )
+        .first()
+    )
+    if dup:
+        raise HTTPException(400, "这一天的这个卡点已经提交过申请，等管理员处理")
+
+    rec = (
+        db.query(AttendanceRecord)
+        .filter(
+            AttendanceRecord.employee_id == emp.id,
+            AttendanceRecord.work_date == req.work_date,
+        )
+        .first()
+    )
+    if rec and ((req.action == "in" and rec.clock_in) or (req.action == "out" and rec.clock_out)):
+        raise HTTPException(400, "这个卡点已经有打卡记录了，不需要补卡")
+
+    row = AttendanceMakeup(
+        employee_id=emp.id,
+        work_date=req.work_date,
+        action=req.action,
+        clock_time=req.clock_time,
+        reason=req.reason.strip(),
+        status=MAKEUP_PENDING,
+    )
+    db.add(row)
+    db.flush()
+    audit.record(
+        db, action="create", module="attendance",
+        target_id=str(row.id),
+        target_label=f"补卡申请 {req.work_date} {req.clock_time}",
+        summary=f"提交补卡：{emp.name} {req.work_date} {req.action} {req.clock_time}（{req.reason.strip()}）",
+    )
+    db.commit()
+    db.refresh(row)
+    return makeup_out(db, [row])[0]
 
 
 @router.get("/attendance/calendar", response_model=AttendanceCalendarOut)

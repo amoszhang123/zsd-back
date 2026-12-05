@@ -39,6 +39,12 @@ LEAVE_CANCELLED = "cancelled"
 # 打卡来源
 SOURCE_MP = "mp"
 SOURCE_MANUAL = "manual"
+# 补卡审批通过后写进记录，与正常打卡区分开 —— 统计时要能回答"这个月补了几次"
+SOURCE_MAKEUP = "makeup"
+
+MAKEUP_PENDING = "pending"
+MAKEUP_APPROVED = "approved"
+MAKEUP_REJECTED = "rejected"
 
 
 class AttendanceSettings(TenantScoped, Base):
@@ -214,3 +220,34 @@ class AttendanceRecord(TenantScoped, Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.now, onupdate=datetime.now
     )
+
+
+class AttendanceMakeup(TenantScoped, Base):
+    """补卡申请：员工忘打卡/定位失败时提交，管理员审批后写进考勤记录。
+
+    为什么要单独一张表而不是直接改记录：
+      * 审批前不能出现在考勤里，否则"申请中"和"已补上"分不清
+      * 谁申请的、谁批的、原始理由要留痕 —— 补卡是考勤的口子，必须可追溯
+    """
+
+    __tablename__ = "attendance_makeups"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    employee_id: Mapped[str] = mapped_column(String(20), index=True)
+    # 补哪一天的卡
+    work_date: Mapped[date] = mapped_column(Date, index=True)
+    # in = 上班卡，out = 下班卡
+    action: Mapped[str] = mapped_column(String(4), default="in")
+    # 要补的时间点（HH:MM）。只补"几点"，日期由 work_date 决定。
+    clock_time: Mapped[str] = mapped_column(String(5), default="")
+
+    reason: Mapped[str] = mapped_column(String(200), default="")
+    status: Mapped[str] = mapped_column(String(10), default=MAKEUP_PENDING, index=True)
+
+    # 审批人快照：管理员被换掉之后，历史申请上的人名不能跟着消失
+    approver_id: Mapped[str] = mapped_column(String(20), default="")
+    approver_name: Mapped[str] = mapped_column(String(50), default="")
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reject_reason: Mapped[str] = mapped_column(String(200), default="")
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)

@@ -274,3 +274,31 @@ class TodayOut(BaseModel):
     # 是否已启用打卡范围校验（配了打卡点 + 打开开关）。
     # 小程序据此决定「没定位要不要硬拦」：没启用时硬拦会把所有人挡在门外。
     geofence_enabled: bool = False
+
+
+class MakeupIn(BaseModel):
+    """补卡申请。time 只填几点几分，日期由 work_date 决定。"""
+
+    work_date: date
+    action: Literal["in", "out"]
+    clock_time: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    reason: str = Field(min_length=2, max_length=200)
+
+
+class MakeupOut(BaseModel):
+    id: int
+    employee_id: str = ""
+    employee_name: str = ""
+    work_date: date
+    action: str = "in"
+    clock_time: str = ""
+    reason: str = ""
+    status: str = "pending"
+    approver_name: str = ""
+    decided_at: datetime | None = None
+    reject_reason: str = ""
+    created_at: datetime
+
+
+class MakeupRejectIn(BaseModel):
+    reason: str = Field(default="", max_length=200)

@@ -16,6 +16,11 @@ from app.routers.auth import require_admin
 from app.config import settings
 from app.database import get_db, scoped
 from app.models.attendance import (
+    AttendanceMakeup,
+    MAKEUP_PENDING,
+    MAKEUP_APPROVED,
+    MAKEUP_REJECTED,
+    SOURCE_MAKEUP,
     LEAVE_APPROVED,
     LEAVE_CANCELLED,
     LEAVE_PENDING,
@@ -38,6 +43,9 @@ from app.schemas.attendance import (
     AttendanceSettingsOut,
     LeaveBalanceOut,
     LeaveBalanceUpdate,
+    MakeupIn,
+    MakeupOut,
+    MakeupRejectIn,
     LeaveRejectIn,
     LeaveRequestIn,
     LeaveRequestOut,
@@ -881,3 +889,142 @@ def calendar(
         people=people,
         totals=totals,
     )
+
+# ==================== 补卡申请 ====================
+
+def apply_makeup(db: Session, makeup) -> None:
+    """把已批准的补卡写进考勤记录。
+
+    幂等：重复批准只覆盖同一时间点，不会产生第二条记录。
+    冲突处理：那个时段已经有打卡（无论正常还是补的）就不动，由调用方先拒绝 ——
+    悄悄覆盖会让原始打卡时间消失，而它可能是争议时的唯一证据。
+    """
+    from datetime import time as _time
+
+    row = (
+        db.query(AttendanceRecord)
+        .filter(
+            AttendanceRecord.employee_id == makeup.employee_id,
+            AttendanceRecord.work_date == makeup.work_date,
+        )
+        .first()
+    )
+    if row is None:
+        row = AttendanceRecord(
+            employee_id=makeup.employee_id,
+            work_date=makeup.work_date,
+            source=SOURCE_MAKEUP,
+            operator_id=makeup.employee_id,
+        )
+        db.add(row)
+
+    hh, mm = (makeup.clock_time or "00:00").split(":")[:2]
+    dt = datetime.combine(makeup.work_date, _time(int(hh), int(mm)))
+    if makeup.action == "in":
+        if row.clock_in:
+            raise HTTPException(400, f"该员工 {makeup.work_date} 已有上班打卡，请先在考勤记录里处理原记录")
+        row.clock_in = dt
+    else:
+        if row.clock_out:
+            raise HTTPException(400, f"该员工 {makeup.work_date} 已有下班打卡，请先在考勤记录里处理原记录")
+        row.clock_out = dt
+    row.source = SOURCE_MAKEUP
+
+
+def makeup_out(db: Session, rows: list) -> list[MakeupOut]:
+    """批量补员工姓名，避免 N+1。"""
+    ids = {r.employee_id for r in rows}
+    names = {
+        e.id: e.name for e in db.query(Employee).filter(Employee.id.in_(ids)).all()
+    } if ids else {}
+    return [
+        MakeupOut(
+            id=r.id,
+            employee_id=r.employee_id,
+            employee_name=names.get(r.employee_id, r.employee_id),
+            work_date=r.work_date,
+            action=r.action,
+            clock_time=r.clock_time,
+            reason=r.reason or "",
+            status=r.status,
+            approver_name=r.approver_name or "",
+            decided_at=r.decided_at,
+            reject_reason=r.reject_reason or "",
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
+@router.get("/makeups", response_model=list[MakeupOut])
+def list_makeups(
+    status: str = Query(default=""),
+    db: Session = Depends(get_db),
+):
+    """全部补卡申请（管理员审批用）。status 传 pending 只看待办。"""
+    q = db.query(AttendanceMakeup).filter(scoped(db, AttendanceMakeup))
+    if status:
+        q = q.filter(AttendanceMakeup.status == status)
+    rows = q.order_by(AttendanceMakeup.created_at.desc()).limit(200).all()
+    return makeup_out(db, rows)
+
+
+@router.post("/makeups/{makeup_id}/approve", response_model=MakeupOut)
+def approve_makeup(
+    makeup_id: int,
+    db: Session = Depends(get_db),
+    user: dict = Depends(require_admin),
+):
+    """批准补卡 → 写入考勤记录。"""
+    row = db.query(AttendanceMakeup).filter(AttendanceMakeup.id == makeup_id).first()
+    if not row:
+        raise HTTPException(404, f"补卡申请不存在: #{makeup_id}")
+    if row.status != MAKEUP_PENDING:
+        raise HTTPException(400, "这条申请已经处理过了")
+
+    apply_makeup(db, row)
+    row.status = MAKEUP_APPROVED
+    row.approver_id = str(user.get("employee_id") or user.get("username") or "")
+    row.approver_name = str(user.get("name") or "")[:50]
+    row.decided_at = datetime.now()
+
+    audit.record(
+        db, action="approve", module="attendance",
+        target_id=str(row.id),
+        target_label=f"补卡 {row.work_date} {row.clock_time}",
+        summary=f"批准补卡：{row.employee_id} {row.work_date} {row.action} {row.clock_time}",
+    )
+    db.commit()
+    db.refresh(row)
+    return makeup_out(db, [row])[0]
+
+
+@router.post("/makeups/{makeup_id}/reject", response_model=MakeupOut)
+def reject_makeup(
+    makeup_id: int,
+    req: MakeupRejectIn,
+    db: Session = Depends(get_db),
+    user: dict = Depends(require_admin),
+):
+    row = db.query(AttendanceMakeup).filter(AttendanceMakeup.id == makeup_id).first()
+    if not row:
+        raise HTTPException(404, f"补卡申请不存在: #{makeup_id}")
+    if row.status != MAKEUP_PENDING:
+        raise HTTPException(400, "这条申请已经处理过了")
+
+    row.status = MAKEUP_REJECTED
+    row.reject_reason = (req.reason or "")[:200]
+    row.approver_id = str(user.get("employee_id") or user.get("username") or "")
+    row.approver_name = str(user.get("name") or "")[:50]
+    row.decided_at = datetime.now()
+
+    audit.record(
+        db, action="reject", module="attendance",
+        target_id=str(row.id),
+        target_label=f"补卡 {row.work_date} {row.clock_time}",
+        summary=f"驳回补卡：{row.employee_id} {row.work_date}（{row.reject_reason or '未填原因'}）",
+    )
+    db.commit()
+    db.refresh(row)
+    return makeup_out(db, [row])[0]
+
