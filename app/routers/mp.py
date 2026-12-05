@@ -109,7 +109,10 @@ from app.routers.revenue import (
     withdraw_revenue,
 )
 from app.routers.attendance import (
+    approve_makeup,
+    list_makeups,
     makeup_out,
+    reject_makeup,
     WEEKDAY_LABELS,
     _balance_rows,
     _person_month,
@@ -161,6 +164,7 @@ from app.schemas.attendance import (
     LeaveTypeOut,
     MakeupIn,
     MakeupOut,
+    MakeupRejectIn,
     TodayOut,
 )
 from app.schemas.cash import CashEntryIn, CashEntryOut, CashEntryUpdate
@@ -3041,6 +3045,46 @@ def mp_list_makeups(user=Depends(_get_mp_user), db: Session = Depends(get_db)):
         .all()
     )
     return makeup_out(db, rows)
+
+
+@router.get("/attendance/makeups/pending", response_model=list[MakeupOut])
+def mp_pending_makeups(user=Depends(_get_mp_user), db: Session = Depends(get_db)):
+    """待审批的补卡申请（管理员在手机上审批用）。
+
+    web 的 /api/attendance/makeups 只要求登录，小程序直接调它会绕过岗位校验 ——
+    车间员工拿着自己的 token 就能看所有人的补卡申请。所以这里走 _require_admin。
+    """
+    _require_admin(user, db, "补卡审批")
+    return list_makeups(status="pending", db=db)
+
+
+@router.post("/attendance/makeups/{makeup_id}/approve", response_model=MakeupOut)
+def mp_approve_makeup(
+    makeup_id: int,
+    user=Depends(_get_mp_user),
+    db: Session = Depends(get_db),
+):
+    """手机上批准补卡。业务逻辑复用 web 的 approve_makeup。"""
+    emp = _require_admin(user, db, "补卡审批")
+    return approve_makeup(
+        makeup_id, db=db,
+        user={"name": emp.name, "employee_id": emp.id, "position": emp.position},
+    )
+
+
+@router.post("/attendance/makeups/{makeup_id}/reject", response_model=MakeupOut)
+def mp_reject_makeup(
+    makeup_id: int,
+    req: MakeupRejectIn,
+    user=Depends(_get_mp_user),
+    db: Session = Depends(get_db),
+):
+    """手机上驳回补卡。"""
+    emp = _require_admin(user, db, "补卡审批")
+    return reject_makeup(
+        makeup_id, req, db=db,
+        user={"name": emp.name, "employee_id": emp.id, "position": emp.position},
+    )
 
 
 @router.post("/attendance/makeups", response_model=MakeupOut)
