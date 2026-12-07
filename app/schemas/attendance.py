@@ -302,3 +302,32 @@ class MakeupOut(BaseModel):
 
 class MakeupRejectIn(BaseModel):
     reason: str = Field(default="", max_length=200)
+
+
+class TimesheetRow(BaseModel):
+    """月度工时报表的一行（一个员工）。"""
+
+    employee_id: str
+    employee_name: str = ""
+    position: str = ""
+    # 应出勤 = 当月工作日；实出勤 = 有完整打卡的天数（缺卡的天不算）
+    should_days: int = 0
+    work_days: int = 0
+    normal_hours: float = 0
+    overtime_hours: float = 0
+    # 异常：缺卡分上班卡/下班卡分别计数，处理方式不一样
+    missing_in: int = 0
+    missing_out: int = 0
+    late: int = 0
+    early: int = 0
+    makeup_days: int = 0
+    # 加工侧（来自开工单），与上面的出勤工时并列
+    done_qty: int = 0
+    process_hours: float = 0
+    suspicious_orders: int = 0
+
+
+class TimesheetOut(BaseModel):
+    month: str
+    workdays: int = 0
+    rows: list[TimesheetRow] = []

@@ -4,14 +4,17 @@
 数据库里只存原始事实（打卡时间、请假单），见 app/attendance_calc.py 的说明。
 """
 
+import re
 from datetime import date, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import attendance_calc as calc
 from app import audit
+from app import attendance_calc as att_calc
 from app.routers.auth import require_admin
 from app.config import settings
 from app.database import get_db, scoped
@@ -45,6 +48,8 @@ from app.schemas.attendance import (
     LeaveBalanceUpdate,
     MakeupIn,
     MakeupOut,
+    TimesheetOut,
+    TimesheetRow,
     MakeupRejectIn,
     LeaveRejectIn,
     LeaveRequestIn,
@@ -1027,4 +1032,158 @@ def reject_makeup(
     db.commit()
     db.refresh(row)
     return makeup_out(db, [row])[0]
+
+# ==================== 月度工时报表 ====================
+
+def _build_timesheet(db: Session, month: str) -> TimesheetOut:
+    from app import timesheet as ts
+    from app.models.production import WorkOrder, WorkOrderEmployee, WorkOrderItem
+
+    first, nxt = ts.month_range(month)
+    settings = settings_or_default(db)
+    workdays = att_calc.parse_workdays(settings["workdays"])
+
+    emps = (
+        db.query(Employee)
+        .filter(Employee.status == "在职")
+        .order_by(Employee.id)
+        .all()
+    )
+    emp_ids = [e.id for e in emps]
+
+    # 考勤记录一次性捞（只查需要的两个月边界内的数据）
+    recs = (
+        db.query(AttendanceRecord)
+        .filter(
+            AttendanceRecord.work_date >= first,
+            AttendanceRecord.work_date < nxt,
+            AttendanceRecord.employee_id.in_(emp_ids),
+        )
+        .all()
+        if emp_ids
+        else []
+    )
+    by_emp: dict[str, list] = {}
+    for r in recs:
+        by_emp.setdefault(r.employee_id, []).append(r)
+
+    # 开工单：这个人当月参与的单
+    wo_rows = (
+        db.query(WorkOrderEmployee.employee_id, WorkOrder.id, WorkOrder.created_at, WorkOrder.completed_at)
+        .join(WorkOrder, WorkOrder.id == WorkOrderEmployee.work_order_id)
+        .filter(
+            WorkOrder.work_date >= first,
+            WorkOrder.work_date < nxt,
+            WorkOrderEmployee.employee_id.in_(emp_ids),
+        )
+        .all()
+        if emp_ids
+        else []
+    )
+    wo_by_emp: dict[str, list] = {}
+    for eid, wid, created, completed in wo_rows:
+        wo_by_emp.setdefault(eid, []).append((wid, created, completed))
+
+    # 订单行（件数）一次性查
+    wo_ids = {wid for rows in wo_by_emp.values() for wid, _, _ in rows}
+    items_by_wo: dict[int, list] = {}
+    if wo_ids:
+        for it in db.query(WorkOrderItem).filter(WorkOrderItem.work_order_id.in_(wo_ids)).all():
+            items_by_wo.setdefault(it.work_order_id, []).append(it)
+
+    should = ts.month_workdays(month, workdays)
+    rows = []
+    for emp in emps:
+        start_t, end_t, rest = att_calc.shift_of(emp, settings)
+        att = ts.summarize_attendance(
+            by_emp.get(emp.id, []), settings,
+            start_t.strftime("%H:%M"), end_t.strftime("%H:%M"), rest,
+        )
+        # 加工侧：把 (id, created, completed) 拼成有属性的小对象，复用 summarize_production
+        class _WO:
+            def __init__(self, i, c, d):
+                self.id, self.created_at, self.completed_at = i, c, d
+
+        wos = [_WO(i, c, d) for i, c, d in wo_by_emp.get(emp.id, [])]
+        prod = ts.summarize_production(wos, items_by_wo, {})
+
+        rows.append(TimesheetRow(
+            employee_id=emp.id,
+            employee_name=emp.name,
+            position=emp.position,
+            should_days=should,
+            work_days=att["worked_days"],
+            normal_hours=round(att["normal_minutes"] / 60, 2),
+            overtime_hours=round(att["overtime_minutes"] / 60, 2),
+            missing_in=att["missing_in"],
+            missing_out=att["missing_out"],
+            late=att["late"],
+            early=att["early"],
+            makeup_days=att["makeup_days"],
+            done_qty=prod["done_qty"],
+            process_hours=round(prod["process_minutes"] / 60, 2),
+            suspicious_orders=prod["suspicious_orders"],
+        ))
+    return TimesheetOut(month=month, workdays=should, rows=rows)
+
+
+@router.get("/timesheet", response_model=TimesheetOut)
+def timesheet_report(month: str = Query(default=""), db: Session = Depends(get_db)):
+    """月度工时报表。不传 month 就取当月。"""
+    if not month:
+        today = datetime.now().date()
+        month = f"{today.year}-{today.month:02d}"
+    if not re.match(r"^\d{4}-\d{2}$", month):
+        raise HTTPException(400, "月份格式应为 2026-12")
+    return _build_timesheet(db, month)
+
+
+@router.get("/timesheet/export")
+def export_timesheet(month: str = Query(default=""), db: Session = Depends(get_db)):
+    """导出当月工时报表（xlsx）。交给财务算工资，所以列名用中文、带单位。"""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, Alignment
+    import io
+
+    if not month:
+        today = datetime.now().date()
+        month = f"{today.year}-{today.month:02d}"
+    data = _build_timesheet(db, month)
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = f"{month} 工时"
+    headers = [
+        "工号", "姓名", "岗位", "应出勤(天)", "实出勤(天)",
+        "正常工时(h)", "加班工时(h)",
+        "缺上班卡", "缺下班卡", "迟到", "早退", "补卡(天)",
+        "完工件数", "加工工时(h)", "存疑工单",
+    ]
+    ws.append(headers)
+    for c in ws[1]:
+        c.font = Font(bold=True)
+        c.alignment = Alignment(horizontal="center")
+
+    for r in data.rows:
+        ws.append([
+            r.employee_id, r.employee_name, r.position, r.should_days, r.work_days,
+            r.normal_hours, r.overtime_hours,
+            r.missing_in, r.missing_out, r.late, r.early, r.makeup_days,
+            r.done_qty, r.process_hours, r.suspicious_orders,
+        ])
+
+    widths = [10, 10, 10, 12, 12, 12, 12, 10, 10, 8, 8, 10, 10, 12, 10]
+    for i, w in enumerate(widths, start=1):
+        ws.column_dimensions[ws.cell(row=1, column=i).column_letter].width = w
+    ws.freeze_panes = "A2"
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    filename = f"timesheet-{month}.xlsx"
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
