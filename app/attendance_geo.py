@@ -18,6 +18,22 @@ EARTH_RADIUS_M = 6_371_000
 # 腾讯位置服务的地址解析接口（免费额度足够一个小厂用）
 _GEOCODE_URL = "https://apis.map.qq.com/ws/geocoder/v1/"
 
+# 腾讯位置服务的错误码 → 能照着做的提示。实测过 190 / 301 / 311，其余按官方文档。
+# 为什么值得写这张表：腾讯的 message 只有「无效的key」四个字，直接甩给用户等于没说，
+# 而这几个码恰好对应四种完全不同的人为疏漏（没开通接口、粘错、签名没关、IP 白名单）。
+_STATUS_HINTS: dict[int, str] = {
+    110: "这个 key 的请求来源没被授权，去 lbs.qq.com 控制台核对",
+    111: "签名校验没通过。本系统不配签名密钥，去控制台把这个 key 的「签名校验」关掉再试",
+    112: "IP 白名单里没有这台服务器，去控制台加上服务器出口 IP，或关掉 IP 白名单",
+    113: "这个 key 没有开通该接口的权限，去控制台的「Key 设置」里勾上 WebServiceAPI",
+    120: "这个 key 今天的调用次数用完了（免费额度按天算），明天再试或换一个 key",
+    121: "请求太频繁，等几秒再试",
+    190: "这个 key 无效，或者没开启「WebServiceAPI」——去 lbs.qq.com 控制台 → 应用 → Key 设置 里确认"
+         "（最常见的一种：key 建了但没勾接口权限）",
+    301: "请求里没带 key，检查服务器 .env 的 TMAP_KEY 是不是空的",
+    311: "key 格式错误，去 lbs.qq.com 控制台重新复制一遍，别带空格、引号或 sk=",
+}
+
 
 def distance_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     """两点间球面距离（米）。"""
@@ -87,7 +103,7 @@ def geocode(address: str, key: str) -> tuple[float, float, str]:
     if not key:
         raise ValueError(
             "服务器还没配置腾讯位置服务的 key（TMAP_KEY），暂时无法按地址定位。"
-            "可以先用「用我的当前位置」取坐标。"
+            "可以改用「用我的位置」，或者在「直接输入」里填已知经纬度。"
         )
     query = urllib.parse.urlencode({"address": address, "key": key})
     req = urllib.request.Request(f"{_GEOCODE_URL}?{query}")
@@ -98,7 +114,15 @@ def geocode(address: str, key: str) -> tuple[float, float, str]:
         raise ValueError(f"地址解析服务暂时不可用：{exc}") from exc
 
     if data.get("status") != 0:
-        raise ValueError(f"找不到这个地址（{data.get('message') or '请写得更具体一些'}）")
+        status = data.get("status")
+        msg = (data.get("message") or "").strip()
+        # 腾讯的 message 是「无效的key」这种，直接拼成「找不到这个地址（无效的key）」
+        # 会把人带偏 —— key 的问题和地址的问题得分开说
+        hint = _STATUS_HINTS.get(status)
+        detail = f"（腾讯返回 {status}{'：' + msg if msg else ''}）"
+        if hint:
+            raise ValueError(f"地址解析失败：{hint}{detail}")
+        raise ValueError(f"地址解析失败：腾讯位置服务返回错误{detail}")
 
     loc = (data.get("result") or {}).get("location") or {}
     lat, lng = loc.get("lat"), loc.get("lng")
