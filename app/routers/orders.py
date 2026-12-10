@@ -10,7 +10,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session, joinedload
 
 from app import audit
-from app.database import get_db
+from app.database import get_db, scoped
 from app.models.contract import Contract, ContractItem, blocked_orders
 from app.models.order import (
     MATERIAL_PREP_ENABLED,
@@ -99,6 +99,7 @@ def _to_response(
     in_production_ids: set[str] | None = None,
     shipped_qty: dict[str, int] | None = None,
     qc_override_shipped: bool = False,
+    contract_seq: str = "",
 ) -> dict:
     steps = sorted(order.steps, key=lambda s: s.sort_order) if order.steps else []
     # 出货阶段有三种说法：待出货（一件没发）/ 待出货（已出 8/12）/ 已完结（够数）。
@@ -127,6 +128,8 @@ def _to_response(
         "status": status,
         "contract_id": contract_id,
         "contract_status": contract_status,
+        # 合同明细序号，与订单码标签右上角是同一个数（都走 _label_seq_map）
+        "contract_seq": contract_seq,
         # 这张单是在「历史补偿模式」下绕过终检出的货：详情页据此标「历史补录」
         "qc_override_shipped": qc_override_shipped,
         "create_date": order.create_date,
@@ -193,6 +196,7 @@ def _respond(db: Session, order: Order) -> dict:
         in_production_order_ids(db, [order.id]),
         shipped_qty_map(db, [order.id]),
         order.id in overridden_order_ids(db, [order.id]),
+        contract_seq=_label_seq_map(db, [order.id]).get(order.id, ""),
     )
 
 
@@ -225,6 +229,8 @@ def list_orders(
     producing = in_production_order_ids(db, ids)
     shipped_qty = shipped_qty_map(db, ids)
     overridden = overridden_order_ids(db, ids)
+    # 序号 = 合同明细 seq，和订单码标签右上角同源；一次查完，别在循环里查
+    seqs = _label_seq_map(db, ids)
 
     result = []
     for o in orders:
@@ -233,6 +239,7 @@ def list_orders(
             _to_response(
                 o, contract_id, contract_status, qualities.get(o.id, []),
                 producing, shipped_qty, o.id in overridden,
+                contract_seq=seqs.get(o.id, ""),
             )
         )
     return result
@@ -602,6 +609,8 @@ def _label_seq_map(db: Session, order_ids: list[str]) -> dict[str, str]:
         return {}
     rows = (
         db.query(ContractItem.order_id, ContractItem.seq)
+        # 只查列不查实体，全局租户过滤不会自动生效，必须显式 scoped
+        .filter(scoped(db, ContractItem))
         .filter(ContractItem.order_id.in_(order_ids))
         .order_by(ContractItem.order_id, ContractItem.seq)
         .all()
