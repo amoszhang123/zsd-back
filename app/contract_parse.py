@@ -152,10 +152,15 @@ def grid_from_xlsx(content: bytes) -> tuple[list[list[str]], str]:
 
 
 def grid_from_pdf(content: bytes) -> tuple[list[list[str]], str]:
-    """从文本型 PDF 抽表格。
+    """从文本型 PDF 抽表格，并把表格之外的文字一并带回来。
 
     PDF 里没有表格结构，pdfplumber 是按线段/文字坐标猜出来的。
-    优先用它抽到的表；抽不到就退回按文字行切分（至少能拿到抬头）。
+
+    **只取表格是不够的**：客户的采购单大多把「单据编号 / 单据日期 / 客户名」
+    印在表格上方，落款在表格下方。只返回 extract_tables() 的结果，明细是对的，
+    但抬头会全空 —— 入库后合同缺客户名、缺单号，比解析失败更难发现。
+    所以这里用 find_tables() 拿到表格 bbox，把 bbox 上方和下方的文字行按单格
+    拼到网格里，位置关系不变：抬头在前、明细居中、落款在后。
     """
     try:
         import pdfplumber
@@ -165,25 +170,85 @@ def grid_from_pdf(content: bytes) -> tuple[list[list[str]], str]:
         ) from exc
 
     best: list[list[str]] = []
-    with pdfplumber.open(io.BytesIO(content)) as pdf:
-        text_parts: list[str] = []
-        for page in pdf.pages[:5]:  # 合同一般不超过 5 页，再多也不该整本导入
-            if page.extract_text():
-                text_parts.append(page.extract_text())
-            for table in page.extract_tables() or []:
-                rows = [[_cell(c) for c in row] for row in table]
+    above_rows: list[list[str]] = []
+    below_rows: list[list[str]] = []
+    text_parts: list[str] = []
+    # 每页抽到的候选表，按出现顺序存下来：后面要判「是不是同一张表跨页续排」
+    page_tables: list[tuple[int, list[list[str]], list[list[str]], list[list[str]]]] = []
+
+    try:
+        pdf_cm = pdfplumber.open(io.BytesIO(content))
+    except Exception as exc:  # noqa: BLE001
+        # 损坏 / 加密 / 伪装成 PDF 的文件：pdfminer 抛的是自己的异常类型，
+        # 不接住就会变成 500，前端只看到「服务器错误」，不知道是文件的问题
+        raise ValueError(
+            "这个 PDF 打不开：可能已损坏、被加密，或者只是改了个后缀。"
+            "请用原始 PDF（可先在其他软件里打开确认）后再导入"
+        ) from exc
+
+    with pdf_cm as pdf:
+        for page_no, page in enumerate(pdf.pages[:5]):  # 合同一般不超过 5 页
+            page_text = page.extract_text() or ""
+            if page_text:
+                text_parts.append(page_text)
+
+            page_best: list[list[str]] = []
+            page_bbox = None
+            try:
+                found = page.find_tables()
+            except Exception:  # noqa: BLE001 版面乱时 find_tables 可能抛异常，退回老路
+                found = []
+            for table in found:
+                rows = [[_cell(c) for c in row] for row in table.extract()]
                 rows = [r for r in rows if any(r)]
                 # 取"行数最多且列数≥3"的那张表：抬头区的小表格列数少，会被排除
                 if len(rows) >= 2 and max((len(r) for r in rows), default=0) >= 3:
-                    if len(rows) > len(best):
-                        best = rows
-        if best:
-            return best, "PDF 表格"
+                    if len(rows) > len(page_best):
+                        page_best, page_bbox = rows, table.bbox
 
-        # 没有识别到表格：把文字按行切开当成网格（后续规则还能碰运气）
-        text = "\n".join(text_parts)
-        rows = [[line] for line in text.splitlines() if line.strip()]
-        return rows, "PDF 文本"
+            if not page_best:
+                continue
+
+            # 表格 bbox 之外的文字行：上方是抬头，下方是落款/条款
+            try:
+                lines = page.extract_text_lines() or []
+            except Exception:  # noqa: BLE001
+                lines = []
+            page_above: list[list[str]] = []
+            page_below: list[list[str]] = []
+            if page_bbox and lines:
+                top, bottom = page_bbox[1], page_bbox[3]
+                tol = 2  # 坐标容差，避免贴着表格线的那行被误判
+                page_above = [[ln["text"]] for ln in lines if ln["bottom"] <= top + tol]
+                page_below = [[ln["text"]] for ln in lines if ln["top"] >= bottom - tol]
+
+            page_tables.append((page_no, page_best, page_above, page_below))
+            if len(page_best) > len(best):
+                # 换页时同步换掉抬头/落款：不然上一页的文字会跑到这一页的表格前面
+                best, above_rows, below_rows = page_best, page_above, page_below
+
+    # 明细跨页：第 2 页往往是同一张表接着排（表头重复一次）。
+    # 只取"行数最多的那一页"会直接吃掉后面几页的明细，而且不会报错 ——
+    # 所以按表头文字判定是不是同一张表，是就续在后面，跳过重复表头行。
+    if best:
+        head_norm = [_norm(_strip_colon(c)) for c in best[0]] if best else []
+        for page_no, rows, _above, _below in page_tables:
+            if rows is best or not rows:
+                continue
+            if len(rows[0]) != len(head_norm):
+                continue
+            if [_norm(_strip_colon(c)) for c in rows[0]] != head_norm:
+                continue
+            for extra in rows[1:]:
+                if any(extra):
+                    best.append(extra)
+    if best:
+        return above_rows + best + below_rows, "PDF 表格"
+
+    # 没有识别到表格：把文字按行切开当成网格（后续规则还能碰运气）
+    text = "\n".join(text_parts)
+    rows = [[line] for line in text.splitlines() if line.strip()]
+    return rows, "PDF 文本"
 
 
 # ---------------------------------------------------------------- 规则引擎
@@ -224,25 +289,67 @@ def find_header_value(row: list[str], keys: list[str]):
     return None
 
 
+_PARTY_BAD_PREFIX = re.compile(
+    r"^(供应商|供方|需方|甲方|乙方|买方|卖方|客户|联系人|经办人|业务员|"
+    r"地址|电话|手机|传真|税号|账号|帐号|开户行|开户银行|备注|单据|合同编号)"
+)
+_ORDER_TITLE_WORDS = ("采购订单", "采购单", "订购单", "订单", "合同")
+
+
+def _looks_like_party(name: str) -> bool:
+    """抬头里能当客户名的行：有实体字、不像标签、不像单据类型词。"""
+    name = name.strip()
+    if not (2 <= len(name) <= 60):
+        return False
+    if _PARTY_BAD_PREFIX.match(name):
+        return False
+    if "：" in name or ":" in name:  # 「单据编号：XXX」这类是标签行
+        return False
+    if name in _ORDER_TITLE_WORDS or name.startswith(_ORDER_TITLE_WORDS):
+        return False
+    # 「采购」「订单」这种残片不是客户名：懒匹配会把「采购订单」切成「采购」+「订单」
+    if name.endswith(("采购", "订单", "合同", "单据", "单")):
+        return False
+    return True
+
+
 def find_party_from_title(grid: list[list[str]], header_row: int) -> str:
     """从大标题里取客户名（有些模板没有「甲方」标签）。
 
     这类文件里常另有一行「供应商：苏州展晟达…」，那是**我方**，绝不能当客户 ——
     填反了工单 customer 和对账单抬头全是错的，而且不报错。
+
+    两种排版都要认：
+      ① 同一格：`星隆科技（江苏）有限公司 采购订单`
+      ② 分两行：`星隆科技（江苏）有限公司` 换行 `采购订单`
+         —— 客户用 Word 排的采购单基本都是这种，原来只认 ①，结果客户名永远为空
     """
-    pattern = re.compile(r"^(.{2,60}?)\s*(?:采购订单|采购单|订购单|订单|合同)\s*$")
-    for row in grid[:header_row]:
+    head = grid[:header_row]
+
+    # ① 名称与单据类型在同一格：按「后缀是最长的那个单据词」切，不走懒匹配。
+    #    懒匹配 `(.{2,60}?)(采购订单|订单)` 会把「采购订单」切成「采购」+「订单」。
+    for row in head:
         for cell in row:
-            text = _cell(cell)
-            if not text:
+            text = _cell(cell).strip()
+            if not text or text in _ORDER_TITLE_WORDS:
                 continue
-            m = pattern.match(text)
-            if not m:
+            for word in _ORDER_TITLE_WORDS:
+                if text.endswith(word) and len(text) > len(word):
+                    name = text[: -len(word)].strip()
+                    if _looks_like_party(name):
+                        return name
+
+    # ② 单据类型独占一行：往上找最近的、像客户名的文本
+    for idx, row in enumerate(head):
+        for cell in row:
+            text = _strip_colon(_cell(cell))
+            if text not in _ORDER_TITLE_WORDS:
                 continue
-            name = m.group(1).strip()
-            if re.match(r"^(供应商|供方|需方|甲方|乙方|买方|卖方|客户)", name):
-                continue
-            return name
+            for back in range(idx - 1, max(-1, idx - 4), -1):
+                for prev in reversed(head[back]):
+                    cand = _cell(prev)
+                    if _looks_like_party(cand):
+                        return cand.strip()
     return ""
 
 
@@ -253,10 +360,17 @@ def parse_with_mapping(
     items: list[dict] = []
     skipped: list[dict] = []
 
+    file_total = None
     for r in range(header_row + 1, len(grid)):
         row = grid[r]
         first = _strip_colon(_cell(row[0]) if row else "")
         if any(first.startswith(m) for m in STOP_MARKERS):
+            # 合计行：把文件上写的总额记下来，和明细加总对一次。
+            # PDF 抽出来的合计常是「含税总额」或含运费，明细那边少一行也照样算得出来，
+            # 不核对的话入库金额就这样错着走了
+            idx = columns.get("amount")
+            if idx is not None and idx < len(row):
+                file_total = _num(_cell(row[idx]))
             break
 
         def pick(field):
@@ -300,7 +414,7 @@ def parse_with_mapping(
     contract = {
         "party_a": "", "purchase_no": "", "signed_at": None,
         "address": "", "bank_name": "", "bank_account": "", "tax_no": "", "phone": "",
-        "total_amount": 0.0, "items": items, "skipped": skipped,
+        "total_amount": 0.0, "file_total": file_total, "items": items, "skipped": skipped,
     }
 
     # 抬头在表头之前，落款在明细之后（明细行不参与扫描，免得产品名被当成标签值）
@@ -394,15 +508,26 @@ def ai_map_columns(head_rows: list[list[str]]) -> tuple[dict[str, int], float, s
 
 # ---------------------------------------------------------------- 模板沉淀
 
+_DIGIT_RE = re.compile(r"\d")
+
+
 def fingerprint(grid: list[list[str]], rows: int = 15) -> str:
-    """文件头部指纹：前 15 行的所有文字，归一化后排序拼接再哈希。
+    """文件头部指纹：前 15 行里**不含数字**的文字，归一化后排序拼接再哈希。
 
     不用 header_row 是因为"规则认不出表头"时也要能算指纹去查沉淀模板 ——
-    而那正是最需要模板兜底的时候。同一模板每次导出的表头/抬头文字一致，
-    指纹就一致；换一家客户，抬头里的公司名和单号格式就变了，指纹自然不同。
+    而那正是最需要模板兜底的时候。
+
+    为什么把含数字的格子剔掉：抬头里的「单据编号 SIT20261207001」「单据日期
+    2026-12-07」和明细里的料号、数量、价格，每张单都不一样。带上它们，同一家
+    客户的每一张采购单都会算出一个新指纹 —— 模板永远命中不了，还会把
+    contract_templates 表撑成流水账。剔掉数字之后，指纹只由「客户名 + 列名 +
+    条款文字」决定，这正是"模板长什么样"的部分。
     """
     texts = sorted(
-        _norm(_strip_colon(_cell(c))) for row in grid[:rows] for c in row if _cell(c)
+        t
+        for row in grid[:rows]
+        for c in row
+        if _cell(c) and not _DIGIT_RE.search(t := _norm(_strip_colon(_cell(c))))
     )
     return hashlib.sha1("|".join(texts).encode()).hexdigest()
 
@@ -440,9 +565,20 @@ def parse_contract_file(
     if header is None and lookup_template is not None:
         saved = lookup_template(fp)
         if saved and saved.get("columns"):
-            header = (int(saved.get("header_row") or 0), saved["columns"])
+            hr = int(saved.get("header_row") or 0)
+            cols = saved["columns"]
+            # 行号会随抬头行数变化（客户多加一行备注就整体下移），先用内容确认那一行还是表头
+            probe = grid[hr] if 0 <= hr < len(grid) else []
+            still_header = any(
+                _norm(_strip_colon(_cell(c))) in ITEM_COLUMNS for c in probe
+            )
+            if not still_header:
+                hr = max(0, _guess_header_row(grid, cols))
+                warnings.append("命中历史模板，但表头位置变了（已按内容重新定位列）")
+            else:
+                warnings.append("命中历史模板，已自动套用上次的列映射")
+            header = (hr, cols)
             engine = "template"
-            warnings.append("命中历史模板，已自动套用上次的列映射")
 
     # L2 规则
     if header is None:
@@ -472,6 +608,13 @@ def parse_contract_file(
 
     if not contract["items"]:
         raise ValueError("没有解析到明细行，请检查文件里的表格是否完整")
+
+    file_total = contract.get("file_total")
+    if file_total and abs(file_total - contract["total_amount"]) > 0.5:
+        warnings.append(
+            f"文件上的合计是 ¥{file_total:,.2f}，明细加总 ¥{contract['total_amount']:,.2f}，"
+            "两者不一致（合计行可能含运费、税额，或明细漏了一行），导入前请核对"
+        )
     return contract
 
 
