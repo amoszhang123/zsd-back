@@ -57,7 +57,9 @@ HEADER_LABELS: list[tuple[list[str], str]] = [
       "合同编号", "合同号", "订单编号"], "purchase_no"),
     (["签订时间", "签订日期", "签约日期", "合同日期", "单据日期",
       "订单日期", "下单日期"], "signed_at"),
-    (["地址", "注册地址", "公司地址", "收货地址", "交货地址"], "address"),
+    (["地址", "注册地址", "公司地址", "收货地址", "交货地址", "收方地址",
+      "送货地址", "到货地址", "收件地址", "收货地点", "交货地点", "送货地点",
+      "寄送地址", "收方地点"], "address"),
     (["开户行", "开户银行"], "bank_name"),
     (["账号", "帐号", "银行账号"], "bank_account"),
     (["税号", "纳税人识别号", "统一社会信用代码", "统一社会信用码"], "tax_no"),
@@ -268,25 +270,49 @@ def find_header_row(grid: list[list[str]]) -> tuple[int, dict[str, int]] | None:
 
 
 def find_header_value(row: list[str], keys: list[str]):
-    """在一行里找标签对应的值。值可能在同一格（标签：值），也可能在右侧单元格。"""
+    """在一行里找标签对应的值。值可能在同一格（标签：值），也可能在右侧单元格。
+
+    另外认「标签夹在句子中间」的写法：客户把收货地址写在条款里，形如
+    `(3)收方地址:颜怡倩((SL原料仓库),13601570059苏州市工业园区圣爱路1号`。
+    这种一格里有好几件事，抠不准，就整段填进表单让人改 ——
+    空着的话，发货时要靠翻 PDF 找地址。
+    """
+    # 长标签优先：「收方地址」不能被「地址」抢先匹配到后半截
+    ordered = sorted(keys, key=len, reverse=True)
     for c, raw in enumerate(row):
         text = _cell(raw)
         if not text:
             continue
         label = _strip_colon(text)
-        if label not in keys:
+        if label in keys:
+            # 同格带值
+            inline = text[len(label):].lstrip("：: ").strip()
+            if inline and _strip_colon(inline) not in LABEL_WORDS:
+                return _clean_value(inline)
+            # 向右找第一个"不是另一个标签"的单元格
+            for k in range(c + 1, len(row)):
+                val = _cell(row[k])
+                if not val or _strip_colon(val) in LABEL_WORDS:
+                    continue
+                return _clean_value(val)
             continue
-        # 同格带值
-        inline = text[len(label):].lstrip("：: ").strip()
-        if inline and _strip_colon(inline) not in LABEL_WORDS:
-            return inline
-        # 向右找第一个"不是另一个标签"的单元格
-        for k in range(c + 1, len(row)):
-            val = _cell(row[k])
-            if not val or _strip_colon(val) in LABEL_WORDS:
+
+        # 标签在句子中间
+        if "：" not in text and ":" not in text:
+            continue
+        for key in ordered:
+            m = re.search(rf"{re.escape(key)}\s*[：:]", text)
+            if not m:
                 continue
-            return val
+            val = text[m.end():].strip()
+            if val:
+                return _clean_value(val)
     return None
+
+
+def _clean_value(val: str) -> str:
+    """去掉行尾的句号和多余空白；其他内容原样保留（含联系人和电话）。"""
+    return re.sub(r"[\s\u3000]+$", "", str(val or "")).strip().rstrip("。；;，,")
 
 
 _PARTY_BAD_PREFIX = re.compile(
@@ -351,6 +377,28 @@ def find_party_from_title(grid: list[list[str]], header_row: int) -> str:
                     if _looks_like_party(cand):
                         return cand.strip()
     return ""
+
+
+def _join_wrapped_line(val: str, next_row: list[str]) -> str:
+    """PDF 里地址常被折成两行：`…圣爱路1号1` + `号厂房东。`
+
+    只在很窄的条件下续接：当前值没有句末标点、下一行是纯文本一小段、
+    不带冒号（不是另一条标签）。宁可少接，不要把下一条条款拼进地址。
+    """
+    if not val or not next_row or val.endswith(("。", "；", ";", "，", ",")):
+        return val
+    nxt = _cell(next_row[0]) if len(next_row) == 1 else ""
+    if not nxt or len(nxt) > 40:
+        return val
+    if "：" in nxt or ":" in nxt:
+        return val
+    if re.match(r"^[（(]?\d", nxt):  # 「4.付款方式」这类条款编号
+        return val
+    if any(nxt.startswith(m) for m in STOP_MARKERS):
+        return val
+    if _strip_colon(nxt) in LABEL_WORDS:
+        return val
+    return val + nxt
 
 
 def parse_with_mapping(
@@ -426,7 +474,7 @@ def parse_with_mapping(
         data_end += 1
     scan = grid[:header_row] + grid[data_end:]
 
-    for row in scan:
+    for i, row in enumerate(scan):
         for keys, field in HEADER_LABELS:
             if contract[field]:
                 continue
@@ -435,8 +483,15 @@ def parse_with_mapping(
                 continue
             if field == "signed_at":
                 contract[field] = _norm_date(val) or None
-            else:
-                contract[field] = val
+                continue
+            if field == "address":
+                val = _join_wrapped_line(val, scan[i + 1] if i + 1 < len(scan) else [])
+            contract[field] = val
+
+    # 地址里连着 7 位以上数字，多半混了电话/门牌挤在一行（客户把三样写在同一句里）
+    contract["address_mixed"] = bool(
+        contract["address"] and re.search(r"\d{7,}", contract["address"])
+    )
 
     if not contract["party_a"]:
         contract["party_a"] = find_party_from_title(grid, header_row)
@@ -608,6 +663,12 @@ def parse_contract_file(
 
     if not contract["items"]:
         raise ValueError("没有解析到明细行，请检查文件里的表格是否完整")
+
+    if contract.get("address_mixed"):
+        warnings.append(
+            "地址是从条款里整句取出来的，混着收货人和电话 —— 表单里可以直接改，"
+            "改成纯地址再提交（送货单和对账单抬头用的是这一栏）"
+        )
 
     file_total = contract.get("file_total")
     if file_total and abs(file_total - contract["total_amount"]) > 0.5:
