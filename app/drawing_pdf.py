@@ -41,10 +41,13 @@ _GRID = 8.0                # 兜底扫描的网格步长(pt)
 
 
 def _label_png(order, seq: str) -> bytes:
-    """渲染与纸质订单码完全一致的一张标签 PNG。"""
+    """渲染图纸用的订单码标签：透明底、不印交期。
+
+    与纸质订单码同一套版式与数据，只有两点不同：
+      * deadline 留空 —— 图纸随单长期流转，印上日期容易被误读成图上的日期；
+      * transparent=True —— 底色透明，万一位置不够理想，底下的图纸内容还能透出来。
+    """
     deadline = ""
-    if getattr(order, "deadline", None):
-        deadline = f"{order.deadline.month}月{order.deadline.day}日"
     data = LabelData(
         order_no=order.order_no or "",
         project_no=order.project_no or "",
@@ -56,7 +59,7 @@ def _label_png(order, seq: str) -> bytes:
         deadline=deadline,
     )
     # box_size=1：模块图交给 render_label 按整数倍放大，扫码稳定
-    return render_label(data, order_qr_image(order, box_size=1))
+    return render_label(data, order_qr_image(order, box_size=1), transparent=True)
 
 
 def _content_boxes(page) -> list[tuple[float, float, float, float]]:
@@ -153,16 +156,22 @@ def _label_overlay(png: bytes, x: float, y: float, w: float, h: float,
     return PdfReader(buf)
 
 
-def build_order_pdf(order, seq: str, drawings: list[dict], resolver) -> tuple[bytes, list[str]]:
+def build_order_pdf(
+    order, seq: str, drawings: list[dict], resolver, label_scale: float = 0.7
+) -> tuple[bytes, list[str]]:
     """返回 (PDF 字节, 警告列表)。
 
     输出页 = 原始图纸逐页（不带首页清单），每页空白处叠一张完整订单码标签。
+    label_scale：标签基准尺寸系数（1.0 = 80mm 宽，即热敏标签原尺寸）。
+    图纸上默认 0.7（约 56mm），够看清又不占太多图面。
     resolver(drawing) -> Path | None：按记录取本地文件；本地已清时由调用方从 OSS 拉回。
     某个 PDF 读不出来不会让整批失败，警告带回前端说明原因。
     """
     warnings: list[str] = []
     writer = PdfWriter()
     label = _label_png(order, seq)  # 同一张标签，所有页复用
+    # 用户可调的基准尺寸。夹在合理区间：太小二维码扫不出，太大必然压住图面
+    base_w = _LABEL_W_PT * max(0.35, min(1.4, float(label_scale or 0.7)))
 
     pdfs = [d for d in drawings if d.get("kind") == "pdf"]
     others = [d for d in drawings if d.get("kind") != "pdf"]
@@ -194,16 +203,15 @@ def build_order_pdf(order, seq: str, drawings: list[dict], resolver) -> tuple[by
                 for idx, page in enumerate(pdf.pages):
                     pw, ph = float(page.width), float(page.height)
                     boxes = _content_boxes(page)
-                    spot = _find_blank(pw, ph, boxes, _LABEL_W_PT, _LABEL_W_PT * _LABEL_RATIO)
+                    spot = _find_blank(pw, ph, boxes, base_w, base_w * _LABEL_RATIO)
                     extra_w = 0.0
                     if spot is None:
                         # 整页内容铺满：扩展右侧画布，把标签放在新增白边上，绝不覆盖原内容
-                        extra_w = _LABEL_W_PT * 0.62 + 2 * _MARGIN
-                        spot = (pw + _MARGIN, (ph - _LABEL_W_PT * 0.52 * _LABEL_RATIO) / 2,
-                                0.52)
+                        extra_w = base_w * 0.62 + 2 * _MARGIN
+                        spot = (pw + _MARGIN, (ph - base_w * 0.52 * _LABEL_RATIO) / 2, 0.52)
                         warnings.append(f"{name} 第{idx + 1}页无空白区，标签放在扩展页边上")
                     x, y, scale = spot
-                    lw = _LABEL_W_PT * scale
+                    lw = base_w * scale
                     lh = lw * _LABEL_RATIO
                     overlay = _label_overlay(label, x, y, lw, lh, pw + extra_w, ph)
 

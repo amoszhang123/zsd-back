@@ -134,10 +134,20 @@ def _text(draw, xy, s, size, color, bold=False, anchor="la"):
               stroke_width=2 if bold else 0, stroke_fill=color if bold else None)
 
 
-def render_label(data: LabelData, qr: Image.Image) -> bytes:
+def render_label(data: LabelData, qr: Image.Image, transparent: bool = False) -> bytes:
+    """渲染一张订单码标签。
+
+    transparent=True 用于叠在工程图纸上：底色透明，只有表格线、文字和二维码
+    是不透明的。万一没找到完全空白的位置，底下的图纸内容还能透出来，
+    不会出现一整块白底糊住图纸。热敏打印仍走默认 False（白底）。
+
+    交期（右下角大字）为空时不画 —— 图纸版刻意不印日期：
+    图纸是随单长期流转的，印上「12月24日」以后容易被误当成图上的日期。
+    """
     import io
 
-    img = Image.new("RGB", (LABEL_W, LABEL_H), WHITE)
+    bg = (255, 255, 255, 0) if transparent else WHITE
+    img = Image.new("RGBA" if transparent else "RGB", (LABEL_W, LABEL_H), bg)
     draw = ImageDraw.Draw(img)
 
     x0, y0 = MARGIN, MARGIN
@@ -221,9 +231,16 @@ def render_label(data: LabelData, qr: Image.Image) -> bytes:
     _lv(draw, x0 + pad, (ys[5] + ys[6]) // 2, "数量：", f"{data.quantity} pcs",
         val, TEAL, True, gap, x1 - pad - dl_w - _px(24))
 
-    img.paste(qr, (qr_x, qr_y))
+    # 二维码必须保持白底：透明底上直接印黑白模块，扫不出来。
+    # 所以二维码区域是整张标签里唯一不透明的一块，其余全部透出原图。
+    img.paste(qr.convert("RGBA"), (qr_x, qr_y))
 
     buf = io.BytesIO()
+    if transparent:
+        # 透明底必须存 RGBA，不能转调色板（会丢掉 alpha）
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
     # 32 色调色板 PNG：紫色/青色/黑/白 + 文字抗锯齿一共十几种颜色，32 色量化后
     # 与 RGB 版肉眼无差（已比对样张），体积却只有 1/3（55KB → 19KB）。
     # 一批 88 张 = 4.8MB → 1.6MB，现场 0.5MB/s 的带宽下这一条就是十几秒的差别。

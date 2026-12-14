@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func
@@ -386,8 +386,16 @@ def _resolve_drawing(row: dict) -> Path | None:
 
 
 @router.get("/orders/{order_id}/pdf")
-def order_drawings_pdf(order_id: str, db: Session = Depends(get_db)):
-    """下载/打印图纸 PDF：原始 PDF 每页原样保留，在空白处叠一张完整订单码标签。"""
+def order_drawings_pdf(
+    order_id: str,
+    label_scale: float = Query(0.7, ge=0.35, le=1.4),
+    db: Session = Depends(get_db),
+):
+    """下载/打印图纸 PDF：原始 PDF 每页原样保留，在空白处叠一张订单码标签。
+
+    label_scale 是标签尺寸系数（1.0 = 热敏标签原尺寸 80mm 宽）。
+    前端图纸弹窗里可以调，调完重新请求就是新尺寸，不用改代码。
+    """
     order = db.query(Order).filter(Order.id == order_id).first()
     if not order:
         raise HTTPException(404, "工单不存在")
@@ -403,7 +411,7 @@ def order_drawings_pdf(order_id: str, db: Session = Depends(get_db)):
         for d in drawings
     ]
     try:
-        pdf, warnings = build_order_pdf(order, seq, data, _resolve_drawing)
+        pdf, warnings = build_order_pdf(order, seq, data, _resolve_drawing, label_scale=label_scale)
     except ImportError as exc:
         raise HTTPException(500, f"缺少 PDF 依赖（reportlab / pypdf）：{exc}") from exc
     except Exception as exc:
