@@ -111,9 +111,11 @@ from app.routers.revenue import (
     withdraw_revenue,
 )
 from app.routers.attendance import (
+    approve_leave,
     approve_makeup,
     list_makeups,
     makeup_out,
+    reject_leave,
     reject_makeup,
     WEEKDAY_LABELS,
     _balance_rows,
@@ -160,7 +162,9 @@ from app.schemas.cost import CostInvoiceOut, CostInvoiceUpdate, CostRecordIn, Co
 from app.schemas.cost import CostBatchIn, CostBatchOut
 from app.schemas.attendance import (
     AttendanceCalendarOut,
+    AttendancePendingOut,
     ClockIn,
+    LeaveRejectIn,
     LeaveRequestIn,
     LeaveRequestOut,
     LeaveTypeOut,
@@ -3187,6 +3191,74 @@ def mp_attendance_calendar(
     """只看自己的。员工之间互不可见 —— 谁几点来、请了几天假是隐私。"""
     emp = _current_employee(user, db)
     return attendance_calendar(month=month, employee_id=emp.id, db=db)
+
+
+# ==================== 考勤看板 / 待审批（仅超级管理员） ====================
+
+def _require_super_admin(user, db: Session, feature: str = "全员考勤") -> Employee:
+    """超管门禁：全员考勤与审批只给「超级管理员」岗位或被授权的超管标记。
+
+    管理员（车间主任那一级）能看本部门但不能一次拉走全厂考勤 ——
+    这里刻意比 _require_admin 更严，和 web 的 require_super_admin 同口径。
+    """
+    emp = _current_employee(user, db)
+    if not (emp.is_super_admin or emp.position == POSITION_SUPER_ADMIN):
+        raise HTTPException(
+            403,
+            f"只有超级管理员可以查看{feature}，你当前岗位是「{emp.position}」",
+        )
+    return emp
+
+
+@router.get("/attendance/admin/board", response_model=AttendanceCalendarOut)
+def mp_attendance_board(
+    month: str = "",
+    user=Depends(_get_mp_user),
+    db: Session = Depends(get_db),
+):
+    """全员考勤看板：一个月内所有在职员工的逐日考勤。
+
+    直接复用 web 的 calendar（employee_id 留空即全员），只是把门换成超管。
+    一次返回全月数据（20 人 × 31 天 ≈ 150KB），手机上翻月份不卡。
+    """
+    _require_super_admin(user, db)
+    return attendance_calendar(month=month, employee_id="", db=db)
+
+
+@router.get("/attendance/admin/pending", response_model=AttendancePendingOut)
+def mp_attendance_pending(
+    user=Depends(_get_mp_user),
+    db: Session = Depends(get_db),
+):
+    """待超管审批的请假单与补卡申请。"""
+    _require_super_admin(user, db)
+    return AttendancePendingOut(
+        leaves=list_leaves(status="pending", month="", employee_id="", db=db),
+        makeups=list_makeups(status="pending", db=db),
+    )
+
+
+@router.post("/attendance/leaves/{leave_id}/approve", response_model=LeaveRequestOut)
+def mp_approve_leave(
+    leave_id: int,
+    user=Depends(_get_mp_user),
+    db: Session = Depends(get_db),
+):
+    """手机上批准请假。余额校验、审计、状态流转复用 web 的 approve_leave。"""
+    emp = _require_super_admin(user, db, "请假审批")
+    return approve_leave(leave_id, approver=emp.id, db=db)
+
+
+@router.post("/attendance/leaves/{leave_id}/reject", response_model=LeaveRequestOut)
+def mp_reject_leave(
+    leave_id: int,
+    req: LeaveRejectIn,
+    user=Depends(_get_mp_user),
+    db: Session = Depends(get_db),
+):
+    """手机上驳回请假。"""
+    emp = _require_super_admin(user, db, "请假审批")
+    return reject_leave(leave_id, req, approver=emp.id, db=db)
 
 
 @router.get("/attendance/types", response_model=list[LeaveTypeOut])

@@ -304,6 +304,13 @@ class MakeupRejectIn(BaseModel):
     reason: str = Field(default="", max_length=200)
 
 
+class AttendancePendingOut(BaseModel):
+    """超管在手机上看的待审批汇总：请假单 + 补卡申请。"""
+
+    leaves: list[LeaveRequestOut] = []
+    makeups: list[MakeupOut] = []
+
+
 class TimesheetRow(BaseModel):
     """月度工时报表的一行（一个员工）。"""
 
