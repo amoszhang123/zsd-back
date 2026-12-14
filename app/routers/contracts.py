@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import time
 from datetime import date, datetime, timedelta
@@ -36,6 +37,7 @@ from app.schemas.contract import (
 )
 
 router = APIRouter(prefix="/api/contracts", tags=["contracts"])
+log = logging.getLogger(__name__)
 
 
 def _new_order_id(base: int, idx: int, taken: set[str]) -> str:
@@ -630,6 +632,17 @@ def update_contract_status(
             )
 
     contract.status = target
+    # 结案后清本地图纸热缓存：OSS 档案与数据库记录都保留，需要时按 oss_key 拉回。
+    # 图纸包动辄上百 MB，留在热目录里几个月就足以把磁盘吃满。
+    if target == CONTRACT_STATUS_CLOSED:
+        from app.drawing_storage import purge_local
+
+        try:
+            removed = purge_local(contract.id)
+            if removed:
+                log.info("合同 %s 结案，清理本地图纸文件 %s 个（云端档案保留）", contract.id, removed)
+        except Exception:
+            log.exception("合同 %s 结案清本地图纸失败，不影响状态变更", contract.id)
     audit.record(
         db, action="update", module="contracts",
         target_id=contract.id, target_label=f"合同 {contract.purchase_no}",

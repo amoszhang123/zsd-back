@@ -39,6 +39,7 @@ from app.models.attendance import (
 )
 from app.models.revenue import RevenueRecord
 from app.models.permission import PositionModulePermission
+from app.models.drawing import DrawingFile
 
 __all__ = [
     "Order", "OrderStep", "OrderMaterial", "QualityResult",
@@ -57,4 +58,5 @@ __all__ = [
     "AuditLog",
     "RevenueRecord",
     "PositionModulePermission",
+    "DrawingFile",
 ]

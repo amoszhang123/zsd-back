@@ -68,6 +68,19 @@ class Settings(BaseSettings):
 
     ship_from_company: str = "苏州展晟达精密科技有限公司"
 
+    # ---- 合同资料（图纸压缩包）的云端长期档案 ----
+    # 与数据库备份用的 ossutil 是两回事：那边是运维脚本、只给 PutObject；
+    # 这里是应用运行时读写 drawings/*，所以用 oss2 SDK + 独立 RAM 子账号。
+    # 全部留空时功能降级为「只存本地」，上传/预览照常可用，只是没有云端副本。
+    # endpoint 带协议的话 oss2 自己会处理，通常写 oss-cn-shanghai.aliyuncs.com。
+    # 变量名刻意用 DRAWING_OSS_*，不能复用备份脚本的 OSS_BUCKET/OSS_PREFIX ——
+    # 那套是 ossutil + db-backup 前缀、只给 PutObject；混用会把图纸写进数据库备份目录。
+    drawing_oss_endpoint: str = ""
+    drawing_oss_bucket: str = ""
+    drawing_oss_ak: str = ""
+    drawing_oss_sk: str = ""
+    drawing_oss_prefix: str = "drawings"
+
     @property
     def database_url(self) -> str:
         return f"mysql+pymysql://{self.db_user}:{self.db_password}@{self.db_host}:{self.db_port}/{self.db_name}?charset=utf8mb4"

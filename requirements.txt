@@ -23,4 +23,9 @@ openpyxl>=3.1,<4
 # 合同 PDF 导入：PDF 里没有"表格"，只有散落的文字块加坐标，得按坐标还原行列。
 # pdfplumber 专门做这件事（extract_tables），比自己在前端算坐标可靠得多。
 pdfplumber>=0.11
+# 合同资料：原始 PDF 每页叠加订单二维码角标，生成可下载/打印的新 PDF
+reportlab>=4.2
+pypdf>=5.0
+# 图纸压缩包的云端长期档案（与 db_backup.sh 用的 ossutil CLI 是两套东西）
+oss2>=2.19
 gunicorn>=23.0.0
