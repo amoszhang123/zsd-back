@@ -79,11 +79,20 @@ def _content_boxes(page) -> list[tuple[float, float, float, float]]:
                 y1 = h - float(obj["top"])
             except (KeyError, TypeError, ValueError):
                 continue
-            if x1 <= x0 or y1 <= y0:
+            if x1 < x0 or y1 < y0:
                 continue
-            # 整页级背景矩形忽略
-            if (x1 - x0) > 0.9 * w and (y1 - y0) > 0.9 * h:
+            # 整页级背景矩形 / 图框线忽略：它们不是「内容障碍」，
+            # 留着会把整页判成被占满（原来只滤 90%，内图框 92%×89% 就漏了）
+            if (x1 - x0) > 0.85 * w and (y1 - y0) > 0.85 * h:
                 continue
+            # 水平/垂直线条的 top==bottom，高度为 0 会被当成「不占地方」而全部漏掉，
+            # 结果是图纸上明明画满线也能找到「空白」。给一个最小厚度当成障碍。
+            if y1 - y0 < 0.5:
+                y0 -= 0.5
+                y1 += 0.5
+            if x1 - x0 < 0.5:
+                x0 -= 0.5
+                x1 += 0.5
             boxes.append((x0, y0, x1, y1))
     for obj in getattr(page, "images", []) or []:
         try:
@@ -106,40 +115,112 @@ def _overlaps(x: float, y: float, w: float, h: float,
     return False
 
 
+def _frame_region(page) -> tuple[float, float, float, float] | None:
+    """找图纸的外图框（最大的那个非整页矩形），返回左下原点的 (x0,y0,x1,y1)。
+
+    标签要放在「图框线内侧」—— 图框外的页边距虽然更空，但那是装订/裁切区，
+    标签跑出去会压住框线、打印时还可能被裁掉。找不到像样的图框就返回 None
+    （退回整页找空白）。
+    """
+    h = float(page.height)
+    w = float(page.width)
+    best = None
+    best_area = 0.0
+    candidates: list[tuple[float, float, float, float]] = []
+    for obj in getattr(page, "rects", []) or []:
+        try:
+            x0, x1 = float(obj["x0"]), float(obj["x1"])
+            y0 = h - float(obj["bottom"])
+            y1 = h - float(obj["top"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        bw, bh = x1 - x0, y1 - y0
+        if bw <= 0 or bh <= 0:
+            continue
+        # 整页白底矩形（CAD 导出常见）不是图框
+        if bw > 0.98 * w and bh > 0.98 * h:
+            continue
+        # 至少覆盖半页才算图框，标题栏那种小格子不算
+        if bw < 0.5 * w or bh < 0.5 * h:
+            continue
+        area = bw * bh
+        candidates.append((x0, y0, x1, y1))
+        if area > best_area:
+            best_area = area
+            best = (x0, y0, x1, y1)
+    # 有的 CAD 导出把图框画成四条独立线段而不是 rect，这里再试一次：
+    # 找「横跨 85% 页面宽的两条横线」和「纵贯 85% 高的两条竖线」围出的框。
+    if not best:
+        hlines, vlines = [], []
+        for obj in getattr(page, "lines", []) or []:
+            try:
+                x0, x1 = float(obj["x0"]), float(obj["x1"])
+                top, bottom = float(obj["top"]), float(obj["bottom"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if (x1 - x0) >= 0.85 * w and abs(bottom - top) < 1.5:
+                hlines.append(top)
+            elif (bottom - top) >= 0.85 * h and abs(x1 - x0) < 1.5:
+                vlines.append(x0)
+        if len(hlines) >= 2 and len(vlines) >= 2:
+            top, bottom = min(hlines), max(hlines)
+            left, right = min(vlines), max(vlines)
+            best = (left, h - bottom, right, h - top)
+
+    if not best:
+        return None
+    # 有些图纸有内外两道框（外=裁切线，内=图框）。夹在两条线之间会被当成压框，
+    # 所以只要存在「几乎占满整页」的候选，就取其中面积最小的那个当内框。
+    inner = [
+        f for f in candidates
+        if (f[2] - f[0]) >= 0.85 * w and (f[3] - f[1]) >= 0.85 * h
+    ]
+    if inner:
+        best = min(inner, key=lambda f: (f[2] - f[0]) * (f[3] - f[1]))
+    # 内缩 3pt：贴着框线放视觉上会「压线」，留一点呼吸
+    inset = 3.0
+    x0, y0, x1, y1 = best
+    return (x0 + inset, y0 + inset, x1 - inset, y1 - inset)
+
+
 def _find_blank(w: float, h: float, boxes: list[tuple[float, float, float, float]],
-                label_w: float, label_h: float):
+                label_w: float, label_h: float,
+                region: tuple[float, float, float, float] | None = None):
     """在页面内找能放下标签的空白点，返回 (x, y, scale)；找不到返回 None。
 
+    region 给定（图框内侧）时就只在框内找：候选点按框边排布，网格也在框内扫。
     优先级：右上角 > 左上 > 右下 > 左下 > 上中 > 下中 > 正中 > 网格扫描。
-    缩放从小到大试，尽量让二维码清晰。
+    缩放从大到小试，尽量让二维码清晰。
     """
+    rx0, ry0, rx1, ry1 = region if region else (0.0, 0.0, w, h)
+    rw, rh = rx1 - rx0, ry1 - ry0
     occ = [(x0 - _PAD, y0 - _PAD, x1 + _PAD, y1 + _PAD) for x0, y0, x1, y1 in boxes]
     for step in range(len(_SCALE_STEPS)):
         scale = _SCALE_STEPS[step]
         lw, lh = label_w * scale, label_h * scale
-        if lw > w - 2 * _MARGIN or lh > h - 2 * _MARGIN:
+        if lw > rw - 2 * _MARGIN or lh > rh - 2 * _MARGIN:
             continue
         anchors = [
-            (w - lw - _MARGIN, h - lh - _MARGIN),   # 右上（工程图标题栏在右下，这里最常见空白）
-            (_MARGIN, h - lh - _MARGIN),             # 左上
-            (w - lw - _MARGIN, _MARGIN),             # 右下
-            (_MARGIN, _MARGIN),                      # 左下
-            ((w - lw) / 2, h - lh - _MARGIN),        # 上中
-            ((w - lw) / 2, _MARGIN),                 # 下中
-            ((w - lw) / 2, (h - lh) / 2),            # 正中
+            (rx1 - lw - _MARGIN, ry1 - lh - _MARGIN),   # 右上（工程图标题栏在右下，这里最常见空白）
+            (rx0 + _MARGIN, ry1 - lh - _MARGIN),         # 左上
+            (rx1 - lw - _MARGIN, ry0 + _MARGIN),         # 右下
+            (rx0 + _MARGIN, ry0 + _MARGIN),              # 左下
+            (rx0 + (rw - lw) / 2, ry1 - lh - _MARGIN),   # 上中
+            (rx0 + (rw - lw) / 2, ry0 + _MARGIN),        # 下中
+            (rx0 + (rw - lw) / 2, ry0 + (rh - lh) / 2),  # 正中
         ]
         # 网格扫描放在最后：内容稀松时也能找到更贴合的空白
         scan = [
-            (gx, gy)
-            for gy in range(0, int(h - lh) + 1, int(_GRID))
-            for gx in range(0, int(w - lw) + 1, int(_GRID))
+            (rx0 + gx, ry0 + gy)
+            for gy in range(0, int(rh - lh) + 1, int(_GRID))
+            for gx in range(0, int(rw - lw) + 1, int(_GRID))
         ]
         for x, y in anchors + scan:
-            x = max(0.0, min(float(x), w - lw))
-            y = max(0.0, min(float(y), h - lh))
+            x = max(rx0, min(float(x), rx1 - lw))
+            y = max(ry0, min(float(y), ry1 - lh))
             if not _overlaps(x, y, lw, lh, occ):
-                log.info("图纸空白定位：scale=%.2f pos=(%.0f,%.0f) page=(%.0f,%.0f)",
-                         scale, x, y, w, h)
+                log.info("图纸空白定位：scale=%.2f pos=(%.0f,%.0f) region=(%.0f,%.0f,%.0f,%.0f)",
+                         scale, x, y, rx0, ry0, rx1, ry1)
                 return (x, y, scale)
     return None
 
@@ -203,7 +284,16 @@ def build_order_pdf(
                 for idx, page in enumerate(pdf.pages):
                     pw, ph = float(page.width), float(page.height)
                     boxes = _content_boxes(page)
-                    spot = _find_blank(pw, ph, boxes, base_w, base_w * _LABEL_RATIO)
+                    # 先在图纸外框线内侧找位置（框外是装订/裁切区，标签不该跑出去）；
+                    # 框内实在放不下，再退回整页找空白，最后才扩展页边。
+                    region = _frame_region(page)
+                    spot = _find_blank(
+                        pw, ph, boxes, base_w, base_w * _LABEL_RATIO, region=region
+                    )
+                    if spot is None and region is not None:
+                        spot = _find_blank(
+                            pw, ph, boxes, base_w, base_w * _LABEL_RATIO, region=None
+                        )
                     extra_w = 0.0
                     if spot is None:
                         # 整页内容铺满：扩展右侧画布，把标签放在新增白边上，绝不覆盖原内容
