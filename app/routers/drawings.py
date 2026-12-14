@@ -387,7 +387,7 @@ def _resolve_drawing(row: dict) -> Path | None:
 
 @router.get("/orders/{order_id}/pdf")
 def order_drawings_pdf(order_id: str, db: Session = Depends(get_db)):
-    """下载/打印带订单二维码的图纸 PDF（原始 PDF 每页叠加角标，首页是清单）。"""
+    """下载/打印图纸 PDF：原始 PDF 每页原样保留，在空白处叠一张完整订单码标签。"""
     order = db.query(Order).filter(Order.id == order_id).first()
     if not order:
         raise HTTPException(404, "工单不存在")
