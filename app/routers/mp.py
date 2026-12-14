@@ -91,6 +91,7 @@ from app.routers.costs import (
     list_cost_records,
     record_out,
     remove_invoice,
+    update_invoice,
 )
 from app.routers.cash import (
     attach_voucher,
@@ -154,7 +155,7 @@ from app.schemas.contract import (
     ContractStatusUpdate,
     ContractSummary,
 )
-from app.schemas.cost import CostInvoiceOut, CostRecordIn, CostRecordOut
+from app.schemas.cost import CostInvoiceOut, CostInvoiceUpdate, CostRecordIn, CostRecordOut
 from app.schemas.cost import CostBatchIn, CostBatchOut
 from app.schemas.attendance import (
     AttendanceCalendarOut,
@@ -2798,6 +2799,18 @@ async def mp_upload_cost_invoice(
         is_formal=is_formal,
     )
     return record_out(db, record)
+
+
+@router.patch("/costs/invoices/{invoice_id}", response_model=CostInvoiceOut)
+def mp_update_cost_invoice(
+    invoice_id: int,
+    req: CostInvoiceUpdate,
+    user=Depends(_get_mp_user),
+    db: Session = Depends(get_db),
+):
+    """改一张票的「正式 / 非正式」。逻辑与 web 同一条 update_invoice（含审计）。"""
+    _require_admin(user, db, "成本管理")
+    return update_invoice(invoice_id, req, db)
 
 
 @router.delete("/costs/invoices/{invoice_id}")
