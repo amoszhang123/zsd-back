@@ -2738,7 +2738,7 @@ def mp_create_cost_batch(
 async def mp_upload_batch_invoice(
     batch_id: int,
     file: UploadFile = File(...),
-    is_formal: bool = Form(True),
+    is_formal: bool = Form(False),
     user=Depends(_get_mp_user),
     db: Session = Depends(get_db),
 ):
@@ -2781,7 +2781,7 @@ def mp_create_cost(
 async def mp_upload_cost_invoice(
     cost_id: int,
     file: UploadFile = File(...),
-    is_formal: bool = Form(True),
+    is_formal: bool = Form(False),
     user=Depends(_get_mp_user),
     db: Session = Depends(get_db),
 ):

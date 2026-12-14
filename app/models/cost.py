@@ -124,10 +124,11 @@ class CostInvoice(TenantScoped, Base):
     content_type: Mapped[str] = mapped_column(String(50), default="")
 
     # 是否正式发票（增值税专票/普票）。收据、送货单、小票不算。
-    # server_default=1 是为了存量票：上线前传的票没法回头问用户，一律按正式算，
-    # 否则历史账目会一夜之间全变成「缺正式发票」，把真正要补的那几笔埋掉。
+    # 默认不是正式票：上传时没明确勾选「正式发票」的，一律按没有正式票处理，
+    # 宁可让财务看到「缺正式票」去确认，也不能把收据误当成正式票蒙混过去。
+    # 存量数据由 docs/sql/reset-invoice-formal-20261214.sql 一次性清零。
     is_formal: Mapped[bool] = mapped_column(
-        Boolean, default=True, server_default=text("1"), index=True
+        Boolean, default=False, server_default=text("0"), index=True
     )
 
     # 谁传的：小程序记工号（可追责），web 端没有登录态只能记 "web"

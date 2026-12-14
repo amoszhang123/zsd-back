@@ -160,7 +160,7 @@ def attach_invoice(
     original_name: str,
     source: str,
     uploaded_by: str,
-    is_formal: bool = True,
+    is_formal: bool = False,
 ) -> CostInvoice:
     """校验、落盘、建行。两个端（web / 小程序）共用这一条路径。
 
@@ -377,7 +377,7 @@ def create_batch(req: CostBatchIn, db: Session = Depends(get_db)):
 async def upload_batch_invoice(
     batch_id: int,
     file: UploadFile = File(...),
-    is_formal: bool = Form(True),
+    is_formal: bool = Form(False),
     source: str = "web",
     db: Session = Depends(get_db),
 ):
@@ -472,7 +472,7 @@ def update_invoice(
 async def upload_invoice(
     record_id: int,
     file: UploadFile = File(...),
-    is_formal: bool = Form(True),
+    is_formal: bool = Form(False),
     db: Session = Depends(get_db),
 ):
     """上传一张发票图（web 端）。小程序走 /api/mp/costs/{id}/invoices，逻辑同一条。"""

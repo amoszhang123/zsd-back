@@ -75,8 +75,8 @@ class CostInvoiceOut(BaseModel):
     source: str = ""
     uploaded_by: str = ""
     # 正式发票（增值税专票/普票）。false = 收据/送货单/小票，财务不认账的那种。
-    # 「只看缺票」现在是「没有一张正式发票」，不再是「一张图都没有」。
-    is_formal: bool = True
+    # 「无正式票」筛选现在是「没有任何一张正式发票」。
+    is_formal: bool = False
     created_at: datetime
 
 
