@@ -14,11 +14,14 @@ from app.invoice_storage import (
 )
 from app.models.cost import CostBatch, CostInvoice, CostRecord
 from app.models.inventory import Material
+from app.routers.auth import get_current_user
 from app.schemas.cost import (
     CostBatchIn,
     CostBatchOut,
     CostInvoiceOut,
     CostInvoiceUpdate,
+    CostReimburseIn,
+    CostReimburseOut,
     CostRecordIn,
     CostRecordOut,
     CostRecordUpdate,
@@ -215,7 +218,9 @@ def remove_invoice(db: Session, invoice: CostInvoice) -> int:
     return cost_id
 
 
-def create_cost_record(req: CostRecordIn, db: Session) -> CostRecordOut:
+def create_cost_record(
+    req: CostRecordIn, db: Session, allow_reimburse: bool = False
+) -> CostRecordOut:
     """新建一条成本记录。web 与小程序共用，小程序那边只多一道管理员校验。
 
     刻意不接收 material_id / stocked_qty：入库的唯一入口是物料管理的 stock-in，
@@ -226,7 +231,7 @@ def create_cost_record(req: CostRecordIn, db: Session) -> CostRecordOut:
     # 都从同一个 actor 取，不在入参里让前端传 —— 传了就能被伪造成别人。
     who = audit.current_actor(db)
     record = CostRecord(
-        **_normalize_reimburse(req.model_dump()),
+        **_normalize_reimburse(req.model_dump(), allow_reimburse),
         created_by_id=str(who.get("user_id") or ""),
         created_by_name=audit.display_name(db, str(who.get("user_name") or ""))[:50],
     )
@@ -247,12 +252,32 @@ def create_cost_record(req: CostRecordIn, db: Session) -> CostRecordOut:
     return record_out(db, record)
 
 
-def _normalize_reimburse(values: dict) -> dict:
+def _is_super(user: dict | None) -> bool:
+    """当前会话是不是超级管理员（报销状态只有超管能改）。
+
+    与 require_super_admin / permissions 三处口径一致：岗位是「超级管理员」，
+    或员工表上的 is_super 被授权。web 配置账号两者之一即可，小程序靠岗位。
+    """
+    from app.models.production import POSITION_SUPER_ADMIN
+
+    if not user:
+        return False
+    return user.get("position") == POSITION_SUPER_ADMIN or bool(user.get("is_super"))
+
+
+def _normalize_reimburse(values: dict, allow: bool = True) -> dict:
     """对公与已报销互斥：对公付款无需个人报销，统一在这里把 reimbursed 抹掉。
 
     放在写库的唯一入口（新建 / 编辑）而不是前端，是因为小程序也会写这两列，
     只在前端约束的话两个端迟早分叉。
+
+    allow=False（非超管）时两个标记一律归零：报销状态只给超管操作，
+    前端虽然隐藏了开关，但接口不能靠前端自觉。
     """
+    if not allow:
+        values["reimbursed"] = False
+        values["corporate"] = False
+        return values
     if values.get("corporate"):
         values["reimbursed"] = False
     return values
@@ -315,8 +340,11 @@ def list_batches(db: Session = Depends(get_db)):
     return [_batch_out(db, b) for b in rows]
 
 
-@router.post("/batches", response_model=CostBatchOut)
-def create_batch(req: CostBatchIn, db: Session = Depends(get_db)):
+def create_batch_core(
+    req: CostBatchIn,
+    db: Session,
+    allow_reimburse: bool = False,
+) -> CostBatchOut:
     """建一张采购单：一次买多个物品，发票挂在单上。
 
     明细仍然各存一条 cost_records，所以入库（stock-in）逻辑一行都不用改 ——
@@ -348,7 +376,7 @@ def create_batch(req: CostBatchIn, db: Session = Depends(get_db)):
     total = 0.0
     for item in req.items:
         item_values = _normalize_reimburse(
-            item.model_dump(exclude={"supplier", "purchase_date"})
+            item.model_dump(exclude={"supplier", "purchase_date"}), allow_reimburse
         )
         record = CostRecord(
             **item_values,
@@ -371,6 +399,16 @@ def create_batch(req: CostBatchIn, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(batch)
     return _batch_out(db, batch)
+
+
+@router.post("/batches", response_model=CostBatchOut)
+def create_batch(
+    req: CostBatchIn,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """建采购单（路由壳）：报销标记是否可写由超管身份决定。"""
+    return create_batch_core(req, db, allow_reimburse=_is_super(user))
 
 
 @router.post("/batches/{batch_id}/invoices", response_model=CostInvoiceOut)
@@ -418,9 +456,99 @@ async def upload_batch_invoice(
     return _invoice_out(invoice)
 
 
+@router.post("/reimburse", response_model=CostReimburseOut)
+def batch_reimburse(
+    req: CostReimburseIn,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """批量报销：把选中的「待报销 + 有正式发票」支出一次标记为已报销。
+
+    资格在后端重算，不信前端列表：对公无需报销、已报销重复点、没有正式发票
+    的都跳过并回报原因（前端按同一口径选出来的，正常不会出现）。
+    只有超管能调 —— 与单条改报销状态是同一道门。
+    """
+    if not _is_super(user):
+        raise HTTPException(403, "只有超级管理员可以进行批量报销")
+
+    rows = (
+        db.query(CostRecord)
+        .filter(CostRecord.id.in_(req.ids))
+        .all()
+    )
+    by_id = {r.id: r for r in rows}
+
+    # 一次查出这批记录/采购单下的全部正式票，避免逐条 count
+    cost_ids = [r.id for r in rows if not r.batch_id]
+    batch_ids = {r.batch_id for r in rows if r.batch_id}
+    formal_costs: set[int] = set()
+    formal_batches: set[int] = set()
+    if cost_ids:
+        formal_costs = {
+            cid for (cid,) in db.query(CostInvoice.cost_id)
+            .filter(scoped(db, CostInvoice), CostInvoice.cost_id.in_(cost_ids),
+                    CostInvoice.is_formal.is_(True))
+            .distinct()
+        }
+    if batch_ids:
+        formal_batches = {
+            bid for (bid,) in db.query(CostInvoice.batch_id)
+            .filter(scoped(db, CostInvoice), CostInvoice.batch_id.in_(batch_ids),
+                    CostInvoice.is_formal.is_(True))
+            .distinct()
+        }
+
+    updated = 0
+    skipped = 0
+    total = 0.0
+    warnings: list[str] = []
+    changed: list[CostRecord] = []
+    for rid in req.ids:
+        r = by_id.get(rid)
+        if not r:
+            skipped += 1
+            warnings.append(f"#{rid} 不存在或不属于当前数据域")
+            continue
+        if r.corporate:
+            skipped += 1
+            warnings.append(f"#{r.id} {r.category} 是对公付款，无需报销")
+            continue
+        if r.reimbursed:
+            skipped += 1
+            continue
+        has_formal = (
+            r.batch_id in formal_batches if r.batch_id else r.id in formal_costs
+        )
+        if not has_formal:
+            skipped += 1
+            warnings.append(f"#{r.id} {r.category} 没有正式发票，不能报销")
+            continue
+        r.reimbursed = True
+        changed.append(r)
+        updated += 1
+        total += (r.quantity or 0) * (r.unit_price or 0)
+
+    if changed:
+        audit.record(
+            db, action="update", module="costs",
+            target_id="reimburse:" + ",".join(str(r.id) for r in changed[:20]),
+            target_label=f"批量报销 {updated} 笔",
+            summary=f"批量报销 {updated} 笔，合计 ¥{total:g}",
+        )
+        db.commit()
+
+    return CostReimburseOut(
+        updated=updated, skipped=skipped, total=round(total, 2), warnings=warnings[:20]
+    )
+
+
 @router.post("", response_model=CostRecordOut)
-def create_cost(req: CostRecordIn, db: Session = Depends(get_db)):
-    return create_cost_record(req, db)
+def create_cost(
+    req: CostRecordIn,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return create_cost_record(req, db, allow_reimburse=_is_super(user))
 
 
 @router.get("", response_model=list[CostRecordOut])
@@ -490,9 +618,18 @@ async def upload_invoice(
 
 
 @router.patch("/{record_id}", response_model=CostRecordOut)
-def update_cost(record_id: int, req: CostRecordUpdate, db: Session = Depends(get_db)):
+def update_cost(
+    record_id: int,
+    req: CostRecordUpdate,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     record = get_cost_or_404(db, record_id)
     changes = req.model_dump(exclude_unset=True)
+
+    # 报销状态只有超管能改：财务口径不能由录账的人自己勾
+    if ("reimbursed" in changes or "corporate" in changes) and not _is_super(user):
+        raise HTTPException(403, "只有超级管理员可以修改报销 / 对公状态")
 
     if record.material_id:
         touched = [f for f in LOCKED_WHEN_STOCKED if f in changes]

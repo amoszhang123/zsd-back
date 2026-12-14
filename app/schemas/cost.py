@@ -86,6 +86,19 @@ class CostInvoiceUpdate(BaseModel):
     is_formal: bool
 
 
+class CostReimburseIn(BaseModel):
+    """批量报销：一次把一批「待报销 + 有正式票」的支出标记为已报销。"""
+
+    ids: list[int] = Field(min_length=1)
+
+
+class CostReimburseOut(BaseModel):
+    updated: int = 0
+    skipped: int = 0
+    total: float = 0
+    warnings: list[str] = []
+
+
 class CostRecordOut(BaseModel):
     id: int
     # 所属采购单。为空 = 改造前录入的单独一笔（列表里当单个物品展示）

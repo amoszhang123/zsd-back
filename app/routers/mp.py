@@ -82,7 +82,8 @@ from app.routers.contracts import (
     update_contract_status,
 )
 from app.routers.costs import (
-    create_batch,
+    _is_super,
+    create_batch_core,
     list_batches,
     upload_batch_invoice,
     attach_invoice,
@@ -531,6 +532,8 @@ def get_employee_info(user=Depends(_get_mp_user), db: Session = Depends(get_db))
         "gender": emp.gender,
         "position": emp.position,
         "status": emp.status,
+        # 报销/对公只有超管能改：小程序据此显示或隐藏那两个开关
+        "is_super": bool(emp.is_super_admin) or emp.position == POSITION_SUPER_ADMIN,
         "phone": phone,
         # 工作台在姓名旁显示「在职 N 天」。入职当天算第 1 天，没录入职日期就给 None，
         # 前端据此把这一小块整个隐掉 —— 显示「在职 0 天」比不显示更容易让人误会
@@ -2731,8 +2734,11 @@ def mp_create_cost_batch(
     **不能省这一步**：web 的 /api/costs/batches 只要求登录，
     小程序若直接调它，车间员工拿着自己的 mp token 就能建单录支出。
     """
-    _require_admin(user, db, "成本管理")
-    return create_batch(req, db)
+    emp = _require_admin(user, db, "成本管理")
+    return create_batch_core(
+        req, db,
+        allow_reimburse=bool(emp.is_super_admin) or emp.position == POSITION_SUPER_ADMIN,
+    )
 
 
 @router.post("/costs/batches/{batch_id}/invoices", response_model=CostInvoiceOut)
@@ -2774,8 +2780,11 @@ def mp_create_cost(
     新建记录的数据域由 Session 的 before_flush 自动打标，
     测试账号录的不会混进真实账目，也不需要业务代码判断。
     """
-    _require_admin(user, db, "成本管理")
-    return create_cost_record(req, db)
+    emp = _require_admin(user, db, "成本管理")
+    return create_cost_record(
+        req, db,
+        allow_reimburse=bool(emp.is_super_admin) or emp.position == POSITION_SUPER_ADMIN,
+    )
 
 
 @router.post("/costs/{cost_id}/invoices", response_model=CostRecordOut)
