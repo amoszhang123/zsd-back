@@ -46,7 +46,7 @@ def _px(design_px: int) -> int:
 # 热敏打印是单色，彩色只影响预览观感。
 PURPLE = (74, 26, 94)     # 订单号值 / 右上角序号 / 右下角交期
 TEAL = (21, 112, 137)     # 项目号值 / 数量值
-BLACK = (26, 26, 26)      # 标签文字与黑白值
+BLACK = (0, 0, 0)         # 标签文字与黑白值：纯黑，热敏/激光打印都更实（原 26,26,26 偏灰）
 WHITE = (255, 255, 255)
 
 # 表格线必须纯黑 + 够粗，不能沿用设计稿的浅灰细线：
@@ -219,9 +219,9 @@ def render_label(data: LabelData, qr: Image.Image, transparent: bool = False,
     slot_label_w = _px(44) * 3 if deadline_slot else 0  # 「交期：」约三个字宽
     if deadline_slot:
         base_y = ys[6] - _px(22)
-        # 热敏/激光打印出来偏淡：字加粗、用纯黑，字号也抬一档
+        # 加粗会把中文描成一团、打印发糊，这里只用纯黑（不加粗）
         _text(draw, (x1 - pad - slot_w, (ys[5] + ys[6]) // 2), "交期：",
-              _px(48), (0, 0, 0), bold=True, anchor="rm")
+              _px(48), (0, 0, 0), bold=False, anchor="rm")
         # 手写基线：透明底上只画这一条细线，方便对齐
         draw.line([(x1 - pad - slot_w, base_y), (x1 - pad, base_y)],
                   fill=(0, 0, 0), width=3)
