@@ -134,7 +134,8 @@ def _text(draw, xy, s, size, color, bold=False, anchor="la"):
               stroke_width=2 if bold else 0, stroke_fill=color if bold else None)
 
 
-def render_label(data: LabelData, qr: Image.Image, transparent: bool = False) -> bytes:
+def render_label(data: LabelData, qr: Image.Image, transparent: bool = False,
+                 deadline_slot: bool = False) -> bytes:
     """渲染一张订单码标签。
 
     transparent=True 用于叠在工程图纸上：底色透明，只有表格线、文字和二维码
@@ -143,6 +144,8 @@ def render_label(data: LabelData, qr: Image.Image, transparent: bool = False) ->
 
     交期（右下角大字）为空时不画 —— 图纸版刻意不印日期：
     图纸是随单长期流转的，印上「12月24日」以后容易被误当成图上的日期。
+
+    deadline_slot=True：图纸版用「交期：____」占位，右侧留白给现场手写日期。
     """
     import io
 
@@ -168,9 +171,10 @@ def render_label(data: LabelData, qr: Image.Image, transparent: bool = False) ->
     val = _px(46)
     gap = _px(30)
 
-    # 二维码跨「物料编码 / 物料名称」两行贴右侧。位置要先算出来再画横线，
-    # 否则 D/E 之间的横线会穿过二维码
-    qr_side = (ys[5] - ys[3]) - pad * 2
+    # 二维码跨「物料编码 / 物料名称」两行贴右侧，**尽量吃满这两行的高度**：
+    # 只留 2px 的线距，不再用 pad（原来四边各留 12，实际只剩 164px，扫码很吃力）。
+    # D/E 之间的横线改成画到二维码左边缘截止，所以二维码可以贴满上下两道边线。
+    qr_side = (ys[5] - ys[3]) - 4
     # 传进来的 qr 是 box_size=1 的模块图（宽 = 模块数），按整数倍放大：
     # 直接 resize 到任意边长会让模块在 5px/6px 之间跳，便宜的扫码枪会挑片，
     # 和物料条码、机台码是同一个坑。
@@ -179,15 +183,17 @@ def render_label(data: LabelData, qr: Image.Image, transparent: bool = False) ->
     side = n * box
     qr = qr.resize((side, side), Image.NEAREST)
     qr_x = x1 - pad - side
-    qr_y = ys[3] + pad + (qr_side - side) // 2
+    qr_y = ys[3] + ((ys[5] - ys[3]) - side) // 2
     val_right = qr_x - pad   # 物料编码/名称的值不得压到二维码
 
     # 表格线。logo 是合并单元格（ZSD/展晟达 之间无横线），所以 A/B 分隔线只画右半；
     # D/E 分隔线在二维码左侧截止
     draw.rectangle([x0, y0, x1, y1], outline=BORDER, width=LINE_W)
     draw.line([(logo_x, ys[1]), (x1, ys[1])], fill=BORDER, width=LINE_W)
-    for y in (ys[2], ys[3], ys[5]):
-        draw.line([(x0, y), (x1, y)], fill=BORDER, width=LINE_W)
+    # ys[3] / ys[5] 是二维码的上下边界线：只画到二维码左边，留出一个「凹槽」
+    draw.line([(x0, ys[2]), (x1, ys[2])], fill=BORDER, width=LINE_W)
+    draw.line([(x0, ys[3]), (qr_x, ys[3])], fill=BORDER, width=LINE_W)
+    draw.line([(x0, ys[5]), (qr_x, ys[5])], fill=BORDER, width=LINE_W)
     draw.line([(x0, ys[4]), (val_right, ys[4])], fill=BORDER, width=LINE_W)
     draw.line([(logo_x, y0), (logo_x, ys[2])], fill=BORDER, width=LINE_W)
 
@@ -205,7 +211,21 @@ def render_label(data: LabelData, qr: Image.Image, transparent: bool = False) ->
     if data.seq:
         _text(draw, (x1 - pad, (ys[0] + ys[1]) // 2), data.seq, _px(92), PURPLE,
               bold=True, anchor="rm")
-    if data.deadline:
+
+    # 图纸版：右下角不印日期，改成「交期：______」——后面留出手写位置。
+    # slot_w 按「12月24日」那种 5 个字的手写宽度留（约标签宽度的 1/4），
+    # 留窄了现场写不下，等于没写。
+    slot_w = _px(360) if deadline_slot else 0
+    slot_label_w = _px(44) * 3 if deadline_slot else 0  # 「交期：」约三个字宽
+    if deadline_slot:
+        base_y = ys[6] - _px(22)
+        _text(draw, (x1 - pad - slot_w, (ys[5] + ys[6]) // 2), "交期：",
+              _px(44), BLACK, anchor="rm")
+        # 手写基线：透明底上只画这一条细线，方便对齐
+        draw.line([(x1 - pad - slot_w, base_y), (x1 - pad, base_y)],
+                  fill=(90, 90, 90), width=2)
+        dl_w = slot_w + slot_label_w
+    elif data.deadline:
         _text(draw, (x1 - pad, (ys[5] + ys[6]) // 2), data.deadline, _px(76), PURPLE,
               bold=True, anchor="rm")
 
