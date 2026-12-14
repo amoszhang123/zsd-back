@@ -16,11 +16,14 @@ class DrawingBinding(BaseModel):
 class DrawingConfirmIn(BaseModel):
     upload_id: str
     bindings: list[DrawingBinding] = Field(default_factory=list)
+    # 传错压缩包时整包替换：先移除本合同已有图纸记录，再挂本次的文件
+    replace_existing: bool = False
 
 
 class DrawingConfirmOut(BaseModel):
     created: int = 0
     skipped: int = 0
+    replaced: int = 0
     warnings: list[str] = []
 
 

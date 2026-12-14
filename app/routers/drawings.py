@@ -202,9 +202,29 @@ def confirm_drawings(
     if conflicts:
         raise HTTPException(409, "以下资料序号与型号不一致，请改绑或确认后重试：" + "；".join(conflicts[:8]))
 
+    # 整包替换：传错压缩包时把本合同旧图纸撤掉。只在上面的校验全通过后执行，
+    # 冲突被拦下时这里根本不会走到 —— 避免"确认失败却把旧图删了"。
+    replaced = 0
+    stale_local: list[str] = []
+    if req.replace_existing:
+        old_rows = (
+            db.query(DrawingFile)
+            .filter(scoped(db, DrawingFile))
+            .filter(DrawingFile.contract_id == contract_id)
+            .all()
+        )
+        replaced = len(old_rows)
+        stale_local = [r.local_path for r in old_rows if r.local_path]
+        for r in old_rows:
+            db.delete(r)
+        db.flush()
+
     created = 0
     skipped = 0
     warnings: list[str] = []
+    if replaced:
+        # RAM 子账号刻意没给 DeleteObject，旧文件的 OSS 档案留着当历史，不影响图纸清单
+        warnings.append(f"已移除旧图纸 {replaced} 个（云端历史档案保留）")
     for b in req.bindings:
         if not b.enabled or not b.order_id:
             skipped += 1
@@ -245,11 +265,20 @@ def confirm_drawings(
     audit.record(
         db, action="update", module="contracts", target_id=contract.id,
         target_label=f"合同 {contract.purchase_no}",
-        summary=f"合同资料上传：新增 {created} 个图纸文件，跳过 {skipped} 个",
+        summary=f"合同资料上传：新增 {created} 个图纸文件，跳过 {skipped} 个"
+                + (f"，替换移除 {replaced} 个" if replaced else ""),
     )
     db.commit()
+    # 旧本地文件等提交成功再删：万一上面任一步炸了，数据库回滚了、文件还在，不会两边都空
+    for rel in stale_local:
+        try:
+            drawing_storage.resolve_rel(rel).unlink(missing_ok=True)
+        except Exception:
+            log.warning("替换时旧本地文件删除失败：%s", rel)
     drawing_storage.discard_inbox(req.upload_id)
-    return DrawingConfirmOut(created=created, skipped=skipped, warnings=warnings)
+    return DrawingConfirmOut(
+        created=created, skipped=skipped, replaced=replaced, warnings=warnings
+    )
 
 
 @router.delete("/contracts/{contract_id}/uploads/{upload_id}")
