@@ -1,6 +1,6 @@
 from datetime import date, datetime
 
-from sqlalchemy import Boolean, Date, DateTime, Double, Integer, Numeric, String
+from sqlalchemy import Boolean, Date, DateTime, Double, Integer, Numeric, String, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base, TenantScoped
@@ -31,6 +31,14 @@ class CostRecord(TenantScoped, Base):
     invoiced: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     remark: Mapped[str] = mapped_column(String(500), default="")
     purchase_date: Mapped[date] = mapped_column(Date, index=True)
+
+    # —— 报销（2026-12 补）——
+    # reimbursed：这笔支出是否已经报销过。财务按经办人筛选后逐笔勾销。
+    # corporate：对公付款（走公司账户/月结），无需走个人报销流程。
+    # 两个标记互斥：对公时 reimbursed 无意义，前端会把「已报销」置灰。
+    # 都带 index：报销台账要按「未报销」「对公」筛，全表扫描在几百行就会慢。
+    reimbursed: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    corporate: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
     # 属于哪张采购单。为空 = 改造前录入的单独一笔，列表里当单个物品展示。
     # 明细仍冗余存 supplier / purchase_date：所有筛选、统计、导出都是按明细行算的，
@@ -114,6 +122,13 @@ class CostInvoice(TenantScoped, Base):
     filename: Mapped[str] = mapped_column(String(200), default="")
     size: Mapped[int] = mapped_column(Integer, default=0)
     content_type: Mapped[str] = mapped_column(String(50), default="")
+
+    # 是否正式发票（增值税专票/普票）。收据、送货单、小票不算。
+    # server_default=1 是为了存量票：上线前传的票没法回头问用户，一律按正式算，
+    # 否则历史账目会一夜之间全变成「缺正式发票」，把真正要补的那几笔埋掉。
+    is_formal: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("1"), index=True
+    )
 
     # 谁传的：小程序记工号（可追责），web 端没有登录态只能记 "web"
     source: Mapped[str] = mapped_column(String(10), default="web")

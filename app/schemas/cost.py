@@ -21,6 +21,10 @@ class CostRecordIn(BaseModel):
     unit_price: float = Field(ge=0)
     supplier: str = Field(default="", max_length=200)
     invoiced: bool = False
+    # 报销：reimbursed=已报销；corporate=对公付款（无需个人报销）。
+    # 对公时后端把 reimbursed 强制为 False，避免出现「对公又已报销」的矛盾状态。
+    reimbursed: bool = False
+    corporate: bool = False
     remark: str = Field(default="", max_length=500)
     purchase_date: date
 
@@ -44,6 +48,8 @@ class CostRecordUpdate(BaseModel):
     unit_price: float | None = Field(default=None, ge=0)
     supplier: str | None = Field(default=None, max_length=200)
     invoiced: bool | None = None
+    reimbursed: bool | None = None
+    corporate: bool | None = None
     remark: str | None = Field(default=None, max_length=500)
     purchase_date: date | None = None
 
@@ -68,7 +74,16 @@ class CostInvoiceOut(BaseModel):
     url: str = ""
     source: str = ""
     uploaded_by: str = ""
+    # 正式发票（增值税专票/普票）。false = 收据/送货单/小票，财务不认账的那种。
+    # 「只看缺票」现在是「没有一张正式发票」，不再是「一张图都没有」。
+    is_formal: bool = True
     created_at: datetime
+
+
+class CostInvoiceUpdate(BaseModel):
+    """给已上传的票改「正式 / 非正式」。传错标记时不用删了重传。"""
+
+    is_formal: bool
 
 
 class CostRecordOut(BaseModel):
@@ -87,6 +102,9 @@ class CostRecordOut(BaseModel):
     amount: float = 0.0
     supplier: str = ""
     invoiced: bool = False
+    # 报销状态。corporate=true 时无需报销，reimbursed 固定 false。
+    reimbursed: bool = False
+    corporate: bool = False
     remark: str = ""
     purchase_date: date
     # 纳入库存后的回填：material_id 为空 = 还没入库

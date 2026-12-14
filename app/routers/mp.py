@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, HTTPException, Header, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Header, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
@@ -2738,12 +2738,17 @@ def mp_create_cost_batch(
 async def mp_upload_batch_invoice(
     batch_id: int,
     file: UploadFile = File(...),
+    is_formal: bool = Form(True),
     user=Depends(_get_mp_user),
     db: Session = Depends(get_db),
 ):
     """给采购单传发票（手机拍照/相册）。校验与落盘走 web 同一个实现。"""
     _require_admin(user, db, "成本管理")
-    return await upload_batch_invoice(batch_id, file, source="mp", db=db)
+    # is_formal 必须显式传：直接调路由函数时它的默认值是 Form 对象而不是 bool，
+    # 交给 SQLAlchemy 写 Boolean 列会炸。
+    return await upload_batch_invoice(
+        batch_id, file, is_formal=is_formal, source="mp", db=db
+    )
 
 
 @router.get("/costs", response_model=list[CostRecordOut])
@@ -2776,6 +2781,7 @@ def mp_create_cost(
 async def mp_upload_cost_invoice(
     cost_id: int,
     file: UploadFile = File(...),
+    is_formal: bool = Form(True),
     user=Depends(_get_mp_user),
     db: Session = Depends(get_db),
 ):
@@ -2789,6 +2795,7 @@ async def mp_upload_cost_invoice(
         file.filename or "",
         source="mp",
         uploaded_by=f"{emp.id} {emp.name}".strip(),
+        is_formal=is_formal,
     )
     return record_out(db, record)
 

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -18,6 +18,7 @@ from app.schemas.cost import (
     CostBatchIn,
     CostBatchOut,
     CostInvoiceOut,
+    CostInvoiceUpdate,
     CostRecordIn,
     CostRecordOut,
     CostRecordUpdate,
@@ -41,6 +42,7 @@ def _invoice_out(inv: CostInvoice) -> CostInvoiceOut:
         url=url_of(inv.file_path),
         source=inv.source,
         uploaded_by=inv.uploaded_by,
+        is_formal=bool(inv.is_formal),
         created_at=inv.created_at,
     )
 
@@ -85,6 +87,9 @@ def _to_out(
         amount=round(record.unit_price * record.quantity, 2),
         supplier=record.supplier,
         invoiced=record.invoiced,
+        # 对公票不可能「已报销」：老数据若两个都为真，按对公展示（无需报销）
+        reimbursed=bool(record.reimbursed) and not bool(record.corporate),
+        corporate=bool(record.corporate),
         remark=record.remark,
         purchase_date=record.purchase_date,
         material_id=record.material_id,
@@ -155,11 +160,15 @@ def attach_invoice(
     original_name: str,
     source: str,
     uploaded_by: str,
+    is_formal: bool = True,
 ) -> CostInvoice:
     """校验、落盘、建行。两个端（web / 小程序）共用这一条路径。
 
     上传即把「已开票」置真：票都到手了还标着未开票，会让「只看缺票」永远捞不到它。
     反过来删掉图不会自动改回未开票 —— 纸质票可能还在财务那里，交给人判断。
+
+    is_formal：这张图是不是正式发票。收据 / 送货单 / 小票传成非正式，
+    它们仍算「有图」，但不满足「有正式发票」，报销台账上会继续缺。
     """
     # 数量校验必须用 scoped：只查列/聚合的语句不走 with_loader_criteria，
     # 测试域会把生产域的票也数进来。
@@ -183,6 +192,7 @@ def attach_invoice(
         content_type=meta["content_type"],
         source=source,
         uploaded_by=uploaded_by,
+        is_formal=is_formal,
     )
     db.add(invoice)
     record.invoiced = True
@@ -216,7 +226,7 @@ def create_cost_record(req: CostRecordIn, db: Session) -> CostRecordOut:
     # 都从同一个 actor 取，不在入参里让前端传 —— 传了就能被伪造成别人。
     who = audit.current_actor(db)
     record = CostRecord(
-        **req.model_dump(),
+        **_normalize_reimburse(req.model_dump()),
         created_by_id=str(who.get("user_id") or ""),
         created_by_name=audit.display_name(db, str(who.get("user_name") or ""))[:50],
     )
@@ -237,10 +247,21 @@ def create_cost_record(req: CostRecordIn, db: Session) -> CostRecordOut:
     return record_out(db, record)
 
 
+def _normalize_reimburse(values: dict) -> dict:
+    """对公与已报销互斥：对公付款无需个人报销，统一在这里把 reimbursed 抹掉。
+
+    放在写库的唯一入口（新建 / 编辑）而不是前端，是因为小程序也会写这两列，
+    只在前端约束的话两个端迟早分叉。
+    """
+    if values.get("corporate"):
+        values["reimbursed"] = False
+    return values
+
+
 _COST_LABELS = {
     "category": "类别", "spec": "规格", "quantity": "数量", "unit_price": "单价",
     "supplier": "供应商", "invoiced": "是否开票", "remark": "备注",
-    "purchase_date": "采购日期",
+    "purchase_date": "采购日期", "reimbursed": "是否已报销", "corporate": "是否对公",
 }
 
 
@@ -326,8 +347,11 @@ def create_batch(req: CostBatchIn, db: Session = Depends(get_db)):
 
     total = 0.0
     for item in req.items:
+        item_values = _normalize_reimburse(
+            item.model_dump(exclude={"supplier", "purchase_date"})
+        )
         record = CostRecord(
-            **item.model_dump(exclude={"supplier", "purchase_date"}),
+            **item_values,
             supplier=req.supplier.strip(),
             purchase_date=req.purchase_date,
             batch_id=batch.id,
@@ -353,6 +377,7 @@ def create_batch(req: CostBatchIn, db: Session = Depends(get_db)):
 async def upload_batch_invoice(
     batch_id: int,
     file: UploadFile = File(...),
+    is_formal: bool = Form(True),
     source: str = "web",
     db: Session = Depends(get_db),
 ):
@@ -383,6 +408,7 @@ async def upload_batch_invoice(
         content_type=meta["content_type"],
         source=source,
         uploaded_by=audit.current_actor(db).get("user_name", "")[:50],
+        is_formal=is_formal,
     )
     db.add(invoice)
     # 票到手就标记已开票，否则「只看缺票」永远捞不到它
@@ -414,10 +440,39 @@ def delete_invoice(invoice_id: int, db: Session = Depends(get_db)):
     return {"deleted": invoice_id}
 
 
+# 同样必须排在 /{record_id} 之前，否则 "invoices" 会被当整数解析成 422。
+@router.patch("/invoices/{invoice_id}", response_model=CostInvoiceOut)
+def update_invoice(
+    invoice_id: int,
+    req: CostInvoiceUpdate,
+    db: Session = Depends(get_db),
+):
+    """改一张票的「正式 / 非正式」。
+
+    传错标记不用删了重传 —— 删掉再传会换 uuid 文件名，之前的聊天记录里
+    贴过的链接就失效了。
+    """
+    invoice = db.query(CostInvoice).filter(CostInvoice.id == invoice_id).first()
+    if not invoice:
+        raise HTTPException(404, f"发票不存在: #{invoice_id}")
+    if bool(invoice.is_formal) != req.is_formal:
+        invoice.is_formal = req.is_formal
+        audit.record(
+            db, action="update", module="costs",
+            target_id=f"invoice:{invoice.id}",
+            target_label=f"发票 #{invoice.id}",
+            summary=("标记为正式发票" if req.is_formal else "标记为非正式发票（收据/送货单）"),
+        )
+        db.commit()
+        db.refresh(invoice)
+    return _invoice_out(invoice)
+
+
 @router.post("/{record_id}/invoices", response_model=CostRecordOut)
 async def upload_invoice(
     record_id: int,
     file: UploadFile = File(...),
+    is_formal: bool = Form(True),
     db: Session = Depends(get_db),
 ):
     """上传一张发票图（web 端）。小程序走 /api/mp/costs/{id}/invoices，逻辑同一条。"""
@@ -429,6 +484,7 @@ async def upload_invoice(
         file.filename or "",
         source="web",
         uploaded_by="web",
+        is_formal=is_formal,
     )
     return record_out(db, record)
 
@@ -447,6 +503,19 @@ def update_cost(record_id: int, req: CostRecordUpdate, db: Session = Depends(get
                 + "、".join(LOCKED_LABELS[f] for f in touched)
                 + "不能再改（会与仓库台账对不上），请先到物料管理撤销入库",
             )
+
+    # 只改了一个标记时也要按「改完之后」的状态判对公，否则把对公取消那一刻
+    # 会连带把用户刚勾的已报销抹掉。
+    if "corporate" in changes or "reimbursed" in changes:
+        merged = {
+            "corporate": bool(record.corporate),
+            "reimbursed": bool(record.reimbursed),
+        }
+        merged.update(
+            {k: bool(v) for k, v in changes.items() if k in ("corporate", "reimbursed")}
+        )
+        changes["corporate"] = merged["corporate"]
+        changes["reimbursed"] = merged["reimbursed"] if not merged["corporate"] else False
 
     before = {k: getattr(record, k, None) for k in changes}
     for field, value in changes.items():
