@@ -8,20 +8,20 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import uuid
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
-from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 
 from app import audit, drawing_match, drawing_storage
-from app.database import get_db, scoped
+from app.database import SessionLocal, get_db, scoped
 from app.drawing_pdf import build_order_pdf
 from app.models.contract import Contract, ContractItem
 from app.models.drawing import DrawingFile
@@ -87,13 +87,87 @@ def _out(row: DrawingFile) -> dict:
     }
 
 
+_STATUS_FILE = "status.json"
+
+
+def _write_status(upload_id: str, payload: dict) -> None:
+    """把处理进度写到 inbox 里的 status.json —— 多 worker 共享同一份 uploads 目录。"""
+    try:
+        uuid.UUID(upload_id)
+    except (ValueError, TypeError, AttributeError):
+        return
+    box = drawing_storage.inbox_dir(upload_id)
+    tmp = box / f"{_STATUS_FILE}.tmp"
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(box / _STATUS_FILE)
+
+
+def _process_upload(contract_id: str, upload_id: str, total: int) -> None:
+    """后台解包 + 匹配 + 原包云端备份。全程不碰请求连接，超时与它无关。"""
+    box = drawing_storage.ensure_root() / drawing_storage.INBOX_DIR / upload_id
+    archive = box / "archive.zip"
+    files_dir = box / "files"
+    _write_status(upload_id, {"status": "processing", "step": "正在解包压缩包…"})
+    try:
+        files_dir.mkdir(parents=True, exist_ok=True)
+        files = drawing_storage.unpack_archive(archive, files_dir)
+
+        # 后台任务没有请求 db，自己开一个会话；匹配只读，用完即关
+        db = SessionLocal()
+        try:
+            db.info["is_test"] = False
+            items = _contract_items(db, contract_id)
+            existing = _existing_counts(db, contract_id, items)
+        finally:
+            db.close()
+        matches = drawing_match.match_files(items, files, existing)
+
+        _write_status(upload_id, {"status": "processing", "step": "正在备份原包到云端…"})
+        archive_key = drawing_storage.oss_key(contract_id, "", f"{upload_id}.zip", archive=True)
+        synced, msg = drawing_storage.put_object(archive, archive_key)
+        if not synced:
+            log.info("压缩包云端备份未成功（%s），本地仍可继续匹配", msg)
+
+        _write_status(upload_id, {
+            "status": "done",
+            "upload_id": upload_id,
+            "contract_id": contract_id,
+            "oss_uploaded": synced,
+            "oss_message": "" if synced else msg,
+            "archive_size": total,
+            "orders": [
+                {"order_id": i["order_id"], "seq": i["seq"], "model": i["model"]}
+                for i in items if i["order_id"]
+            ],
+            "items": [
+                {
+                    "rel_name": m["rel_name"],
+                    "original_name": m["original_name"],
+                    "kind": m["kind"],
+                    "size": m["size"],
+                    "hint_seq": m["hint_seq"],
+                    "suggested_order_id": m["suggested_order_id"],
+                    "suggested_seq": m["suggested_seq"],
+                    "match_by": m["match_by"],
+                    "conflict": m["conflict"],
+                    "reason": m["reason"],
+                }
+                for m in matches
+            ],
+        })
+    except Exception as exc:
+        log.exception("后台处理压缩包失败 upload_id=%s", upload_id)
+        _write_status(upload_id, {"status": "error", "error": str(exc)[:300]})
+
+
 @router.post("/contracts/{contract_id}/upload")
 async def upload_drawings(
     contract_id: str,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
-    """上传并解包合同资料压缩包。只返回预览建议，不落库。"""
+    """接收压缩包后立即返回；解包/匹配/云端备份在后台跑，前端轮询 status。"""
     _find_contract(db, contract_id)
     if not drawing_storage.archive_ext_ok(file.filename or ""):
         raise HTTPException(400, "请上传 .zip 压缩包（暂不支持 rar / 7z）")
@@ -114,51 +188,30 @@ async def upload_drawings(
         drawing_storage.discard_inbox(upload_id)
         raise HTTPException(400, "压缩包是空文件")
 
-    files_dir = box / "files"
-    files_dir.mkdir(parents=True, exist_ok=True)
+    # 落盘即返回，不让解包和 200MB 的 OSS 上传卡住 HTTP 请求（前端 5 分钟会超时）
+    _write_status(upload_id, {"status": "processing", "step": "已上传，排队处理中…"})
+    background_tasks.add_task(_process_upload, contract_id, upload_id, total)
+    return {"upload_id": upload_id, "status": "processing", "contract_id": contract_id}
+
+
+@router.get("/contracts/{contract_id}/uploads/{upload_id}/status")
+def upload_status(contract_id: str, upload_id: str):
+    """前端轮询：processing / done（带预览结果）/ error。"""
     try:
-        # 200MB 包解包是秒级阻塞活，丢线程池，别卡住整个 event loop
-        files = await run_in_threadpool(drawing_storage.unpack_archive, archive, files_dir)
-    except Exception:
-        drawing_storage.discard_inbox(upload_id)
-        raise
-
-    items = _contract_items(db, contract_id)
-    existing = _existing_counts(db, contract_id, items)
-    matches = drawing_match.match_files(items, files, existing)
-
-    # 原包也留一份云端档案：解包失败/日后要复核原始附件时还能找回来
-    archive_key = drawing_storage.oss_key(contract_id, "", f"{upload_id}.zip", archive=True)
-    synced, msg = await run_in_threadpool(drawing_storage.put_object, archive, archive_key)
-    if not synced:
-        log.info("压缩包云端备份未成功（%s），本地仍可继续匹配", msg)
-
-    return {
-        "upload_id": upload_id,
-        "contract_id": contract_id,
-        "oss_uploaded": synced,
-        "oss_message": "" if synced else msg,
-        "archive_size": total,
-        "orders": [
-            {"order_id": i["order_id"], "seq": i["seq"], "model": i["model"]}
-            for i in items if i["order_id"]
-        ],
-        "items": [
-            {
-                "rel_name": m["rel_name"],
-                "original_name": m["original_name"],
-                "kind": m["kind"],
-                "size": m["size"],
-                "hint_seq": m["hint_seq"],
-                "suggested_order_id": m["suggested_order_id"],
-                "suggested_seq": m["suggested_seq"],
-                "match_by": m["match_by"],
-                "conflict": m["conflict"],
-                "reason": m["reason"],
-            }
-            for m in matches
-        ],
-    }
+        uuid.UUID(upload_id)
+    except ValueError as exc:
+        raise HTTPException(400, "upload_id 格式不正确") from exc
+    box = drawing_storage.ensure_root() / drawing_storage.INBOX_DIR / upload_id
+    status_file = box / _STATUS_FILE
+    if not status_file.exists():
+        # 刚落盘、后台还没写第一条状态时按 processing 处理，别让前端误判失败
+        if (box / "archive.zip").exists():
+            return {"status": "processing", "step": "排队处理中…"}
+        raise HTTPException(404, "上传任务不存在或已过期，请重新上传")
+    try:
+        return json.loads(status_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "processing", "step": "处理中…"}
 
 
 @router.post("/contracts/{contract_id}/confirm", response_model=DrawingConfirmOut)
