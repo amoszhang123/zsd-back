@@ -27,6 +27,13 @@ class DrawingConfirmOut(BaseModel):
     warnings: list[str] = []
 
 
+class DrawingBatchPdfIn(BaseModel):
+    """批量打印图纸：一次把多张工单的图纸合成一个 PDF。"""
+
+    order_ids: list[str] = Field(min_length=1, max_length=100)
+    label_scale: float = Field(default=0.7, ge=0.35, le=1.4)
+
+
 class DrawingOut(BaseModel):
     id: int
     contract_id: str = ""

@@ -219,11 +219,12 @@ def render_label(data: LabelData, qr: Image.Image, transparent: bool = False,
     slot_label_w = _px(44) * 3 if deadline_slot else 0  # 「交期：」约三个字宽
     if deadline_slot:
         base_y = ys[6] - _px(22)
+        # 热敏/激光打印出来偏淡：字加粗、用纯黑，字号也抬一档
         _text(draw, (x1 - pad - slot_w, (ys[5] + ys[6]) // 2), "交期：",
-              _px(44), BLACK, anchor="rm")
+              _px(48), (0, 0, 0), bold=True, anchor="rm")
         # 手写基线：透明底上只画这一条细线，方便对齐
         draw.line([(x1 - pad - slot_w, base_y), (x1 - pad, base_y)],
-                  fill=(90, 90, 90), width=2)
+                  fill=(0, 0, 0), width=3)
         dl_w = slot_w + slot_label_w
     elif data.deadline:
         _text(draw, (x1 - pad, (ys[5] + ys[6]) // 2), data.deadline, _px(76), PURPLE,

@@ -53,6 +53,9 @@ class OrderResponse(BaseModel):
     # 已挂到这张工单的图纸/资料文件数。接单管理据此显示「图纸」下载入口；
     # 0 也允许生成带二维码的 PDF（首页信息页），避免没传资料就没法扫码开工单。
     drawing_count: int = 0
+    # 其中能打印的 PDF 图纸数：3D 文件也算 drawing_count，但打印不出东西。
+    # 批量打印图纸只认这个值，避免把「只有 STEP」的工单也勾进去。
+    drawing_pdf_count: int = 0
     # 这张单是在「历史补偿模式」下绕过终检出的货，详情页据此标「历史补录」
     qc_override_shipped: bool = False
     create_date: date | None = None

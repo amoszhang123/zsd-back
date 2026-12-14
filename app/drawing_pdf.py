@@ -240,6 +240,17 @@ def _label_overlay(png: bytes, x: float, y: float, w: float, h: float,
     return PdfReader(buf)
 
 
+def merge_pdfs(parts: list[bytes]) -> bytes:
+    """把多份 PDF 按顺序拼成一份（批量打印图纸用）。"""
+    writer = PdfWriter()
+    for part in parts:
+        for page in PdfReader(io.BytesIO(part)).pages:
+            writer.add_page(page)
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
 def build_order_pdf(
     order, seq: str, drawings: list[dict], resolver, label_scale: float = 0.7
 ) -> tuple[bytes, list[str]]:

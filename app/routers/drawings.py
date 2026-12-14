@@ -22,12 +22,17 @@ from sqlalchemy import func
 
 from app import audit, drawing_match, drawing_storage
 from app.database import SessionLocal, get_db, scoped
-from app.drawing_pdf import build_order_pdf
+from app.drawing_pdf import build_order_pdf, merge_pdfs
 from app.models.contract import Contract, ContractItem
 from app.models.drawing import DrawingFile
 from app.models.order import Order
 from app.routers.orders import _label_seq_map
-from app.schemas.drawing import DrawingConfirmIn, DrawingConfirmOut, DrawingOut
+from app.schemas.drawing import (
+    DrawingBatchPdfIn,
+    DrawingConfirmIn,
+    DrawingConfirmOut,
+    DrawingOut,
+)
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/drawings", tags=["drawings"])
@@ -385,6 +390,88 @@ def _resolve_drawing(row: dict) -> Path | None:
     return None
 
 
+def _build_order_pdf(db: Session, order: Order, label_scale: float):
+    """一张工单 → 带标签的 PDF 字节 + 警告。单张下载与批量打印共用。"""
+    drawings = (
+        db.query(DrawingFile)
+        .filter(DrawingFile.order_id == order.id)
+        .order_by(DrawingFile.kind.desc(), DrawingFile.seq, DrawingFile.id)
+        .all()
+    )
+    seq = _label_seq_map(db, [order.id]).get(order.id, "")
+    # _out() 给前端的是 local_url；PDF 解析要用真实的相对路径，
+    # 这里单独补一列，不然本地文件永远被当成「取不到」（只剩 OSS 那条路）。
+    data = [
+        {**_out(d), "local_path": d.local_path or "",
+         "source": "本地" if d.local_path else "云端"}
+        for d in drawings
+    ]
+    return build_order_pdf(order, seq, data, _resolve_drawing, label_scale=label_scale)
+
+
+@router.post("/orders/pdf-batch")
+def orders_drawings_pdf_batch(
+    req: DrawingBatchPdfIn,
+    db: Session = Depends(get_db),
+):
+    """批量打印图纸：按勾选顺序把多张工单的图纸合成一个 PDF。
+
+    只接受「有可打印 PDF 图纸」的工单：3D 文件（kind=3d）算有图纸但打不出来，
+    混进来会让打印队列里出现空页；这里逐张跳过并把原因带回前端。
+    """
+    ids = list(dict.fromkeys(req.order_ids))          # 去重且保序
+    orders = db.query(Order).filter(Order.id.in_(ids)).all()
+    by_id = {o.id: o for o in orders}
+
+    printable_ids: set[str] = set()
+    if ids:
+        printable_ids = {
+            oid
+            for (oid,) in db.query(DrawingFile.order_id)
+            .filter(
+                scoped(db, DrawingFile),
+                DrawingFile.order_id.in_(ids),
+                DrawingFile.kind == "pdf",
+            )
+            .distinct()
+        }
+
+    warnings: list[str] = []
+    parts: list[bytes] = []
+    used = 0
+    for oid in ids:
+        order = by_id.get(oid)
+        if not order:
+            warnings.append(f"{oid}：工单不存在，已跳过")
+            continue
+        if oid not in printable_ids:
+            warnings.append(f"{oid}：没有可打印的 PDF 图纸，已跳过")
+            continue
+        try:
+            pdf, w = _build_order_pdf(db, order, req.label_scale)
+            parts.append(pdf)
+            used += 1
+            warnings.extend(f"{oid}：{x}" for x in w)
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"{oid}：生成失败（{str(exc)[:60]}），已跳过")
+            log.warning("批量图纸生成失败 %s: %s", oid, exc)
+
+    if not parts:
+        raise HTTPException(400, "所选工单都没有可打印的图纸")
+
+    pdf = merge_pdfs(parts)
+    filename = quote(f"图纸批量-{used}张.pdf")
+    return StreamingResponse(
+        iter([pdf]),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
+            "X-Drawing-Warnings": quote("；".join(warnings[:8])) if warnings else "",
+            "X-Drawing-Orders": str(used),
+        },
+    )
+
+
 @router.get("/orders/{order_id}/pdf")
 def order_drawings_pdf(
     order_id: str,
@@ -399,19 +486,8 @@ def order_drawings_pdf(
     order = db.query(Order).filter(Order.id == order_id).first()
     if not order:
         raise HTTPException(404, "工单不存在")
-    drawings = (
-        db.query(DrawingFile)
-        .filter(DrawingFile.order_id == order_id)
-        .order_by(DrawingFile.kind.desc(), DrawingFile.seq, DrawingFile.id)
-        .all()
-    )
-    seq = _label_seq_map(db, [order_id]).get(order_id, "")
-    data = [
-        {**_out(d), "source": "本地" if d.local_path else "云端"}
-        for d in drawings
-    ]
     try:
-        pdf, warnings = build_order_pdf(order, seq, data, _resolve_drawing, label_scale=label_scale)
+        pdf, warnings = _build_order_pdf(db, order, label_scale)
     except ImportError as exc:
         raise HTTPException(500, f"缺少 PDF 依赖（reportlab / pypdf）：{exc}") from exc
     except Exception as exc:

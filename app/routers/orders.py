@@ -107,6 +107,20 @@ def _drawing_count_map(db: Session, order_ids: list[str]) -> dict[str, int]:
     return {oid: n for oid, n in rows if oid}
 
 
+def _drawing_pdf_count_map(db: Session, order_ids: list[str]) -> dict[str, int]:
+    """工单 → 其中 kind='pdf' 的图纸数。批量打印只认这个，3D 文件打不出来。"""
+    if not order_ids:
+        return {}
+    rows = (
+        db.query(DrawingFile.order_id, func.count(DrawingFile.id))
+        .filter(scoped(db, DrawingFile))
+        .filter(DrawingFile.order_id.in_(order_ids), DrawingFile.kind == "pdf")
+        .group_by(DrawingFile.order_id)
+        .all()
+    )
+    return {oid: n for oid, n in rows if oid}
+
+
 def _to_response(
     order: Order,
     contract_id: str = "",
@@ -117,6 +131,7 @@ def _to_response(
     qc_override_shipped: bool = False,
     contract_seq: str = "",
     drawing_count: int = 0,
+    drawing_pdf_count: int = 0,
 ) -> dict:
     steps = sorted(order.steps, key=lambda s: s.sort_order) if order.steps else []
     # 出货阶段有三种说法：待出货（一件没发）/ 待出货（已出 8/12）/ 已完结（够数）。
@@ -148,6 +163,7 @@ def _to_response(
         # 合同明细序号，与订单码标签右上角是同一个数（都走 _label_seq_map）
         "contract_seq": contract_seq,
         "drawing_count": drawing_count,
+        "drawing_pdf_count": drawing_pdf_count,
         # 这张单是在「历史补偿模式」下绕过终检出的货：详情页据此标「历史补录」
         "qc_override_shipped": qc_override_shipped,
         "create_date": order.create_date,
@@ -216,6 +232,7 @@ def _respond(db: Session, order: Order) -> dict:
         order.id in overridden_order_ids(db, [order.id]),
         contract_seq=_label_seq_map(db, [order.id]).get(order.id, ""),
         drawing_count=_drawing_count_map(db, [order.id]).get(order.id, 0),
+        drawing_pdf_count=_drawing_pdf_count_map(db, [order.id]).get(order.id, 0),
     )
 
 
@@ -251,6 +268,7 @@ def list_orders(
     # 序号 = 合同明细 seq，和订单码标签右上角同源；一次查完，别在循环里查
     seqs = _label_seq_map(db, ids)
     drawing_counts = _drawing_count_map(db, ids)
+    drawing_pdf_counts = _drawing_pdf_count_map(db, ids)
 
     result = []
     for o in orders:
@@ -261,6 +279,7 @@ def list_orders(
                 producing, shipped_qty, o.id in overridden,
                 contract_seq=seqs.get(o.id, ""),
                 drawing_count=drawing_counts.get(o.id, 0),
+                drawing_pdf_count=drawing_pdf_counts.get(o.id, 0),
             )
         )
     return result
