@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import shutil
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import quote
@@ -221,7 +222,10 @@ def upload_status(contract_id: str, upload_id: str):
 
 @router.post("/contracts/{contract_id}/confirm", response_model=DrawingConfirmOut)
 def confirm_drawings(
-    contract_id: str, req: DrawingConfirmIn, db: Session = Depends(get_db)
+    contract_id: str,
+    req: DrawingConfirmIn,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
 ):
     """把预览确认过的文件正式挂到工单，并同步 OSS 档案。"""
     contract = _find_contract(db, contract_id)
@@ -280,6 +284,9 @@ def confirm_drawings(
     created = 0
     skipped = 0
     warnings: list[str] = []
+    # 新落库的 PDF 路径（绝对路径）：确认后拿去后台预热标签落点缓存，
+    # 让第一次点「打印图纸」就命中缓存，而不是现场解析几十秒。
+    prewarm_paths: list[str] = []
     if replaced:
         # RAM 子账号刻意没给 DeleteObject，旧文件的 OSS 档案留着当历史，不影响图纸清单
         warnings.append(f"已移除旧图纸 {replaced} 个（云端历史档案保留）")
@@ -317,6 +324,9 @@ def confirm_drawings(
             note="",
         )
         db.add(row)
+        if row.kind == "pdf":
+            # 3D 文件打印不出东西，不用预热
+            prewarm_paths.append(str(dest))
         created += 1
 
     db.flush()
@@ -334,8 +344,47 @@ def confirm_drawings(
         except Exception:
             log.warning("替换时旧本地文件删除失败：%s", rel)
     drawing_storage.discard_inbox(req.upload_id)
+
+    # 标签落点预热：放后台，响应先回。用户确认完就去干别的，
+    # 等真点「打印图纸」时缓存已经就位；预热失败也不影响任何功能。
+    if prewarm_paths:
+        background_tasks.add_task(_prewarm_drawings, prewarm_paths)
+
     return DrawingConfirmOut(
         created=created, skipped=skipped, replaced=replaced, warnings=warnings
+    )
+
+
+def _prewarm_drawings(paths: list[str]) -> None:
+    """后台预热图纸标签落点缓存（小/中/大三档）。
+
+    上传确认之后立刻跑，把「解析 PDF 找空白位置」这件慢活付掉。
+    不预热也能用，只是第一次点打印要现场算（0.3~0.5s/页，几十张就很明显）。
+    每个文件单独 try：单张图炸了不能拖累其余。
+    """
+    try:
+        from app.drawing_pdf import prewarm_layout_cache
+    except Exception as exc:  # noqa: BLE001
+        log.info("跳过图纸预热（依赖不可用）：%s", exc)
+        return
+    # 一次传几百张的极端包里不必全预热：占着后台线程几分钟不划算，
+    # 没预热的那部分第一次点打印时照常现场算，行为不变。
+    limit = 200
+    todo = paths[:limit]
+    started = time.time()
+    pages = 0
+    ok = 0
+    for path in todo:
+        try:
+            n = prewarm_layout_cache(path)
+            if n:
+                pages += n
+                ok += 1
+        except Exception as exc:  # noqa: BLE001
+            log.info("图纸预热失败 %s：%s", path, exc)
+    log.info(
+        "图纸落点预热：%d/%d 个文件（本轮共 %d），新算 %d 页×档，用时 %.1fs",
+        ok, len(todo), len(paths), pages, time.time() - started,
     )
 
 

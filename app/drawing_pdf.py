@@ -241,20 +241,31 @@ def _occupancy(boxes: list[tuple[float, float, float, float]], w: float, h: floa
     return gw, gh, ps
 
 
+def _page_grid(boxes: list[tuple[float, float, float, float]], w: float, h: float):
+    """把内容包围盒（外扩 _PAD）栅格化成占用图。同一页试多个标签尺寸时可复用。"""
+    return _occupancy(
+        [(x0 - _PAD, y0 - _PAD, x1 + _PAD, y1 + _PAD) for x0, y0, x1, y1 in boxes], w, h
+    )
+
+
 def _find_blank(w: float, h: float, boxes: list[tuple[float, float, float, float]],
                 label_w: float, label_h: float,
-                region: tuple[float, float, float, float] | None = None):
+                region: tuple[float, float, float, float] | None = None,
+                grid: tuple[int, int, list[int]] | None = None):
     """在页面内找能放下标签的空白点，返回 (x, y, scale)；找不到返回 None。
 
     region 给定（图框内侧）时就只在框内找：候选点按框边排布，网格也在框内扫。
     优先级：右上角 > 左上 > 右下 > 左下 > 上中 > 下中 > 正中 > 网格扫描。
     缩放从大到小试，尽量让二维码清晰。
+
+    grid：已算好的占用栅格（见 `_page_grid`）。同一页要试多个标签尺寸时传进来，
+    省掉重复栅格化的开销（2 万对象的图纸栅格化约 0.05s/次）。
     """
     rx0, ry0, rx1, ry1 = region if region else (0.0, 0.0, w, h)
     rw, rh = rx1 - rx0, ry1 - ry0
-    gw, gh, ps = _occupancy(
-        [(x0 - _PAD, y0 - _PAD, x1 + _PAD, y1 + _PAD) for x0, y0, x1, y1 in boxes], w, h
-    )
+    if grid is None:
+        grid = _page_grid(boxes, w, h)
+    gw, gh, ps = grid
     stride = gw + 1
 
     def _free(x: float, y: float, lw: float, lh: float) -> bool:
@@ -363,7 +374,12 @@ def _save_layout_cache(path, base_w: float, decisions: dict[int, dict], total: i
     if not f or len(decisions) < total:
         return
     try:
-        f.write_text(json.dumps({str(k): v for k, v in decisions.items()}), "utf-8")
+        # 原子写：先落临时文件再 rename。上传后台预热和用户点打印可能同时写同一份，
+        # 直接 write_text 有可能让另一个进程读到写了一半的 json（读侧会当没缓存重算，
+        # 不至于出错，但白跑一次解析）。
+        tmp = f.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({str(k): v for k, v in decisions.items()}), "utf-8")
+        tmp.replace(f)
         # 别让缓存目录无限长：超过 3000 个就按修改时间清掉最老的一半
         files = sorted(f.parent.glob("*.json"), key=lambda x: x.stat().st_mtime)
         if len(files) > 3000:
@@ -373,16 +389,19 @@ def _save_layout_cache(path, base_w: float, decisions: dict[int, dict], total: i
         log.info("写落点缓存失败（不影响出图）：%s", exc)
 
 
-def _decide_layout(page, base_w: float) -> dict:
-    """算出一页的标签落点。结果可缓存，所以只返回纯数据。"""
-    pw, ph = float(page.width), float(page.height)
-    boxes = _content_boxes(page)
+def _decide_from(pw: float, ph: float,
+                 boxes: list[tuple[float, float, float, float]],
+                 region: tuple[float, float, float, float] | None,
+                 base_w: float,
+                 grid: tuple[int, int, list[int]] | None = None) -> dict:
+    """给定一页的内容包围盒与图框，算出标签落点。纯数据、可缓存。"""
     # 先在图纸外框线内侧找位置（框外是装订/裁切区，标签不该跑出去）；
     # 框内实在放不下，再退回整页找空白，最后才扩展页边。
-    region = _frame_region(page)
-    spot = _find_blank(pw, ph, boxes, base_w, base_w * _LABEL_RATIO, region=region)
+    spot = _find_blank(pw, ph, boxes, base_w, base_w * _LABEL_RATIO,
+                       region=region, grid=grid)
     if spot is None and region is not None:
-        spot = _find_blank(pw, ph, boxes, base_w, base_w * _LABEL_RATIO, region=None)
+        spot = _find_blank(pw, ph, boxes, base_w, base_w * _LABEL_RATIO,
+                           region=None, grid=grid)
     extra = 0.0
     if spot is None:
         # 整页内容铺满：扩展右侧画布，把标签放在新增白边上，绝不覆盖原内容
@@ -390,6 +409,86 @@ def _decide_layout(page, base_w: float) -> dict:
         spot = (pw + _MARGIN, (ph - base_w * 0.52 * _LABEL_RATIO) / 2, 0.52)
     return {"pw": pw, "ph": ph, "x": spot[0], "y": spot[1],
             "scale": spot[2], "extra": extra}
+
+
+def _decide_layout(page, base_w: float) -> dict:
+    """算出一页的标签落点。结果可缓存，所以只返回纯数据。"""
+    return _decide_from(
+        float(page.width), float(page.height),
+        _content_boxes(page), _frame_region(page), base_w,
+    )
+
+
+def _scale_base_w(label_scale: float) -> float:
+    """尺寸系数 → 标签基准宽度(pt)。夹在合理区间，和 build_order_pdf 同一口径。"""
+    return _LABEL_W_PT * max(0.35, min(1.4, float(label_scale or 0.7)))
+
+
+# 前端图纸弹窗的三个档位（小/中/大）。预热就按这三档各存一份，
+# 用户切档位时也直接命中，不用等实时解析。
+PREWARM_SCALES = (0.5, 0.7, 1.0)
+
+
+def prewarm_layout_cache(path, scales=PREWARM_SCALES, max_pages: int = 80) -> int:
+    """预热一张图纸的落点缓存，返回本次新算出的「页×档」数。
+
+    放在上传确认后的后台任务里跑：用户传完资料，解析的活儿在后台付掉，
+    之后第一次点打印就已经是缓存命中的速度（0.44s → 0.03s）。
+
+    要点：
+      * 只打开一次 pdfplumber，每页的包围盒/图框也只算一次；
+      * 占用栅格同样只栅格化一次，三档共用（栅格只跟内容有关，跟标签尺寸无关）；
+      * 已有的档位缓存整份跳过，重复调用（重传同一张图）几乎零成本；
+      * 页数超过 max_pages 就放弃：上百页的装配图预热要几十秒，占着后台线程不值。
+    """
+    try:
+        path = Path(path)
+        if path.suffix.lower() != ".pdf" or not path.exists():
+            return 0
+        with path.open("rb") as fh:
+            total = len(PdfReader(fh).pages)
+    except Exception as exc:  # noqa: BLE001  预热失败绝不能影响上传结果
+        log.info("预热跳过（读不了页数）%s：%s", path, exc)
+        return 0
+    if total <= 0 or total > max_pages:
+        if total > max_pages:
+            log.info("预热跳过（%d 页超过上限 %d）：%s", total, max_pages, path)
+        return 0
+
+    # 每档先看缓存缺哪些页；全都齐了就不用开 pdfplumber
+    pending: dict[float, dict[int, dict]] = {}
+    for s in scales:
+        base_w = _scale_base_w(s)
+        cached = _load_layout_cache(path, base_w)
+        if len(cached) < total:
+            pending[base_w] = cached
+    if not pending:
+        return 0
+
+    computed = 0
+    try:
+        with pdfplumber.open(str(path)) as pdf:
+            for idx, page in enumerate(pdf.pages):
+                if idx >= total:
+                    break
+                missing = [b for b, d in pending.items() if idx not in d]
+                if not missing:
+                    continue
+                pw, ph = float(page.width), float(page.height)
+                boxes = _content_boxes(page)
+                region = _frame_region(page)
+                grid = _page_grid(boxes, pw, ph)
+                for base_w in missing:
+                    pending[base_w][idx] = _decide_from(pw, ph, boxes, region, base_w, grid)
+                    computed += 1
+    except Exception as exc:  # noqa: BLE001
+        log.info("预热解析失败 %s：%s", path, exc)
+        return computed
+
+    for base_w, decisions in pending.items():
+        if len(decisions) >= total:
+            _save_layout_cache(path, base_w, decisions, total)
+    return computed
 
 
 def build_order_pdf(
@@ -407,7 +506,7 @@ def build_order_pdf(
     writer = PdfWriter()
     label = _label_png(order, seq)  # 同一张标签，所有页复用
     # 用户可调的基准尺寸。夹在合理区间：太小二维码扫不出，太大必然压住图面
-    base_w = _LABEL_W_PT * max(0.35, min(1.4, float(label_scale or 0.7)))
+    base_w = _scale_base_w(label_scale)
 
     pdfs = [d for d in drawings if d.get("kind") == "pdf"]
     others = [d for d in drawings if d.get("kind") != "pdf"]
