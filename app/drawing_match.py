@@ -30,7 +30,10 @@ from app.models.drawing import (
 
 # 显式序号：中文标签 / NO / SEQ / #，或者文件名开头独立的数字段
 _SEQ_LABEL_RE = re.compile(r"(?:序号|序|NO\.?|SEQ\.?|第|#)\s*[:：]?\s*0*(\d{1,3})(?!\d)", re.I)
-_SEQ_LEAD_RE = re.compile(r"(?<![A-Za-z0-9])0*(\d{1,3})[-_\s.]+")
+# 只认「文件名最开头」的独立数字段（如 5_图纸.step / 01.胶辊轴.pdf）。
+# 绝不能用 search 在任意位置找：型号 TMC6000SDT-76M-C03-001-B 里的 -001-、
+# -014- 会被当成"序号1"，导致整包图纸全飘到第一张工单再全部判冲突。
+_SEQ_LEAD_RE = re.compile(r"^\s*0*(\d{1,3})[-_\s.]+")
 _VERSION_RE = re.compile(
     r"(?:[-_\s.]?(?:version|ver|revision|rev|v|r)\s*\.?\s*\d+(?:\.\d+)*)", re.I
 )
@@ -55,7 +58,10 @@ def hint_seq(filename: str) -> int | None:
         n = int(m.group(1))
         if n > 0:
             return n
-    m = _SEQ_LEAD_RE.search(filename or "")
+    # basename 开头才算序号前缀；目录名（如「加工件-非铝件B」）不参与，
+    # 否则路径里任何 "123_" 都会把整包文件误判成序号。
+    base = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    m = _SEQ_LEAD_RE.match(base)
     if m:
         n = int(m.group(1))
         if n > 0:
