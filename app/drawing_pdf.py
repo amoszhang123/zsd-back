@@ -16,8 +16,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import logging
+import time
+from pathlib import Path
 
 import pdfplumber
 from pypdf import PdfReader, PdfWriter
@@ -74,8 +78,22 @@ def _content_boxes(page) -> list[tuple[float, float, float, float]]:
     h = float(page.height)
     w = float(page.width)
     boxes: list[tuple[float, float, float, float]] = []
-    for kind in ("chars", "lines", "rects", "curves"):
-        for obj in getattr(page, kind, []) or []:
+    # 用 page.objects 而不是 page.chars/lines/...：
+    # 后者会触发 pdfminer 的版面分析（把字符合并成「单词/行」），
+    # 一张 1.7 万字 + 3 千条线的图纸光这一步就要 0.3s；本来只需要外接矩形，
+    # 原始对象里已经有 x0/x1/top/bottom，省掉的正是最贵的那段。
+    objs = getattr(page, "objects", None)
+    if isinstance(objs, dict):
+        sources = [
+            objs.get("char") or [],
+            objs.get("line") or [],
+            objs.get("rect") or [],
+            objs.get("curve") or [],
+        ]
+    else:  # pdfplumber 老版本兜底
+        sources = [page.chars, page.lines, page.rects, page.curves]
+    for objs_of_kind in sources:
+        for obj in objs_of_kind:
             try:
                 x0, x1 = float(obj["x0"]), float(obj["x1"])
                 y0 = h - float(obj["bottom"])
@@ -97,7 +115,8 @@ def _content_boxes(page) -> list[tuple[float, float, float, float]]:
                 x0 -= 0.5
                 x1 += 0.5
             boxes.append((x0, y0, x1, y1))
-    for obj in getattr(page, "images", []) or []:
+    images = (objs.get("image") if isinstance(objs, dict) else None) or getattr(page, "images", []) or []
+    for obj in images:
         try:
             x0, x1 = float(obj["x0"]), float(obj["x1"])
             y0 = h - float(obj["bottom"])
@@ -186,6 +205,42 @@ def _frame_region(page) -> tuple[float, float, float, float] | None:
     return (x0 + inset, y0 + inset, x1 - inset, y1 - inset)
 
 
+_CELL = 6.0  # 占用栅格的格子边长(pt)：6pt ≈ 2.1mm，比标签上的最小字还细
+
+
+def _occupancy(boxes: list[tuple[float, float, float, float]], w: float, h: float):
+    """把包围盒画进一张粗栅格，返回 (gw, gh, 前缀和)。
+
+    原来每个候选位置都要跟全部包围盒比一遍：一张 2 万对象的图纸 × 1.5 万个候选点
+    = 3 亿次比较，光定位就要 0.3s 以上（整批几十张就是十几秒）。
+    栅格化后，任意矩形是否压到内容变成 4 次查表，候选点再多也是线性的。
+    """
+    gw = max(1, int(w / _CELL) + 1)
+    gh = max(1, int(h / _CELL) + 1)
+    mask = bytearray(gw * gh)
+    for x0, y0, x1, y1 in boxes:
+        gx0 = max(0, int(x0 / _CELL))
+        gx1 = min(gw - 1, int(x1 / _CELL))
+        gy0 = max(0, int(y0 / _CELL))
+        gy1 = min(gh - 1, int(y1 / _CELL))
+        for gy in range(gy0, gy1 + 1):
+            base = gy * gw
+            for gx in range(gx0, gx1 + 1):
+                mask[base + gx] = 1
+    # 二维前缀和：sum(矩形) 一次减法搞定
+    stride = gw + 1
+    ps = [0] * ((gw + 1) * (gh + 1))
+    for gy in range(gh):
+        row_sum = 0
+        mrow = gy * gw
+        prow = (gy + 1) * stride
+        prev = gy * stride
+        for gx in range(gw):
+            row_sum += mask[mrow + gx]
+            ps[prow + gx + 1] = ps[prev + gx + 1] + row_sum
+    return gw, gh, ps
+
+
 def _find_blank(w: float, h: float, boxes: list[tuple[float, float, float, float]],
                 label_w: float, label_h: float,
                 region: tuple[float, float, float, float] | None = None):
@@ -197,7 +252,25 @@ def _find_blank(w: float, h: float, boxes: list[tuple[float, float, float, float
     """
     rx0, ry0, rx1, ry1 = region if region else (0.0, 0.0, w, h)
     rw, rh = rx1 - rx0, ry1 - ry0
-    occ = [(x0 - _PAD, y0 - _PAD, x1 + _PAD, y1 + _PAD) for x0, y0, x1, y1 in boxes]
+    gw, gh, ps = _occupancy(
+        [(x0 - _PAD, y0 - _PAD, x1 + _PAD, y1 + _PAD) for x0, y0, x1, y1 in boxes], w, h
+    )
+    stride = gw + 1
+
+    def _free(x: float, y: float, lw: float, lh: float) -> bool:
+        gx0 = max(0, int(x / _CELL))
+        gx1 = min(gw - 1, int((x + lw) / _CELL))
+        gy0 = max(0, int(y / _CELL))
+        gy1 = min(gh - 1, int((y + lh) / _CELL))
+        if gx1 < gx0 or gy1 < gy0:
+            return True
+        total = (
+            ps[(gy1 + 1) * stride + gx1 + 1]
+            - ps[gy0 * stride + gx1 + 1]
+            - ps[(gy1 + 1) * stride + gx0]
+            + ps[gy0 * stride + gx0]
+        )
+        return total == 0
     for step in range(len(_SCALE_STEPS)):
         scale = _SCALE_STEPS[step]
         lw, lh = label_w * scale, label_h * scale
@@ -221,7 +294,7 @@ def _find_blank(w: float, h: float, boxes: list[tuple[float, float, float, float
         for x, y in anchors + scan:
             x = max(rx0, min(float(x), rx1 - lw))
             y = max(ry0, min(float(y), ry1 - lh))
-            if not _overlaps(x, y, lw, lh, occ):
+            if _free(x, y, lw, lh):
                 log.info("图纸空白定位：scale=%.2f pos=(%.0f,%.0f) region=(%.0f,%.0f,%.0f,%.0f)",
                          scale, x, y, rx0, ry0, rx1, ry1)
                 return (x, y, scale)
@@ -249,6 +322,74 @@ def merge_pdfs(parts: list[bytes]) -> bytes:
     out = io.BytesIO()
     writer.write(out)
     return out.getvalue()
+
+
+# ---------------- 落点缓存 ----------------
+# 同一张图纸会被反复打印（重打、多人打、不同工单共用一张图）。而每次定位都要
+# 用 pdfplumber 解析整页对象，单页 0.3~1s，一张图翻来覆去解析纯属浪费。
+# 这里把「这页标签放哪」按 (文件 mtime+size, 标签尺寸, 页码) 缓存到磁盘，
+# 命中就完全跳过解析，只剩 pypdf 合并（约 0.1s）。
+
+def _layout_cache_file(path, base_w: float) -> Path | None:
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    raw = f"{Path(path).resolve()}|{st.st_mtime_ns}|{st.st_size}|{base_w:.2f}"
+    key = hashlib.sha1(raw.encode("utf-8")).hexdigest()
+    folder = _cache_root() / "layout"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / f"{key}.json"
+
+
+def _cache_root() -> Path:
+    from app import drawing_storage  # 避免循环导入
+    return drawing_storage.ensure_root() / "_cache"
+
+
+def _load_layout_cache(path, base_w: float) -> dict[int, dict]:
+    f = _layout_cache_file(path, base_w)
+    if not f or not f.exists():
+        return {}
+    try:
+        raw = json.loads(f.read_text("utf-8"))
+        return {int(k): v for k, v in raw.items() if isinstance(v, dict)}
+    except Exception:  # noqa: BLE001  缓存坏了就当没有
+        return {}
+
+
+def _save_layout_cache(path, base_w: float, decisions: dict[int, dict], total: int) -> None:
+    f = _layout_cache_file(path, base_w)
+    if not f or len(decisions) < total:
+        return
+    try:
+        f.write_text(json.dumps({str(k): v for k, v in decisions.items()}), "utf-8")
+        # 别让缓存目录无限长：超过 3000 个就按修改时间清掉最老的一半
+        files = sorted(f.parent.glob("*.json"), key=lambda x: x.stat().st_mtime)
+        if len(files) > 3000:
+            for old in files[: len(files) // 2]:
+                old.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001
+        log.info("写落点缓存失败（不影响出图）：%s", exc)
+
+
+def _decide_layout(page, base_w: float) -> dict:
+    """算出一页的标签落点。结果可缓存，所以只返回纯数据。"""
+    pw, ph = float(page.width), float(page.height)
+    boxes = _content_boxes(page)
+    # 先在图纸外框线内侧找位置（框外是装订/裁切区，标签不该跑出去）；
+    # 框内实在放不下，再退回整页找空白，最后才扩展页边。
+    region = _frame_region(page)
+    spot = _find_blank(pw, ph, boxes, base_w, base_w * _LABEL_RATIO, region=region)
+    if spot is None and region is not None:
+        spot = _find_blank(pw, ph, boxes, base_w, base_w * _LABEL_RATIO, region=None)
+    extra = 0.0
+    if spot is None:
+        # 整页内容铺满：扩展右侧画布，把标签放在新增白边上，绝不覆盖原内容
+        extra = base_w * 0.62 + 2 * _MARGIN
+        spot = (pw + _MARGIN, (ph - base_w * 0.52 * _LABEL_RATIO) / 2, 0.52)
+    return {"pw": pw, "ph": ph, "x": spot[0], "y": spot[1],
+            "scale": spot[2], "extra": extra}
 
 
 def build_order_pdf(
@@ -294,39 +435,36 @@ def build_order_pdf(
             tmp.write(staged)
             staged.seek(0)
 
-            with pdfplumber.open(staged) as pdf:
-                for idx, page in enumerate(pdf.pages):
-                    pw, ph = float(page.width), float(page.height)
-                    boxes = _content_boxes(page)
-                    # 先在图纸外框线内侧找位置（框外是装订/裁切区，标签不该跑出去）；
-                    # 框内实在放不下，再退回整页找空白，最后才扩展页边。
-                    region = _frame_region(page)
-                    spot = _find_blank(
-                        pw, ph, boxes, base_w, base_w * _LABEL_RATIO, region=region
-                    )
-                    if spot is None and region is not None:
-                        spot = _find_blank(
-                            pw, ph, boxes, base_w, base_w * _LABEL_RATIO, region=None
-                        )
-                    extra_w = 0.0
-                    if spot is None:
-                        # 整页内容铺满：扩展右侧画布，把标签放在新增白边上，绝不覆盖原内容
-                        extra_w = base_w * 0.62 + 2 * _MARGIN
-                        spot = (pw + _MARGIN, (ph - base_w * 0.52 * _LABEL_RATIO) / 2, 0.52)
-                        warnings.append(f"{name} 第{idx + 1}页无空白区，标签放在扩展页边上")
-                    x, y, scale = spot
-                    lw = base_w * scale
-                    lh = lw * _LABEL_RATIO
-                    overlay = _label_overlay(label, x, y, lw, lh, pw + extra_w, ph)
+            num_pages = len(tmp.pages)
+            decisions = _load_layout_cache(path, base_w)
+            decisions = {i: d for i, d in decisions.items() if 0 <= i < num_pages}
+            if len(decisions) < num_pages:
+                # 只有缓存没命中才解析；命中后连 pdfplumber 都不开
+                with pdfplumber.open(staged) as pdf:
+                    for idx, page in enumerate(pdf.pages):
+                        if idx in decisions:
+                            continue
+                        decisions[idx] = _decide_layout(page, base_w)
+                _save_layout_cache(path, base_w, decisions, num_pages)
 
-                    added = writer.add_page(tmp.pages[idx])
-                    if extra_w:
-                        # reportlab overlay 与扩展后的 mediabox 对齐
-                        mb = added.mediabox
-                        mb.upper_right = (float(mb.left) + pw + extra_w,
-                                          float(mb.bottom) + ph)
-                    # pypdf 7：必须先挂到 writer 才能 merge_page
-                    writer.pages[-1].merge_page(overlay.pages[0])
+            for idx in range(num_pages):
+                d = decisions[idx]
+                pw, ph = d["pw"], d["ph"]
+                extra_w = d.get("extra") or 0.0
+                if extra_w:
+                    warnings.append(f"{name} 第{idx + 1}页无空白区，标签放在扩展页边上")
+                lw = base_w * d["scale"]
+                lh = lw * _LABEL_RATIO
+                overlay = _label_overlay(label, d["x"], d["y"], lw, lh, pw + extra_w, ph)
+
+                added = writer.add_page(tmp.pages[idx])
+                if extra_w:
+                    # reportlab overlay 与扩展后的 mediabox 对齐
+                    mb = added.mediabox
+                    mb.upper_right = (float(mb.left) + pw + extra_w,
+                                      float(mb.bottom) + ph)
+                # pypdf 7：必须先挂到 writer 才能 merge_page
+                writer.pages[-1].merge_page(overlay.pages[0])
         except Exception as exc:
             warnings.append(f"{name}：无法合并（{str(exc)[:80]}），已跳过")
             log.warning("合并图纸 PDF 失败 %s: %s", name, exc)
