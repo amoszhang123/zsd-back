@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# CNC 工具链启动器：不依赖安装位置，PYTHON 可覆盖解释器
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec "${PYTHON:-python3}" "$HERE/scripts/cnc.py" "$@"
