@@ -151,7 +151,7 @@ def get_ai_job_debug_log(
 
     events = data.get("events") or []
     trimmed = []
-    for m in (data.get("messages") or [])[-12:]:
+    for m in (data.get("messages") or [])[-20:]:
         if not isinstance(m, dict):
             continue
         content = m.get("content")
@@ -168,7 +168,7 @@ def get_ai_job_debug_log(
                 for tc in tcs[:10]
             ]
         trimmed.append(item)
-    return {"job_id": job_id, "events": events[-30:], "messages": trimmed}
+    return {"job_id": job_id, "events": events[-40:], "messages": trimmed}
 
 
 @router.post("/orders/{order_id}/program", response_model=AiJobOut)

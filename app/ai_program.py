@@ -222,6 +222,7 @@ _AGENT_RULES = """你是工厂 ERP 后端的 CNC 编程 Agent。任务：根据�
 6. 最后调用 finish(summary) 结束。最多 30 轮工具调用、15 分钟；尽量在 10~15 轮内完成。
 
 重要：
+- **不要反复读同一个文件**：每个 read_skill_file / read_pdf_page / list_outputs / read_output 的「文件名/页码」只读一次；读完模板与最相近的一个样例就立即 write_spec → run_cnc。重复调用同一工具/参数会收到「已读过」提示并省掉内容，第 4 次直接判定死循环中止任务。
 - 若图纸是曲面/五轴/明显超出 cnc_skill 能力，或 PDF 文字层缺失/无法读清关键尺寸且无法可靠编程，调用 fail 说明原因，不要硬套模板编数据。
 - 程序与加工单给车间前必须经编程员复核；finish 的 summary 要用中文说清产出了哪些程序、哪些工步人工、需确认项。
 """
@@ -349,6 +350,7 @@ class ProgramAgent:
         self.usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0}
         self.events: list[dict] = []
         self.messages: list[dict] = []
+        self.tool_calls_seen: dict[str, int] = {}
         self.start = time.time()
 
     # ------------------------------------------------------------ 准备输入
@@ -730,6 +732,7 @@ class ProgramAgent:
                 try:
                     message, usage = ai_client.chat_raw(
                         self.messages, tools=tools, max_tokens=8192,
+                        temperature=0.2,
                         timeout=max(30.0, float(settings.ai_request_timeout or 90)),
                     )
                 except ai_client.LlmError as exc:
@@ -775,7 +778,31 @@ class ProgramAgent:
                     except ValueError:
                         result = "错误：工具参数不是合法 JSON"
                     else:
-                        result = self._dispatch(name, args)
+                        sig = name + ":" + json.dumps(args, sort_keys=True, ensure_ascii=False)
+                        seen = self.tool_calls_seen.get(sig, 0) + 1
+                        self.tool_calls_seen[sig] = seen
+                        if name in (
+                            "read_skill_file", "read_pdf_page", "list_outputs", "read_output"
+                        ):
+                            if seen >= 4:
+                                raise self._error(
+                                    f"AI 重复调用同一工具 4 次（{name}），判定陷入循环，已中止"
+                                )
+                            if seen >= 2:
+                                # 不重复灌内容（省 token），同时给模型一个明确出口
+                                result = (
+                                    "提示：这次调用的工具与参数和前面完全相同，结果已在上文给出，"
+                                    "这里不再重复返回。请不要再次调用同一工具/参数，直接进入下一步："
+                                    "write_spec 写 spec，或 run_cnc 跑程序，或 write_job_sheet / finish / fail。"
+                                )
+                            else:
+                                result = self._dispatch(name, args)
+                        else:
+                            if name in ("write_spec", "run_cnc", "write_job_sheet") and seen >= 3:
+                                raise self._error(
+                                    f"AI 重复调用 {name} 3 次且参数完全相同，判定陷入循环，已中止"
+                                )
+                            result = self._dispatch(name, args)
                     if not isinstance(result, str):
                         result = json.dumps(result, ensure_ascii=False)
                     if len(result) > MAX_TOOL_CHARS:
