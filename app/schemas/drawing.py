@@ -76,6 +76,7 @@ class ProgramTaskOut(BaseModel):
     current_step: int = 0
     status: str = ""
     machining_minutes: float | None = None
+    machining_source: str = ""
     estimated_hours: float = 0
     create_date: date | None = None
     deadline: date | None = None
@@ -85,3 +86,8 @@ class ProgramTaskOut(BaseModel):
     step_count: int = 0
     pdf_files: list[str] = []
     step_files: list[str] = []
+    # 最近一次 AI 出程序任务：状态 / 失败原因 / 产物（done 时才有）
+    ai_status: str = ""
+    ai_job_id: int | None = None
+    ai_error: str = ""
+    ai_outputs: list[dict] = []

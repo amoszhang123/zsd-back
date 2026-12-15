@@ -39,6 +39,8 @@ class Order(TenantScoped, Base):
     estimated_hours: Mapped[float] = mapped_column(Double, default=0)
     # 加工时长（分钟），只在「程序」阶段填写；NULL 表示尚未填写（与填 0 区分）
     machining_minutes: Mapped[float | None] = mapped_column(Double, nullable=True)
+    # 加工时长来源："" 未标注（历史数据）、"ai" AI 出程序写入、"human" 人工填写/修改
+    machining_source: Mapped[str] = mapped_column(String(10), default="")
     priority: Mapped[str] = mapped_column(String(10), default="普通")
     order_type: Mapped[str] = mapped_column(
         String(20), default=ORDER_TYPE_SELF, index=True

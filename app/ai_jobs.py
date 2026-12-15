@@ -65,6 +65,35 @@ def enqueue_quote_job(
     return job, True
 
 
+def enqueue_program_job(
+    db: Session,
+    order_id: str,
+    *,
+    user_id: str,
+    user_name: str,
+    user_kind: str = "web",
+    schedule_date: str = "",
+) -> tuple[AiJob, bool]:
+    """入队一条「图纸出程序」任务；同一工单已有排队/执行中任务时直接返回它。"""
+    existing = active_job_for(db, "program", order_id)
+    if existing:
+        return existing, False
+    job = AiJob(
+        kind="program",
+        target_id=order_id,
+        status="queued",
+        step="排队中，等待 AI worker 领取…",
+        created_by=user_name,
+        created_by_id=user_id,
+        created_by_kind=user_kind,
+        schedule_date=schedule_date,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return job, True
+
+
 def job_out(job: AiJob) -> AiJobOut:
     result = None
     if job.result_json:

@@ -154,6 +154,7 @@ def _to_response(
         "quantity": order.quantity,
         "estimated_hours": order.estimated_hours,
         "machining_minutes": order.machining_minutes,
+        "machining_source": order.machining_source or "",
         "priority": order.priority,
         "order_type": order.order_type,
         "current_step": order.current_step,
@@ -310,6 +311,7 @@ _ORDER_LABELS = {
     "priority": "优先级",
     "deadline": "交期",
     "machining_minutes": "加工时长",
+    "machining_source": "加工时长来源",
     "estimated_hours": "预估工时",
 }
 
@@ -516,10 +518,20 @@ def update_machining_minutes(
             f"{order_id} 当前为「{current}」",
         )
 
-    before = {"machining_minutes": order.machining_minutes, "estimated_hours": order.estimated_hours}
+    before = {
+        "machining_minutes": order.machining_minutes,
+        "machining_source": order.machining_source or "",
+        "estimated_hours": order.estimated_hours,
+    }
     order.machining_minutes = req.machining_minutes
     order.estimated_hours = hours_from_machining_minutes(req.machining_minutes)
-    after = {"machining_minutes": order.machining_minutes, "estimated_hours": order.estimated_hours}
+    # 人工填写/修改后不再算 AI 产出（前端 AI 徽标消失）
+    order.machining_source = "human"
+    after = {
+        "machining_minutes": order.machining_minutes,
+        "machining_source": order.machining_source,
+        "estimated_hours": order.estimated_hours,
+    }
     _audit_order(db, "update", order, changes=audit.changes_of(before, after, _ORDER_LABELS))
     db.commit()
     db.refresh(order)

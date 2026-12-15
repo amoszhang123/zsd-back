@@ -40,6 +40,8 @@ class OrderResponse(BaseModel):
     estimated_hours: float = 0
     # 加工时长（分钟），只在程序阶段填写；None 表示尚未填写
     machining_minutes: float | None = None
+    # "" / "ai" / "human"：前端据此显示加工时长的「AI」来源标记
+    machining_source: str = ""
     priority: str = "普通"
     order_type: str = "自主"
     current_step: int = 0

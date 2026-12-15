@@ -18,7 +18,7 @@ from datetime import datetime
 
 from sqlalchemy.orm import Session
 
-from app import ai_client, ai_quote, audit
+from app import ai_client, ai_program, ai_quote, audit
 from app.ai_jobs import daily_tokens_used
 from app.ai_schedule import is_peak
 from app.config import settings
@@ -81,12 +81,14 @@ def _process(db: Session, job: AiJob) -> None:
     job_id = job.id
     db.info["is_test"] = bool(job.is_test)
     try:
-        if job.kind != "quote":
+        if job.kind not in ("quote", "program"):
             raise ai_quote.AiJobError(f"未知的任务类型: {job.kind}")
         if not settings.ai_enabled:
             raise ai_quote.AiJobError("AI 功能未启用（服务器 .env 的 AI_ENABLED=false）")
-        if not settings.ai_quote_enabled:
+        if job.kind == "quote" and not settings.ai_quote_enabled:
             raise ai_quote.AiJobError("AI 报价未启用（AI_QUOTE_ENABLED=false）")
+        if job.kind == "program" and not settings.ai_program_enabled:
+            raise ai_quote.AiJobError("AI 出程序未启用（AI_PROGRAM_ENABLED=true 后生效）")
         if not ai_client.configured():
             raise ai_quote.AiJobError("未配置 LLM_API_KEY，无法调用模型")
         limit = int(settings.ai_daily_token_limit or 0)
@@ -98,49 +100,59 @@ def _process(db: Session, job: AiJob) -> None:
 
         job.model = settings.llm_model or "deepseek-chat"
         job.is_peak = is_peak()
-        job.step = "正在读取明细并请求模型估价…"
+        job.step = (
+            "正在读取明细并请求模型估价…"
+            if job.kind == "quote"
+            else "正在读取图纸与 STEP，准备 AI 编程…"
+        )
         db.commit()
 
-        out = ai_quote.estimate_quote(db, job)
-        usage = out["usage"]
+        audit_changes = None
+        if job.kind == "quote":
+            out = ai_quote.estimate_quote(db, job)
+            result = out["result"]
+            usage = out["usage"]
+            audit_changes = out.get("audit_changes") or []
+        else:
+            result, usage = ai_program.run_program_job(db, job)
 
         job = db.query(AiJob).filter(AiJob.id == job_id).first()
         if not job:
             db.rollback()
             return
         _apply_usage(job, usage)
-        result = out["result"]
         job.result_json = json.dumps(result, ensure_ascii=False)
         job.status = "done"
         job.step = "已完成"
         job.error = ""
         job.finished_at = _now()
 
-        applied = result.get("applied_count", 0)
-        total = result.get("total_count", 0)
-        actor = {
-            "user_id": job.created_by_id or "",
-            "user_name": job.created_by or "AI",
-            "user_kind": job.created_by_kind or "web",
-            "ip": "",
-        }
-        audit.record(
-            db,
-            action="ai_estimate",
-            module="quotes",
-            target_id=job.target_id or "",
-            target_label=f"报价记录单 {job.target_id or ''}",
-            summary=(
-                f"AI 估价完成：写入 {applied}/{total} 条明细单价"
-                f"（模型 {job.model}，token {job.prompt_tokens + job.completion_tokens}）"
-            ),
-            changes=out.get("audit_changes") or [],
-            actor=actor,
-        )
+        if job.kind == "quote":
+            applied = result.get("applied_count", 0)
+            total = result.get("total_count", 0)
+            actor = {
+                "user_id": job.created_by_id or "",
+                "user_name": job.created_by or "AI",
+                "user_kind": job.created_by_kind or "web",
+                "ip": "",
+            }
+            audit.record(
+                db,
+                action="ai_estimate",
+                module="quotes",
+                target_id=job.target_id or "",
+                target_label=f"报价记录单 {job.target_id or ''}",
+                summary=(
+                    f"AI 估价完成：写入 {applied}/{total} 条明细单价"
+                    f"（模型 {job.model}，token {job.prompt_tokens + job.completion_tokens}）"
+                ),
+                changes=audit_changes or [],
+                actor=actor,
+            )
         db.commit()
         log.info(
-            "job %s done: quote=%s applied=%s/%s tokens=%s+%s",
-            job_id, job.target_id, applied, total,
+            "job %s done: kind=%s target=%s tokens=%s+%s",
+            job_id, job.kind, job.target_id,
             job.prompt_tokens, job.completion_tokens,
         )
     except Exception as exc:  # noqa: BLE001 - 单个任务失败不能打死 worker
@@ -179,13 +191,23 @@ def main() -> None:
         return
 
     log.info(
-        "ai_worker 启动: poll=%.1fs ai_enabled=%s quote_enabled=%s model=%s",
+        "ai_worker 启动: poll=%.1fs ai_enabled=%s quote_enabled=%s program_enabled=%s model=%s",
         poll, settings.ai_enabled, settings.ai_quote_enabled,
-        settings.llm_model or "deepseek-chat",
+        settings.ai_program_enabled, settings.llm_model or "deepseek-chat",
     )
+    last_auto_check = 0.0
     while True:
         db = SessionLocal()
         try:
+            now_ts = time.time()
+            if now_ts - last_auto_check >= 60:
+                last_auto_check = now_ts
+                try:
+                    scheduled = ai_program.enqueue_scheduled_program_jobs(db)
+                    if scheduled:
+                        log.info("谷时自动入队 program 任务 %d 条", scheduled)
+                except Exception as exc:  # noqa: BLE001 - 自动入队失败不影响手动任务
+                    log.exception("自动入队检查失败: %s", exc)
             did = run_once(db)
         except Exception as exc:  # noqa: BLE001 - 不让数据库抖动打挂常驻进程
             log.exception("worker 循环出错: %s", exc)

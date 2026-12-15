@@ -1,0 +1,1006 @@
+"""AI 图纸出程序：DeepSeek Agent 在隔离工作目录里驱动 cnc_skill 工具链。
+
+流程（二期，2026-12-15 规划）：
+  1. 取工单已匹配的 PDF + STEP（本地或 OSS 拉回），复制到独立工作目录 input/
+  2. pdfplumber 抽 PDF 文字层（去标识：甲方/我方公司名替换为 [公司]）；
+     chk_step.py 解析 STEP 得到毛坯包围盒/体积摘要
+  3. 把 SKILL.md 与图纸信息交给 DeepSeek，通过白名单工具多轮循环：
+       read_skill_file / read_pdf_page / write_spec / run_cnc /
+       list_outputs / read_output / write_job_sheet / finish / fail
+  4. 每轮最多 30 次工具调用、总时长 15 分钟；子进程用精简环境变量（无密钥）
+  5. 通过后生成通用版程序加工单 xlsx（cnc_sheet.py），产物落到
+     uploads/ai/jobs/<job_id>/outputs/，写回工单 machining_minutes + 审计
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote as url_quote
+
+from sqlalchemy.orm import Session
+
+from app import ai_client, audit, drawing_match, drawing_storage
+from app.ai_quote import AiJobError
+from app.cnc_sheet import build_sheet_xlsx
+from app.config import settings
+from app.invoice_storage import ensure_root as ensure_uploads_root
+from app.models.ai import AiJob
+from app.models.contract import Contract, ContractItem
+from app.models.drawing import DrawingFile
+from app.models.order import PROGRAM_STEP, Order, hours_from_machining_minutes
+
+log = logging.getLogger("ai_program")
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+CNC_DIR = ROOT_DIR / "cnc_skill"
+SCRIPTS = CNC_DIR / "scripts"
+
+MAX_ROUNDS = 30
+DEADLINE_SECONDS = 15 * 60
+RUN_TIMEOUT = 180
+MAX_PDF_CHARS = 60_000
+MAX_PAGES_PER_PDF = 30
+MAX_TOOL_CHARS = 12_000
+SKILL_FILE_MAX_CHARS = 24_000
+
+_SPEC_NAME_RE = re.compile(r"^[A-Za-z0-9_]+\.py$")
+
+
+def _clean(value, limit: int = 300) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _safe_file_part(value: str) -> str:
+    text = re.sub(r'[\\/:*?"<>|\r\n]+', "_", str(value or "").strip())
+    return text[:40] or "part"
+
+
+def _clean_env(home: Path) -> dict:
+    """子进程环境：不带任何密钥（LLM key / DB / OSS 都不进）。"""
+    env = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": str(home),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUNBUFFERED": "1",
+    }
+    font = os.environ.get("CNC_FONT")
+    if not font:
+        # 线上镜像是 fonts-wqy-microhei；skill 的 views.py 默认候选里没有 microhei
+        # 这个文件名，不显式指定会在服务器上「找不到中文字体」退出。
+        for cand in (
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        ):
+            if os.path.exists(cand):
+                font = cand
+                break
+    if font:
+        env["CNC_FONT"] = font
+    return env
+
+
+def _run_cmd(args: list[str], cwd: Path, env: dict, timeout: int) -> tuple[int, str]:
+    """跑子进程并合并 stdout/stderr；超时杀整个进程组（cnc.py 还会再起子进程）。"""
+    kwargs: dict = {
+        "cwd": str(cwd),
+        "env": env,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    if sys.platform.startswith("linux"):
+        def _limits():  # noqa: ANN202
+            try:
+                import resource
+
+                resource.setrlimit(resource.RLIMIT_CPU, (timeout, timeout))
+                resource.setrlimit(resource.RLIMIT_FSIZE, (200 * 1024 * 1024, 200 * 1024 * 1024))
+            except Exception:  # noqa: BLE001
+                pass
+
+        kwargs["preexec_fn"] = _limits
+
+    proc = subprocess.Popen(args, **kwargs)
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+        return proc.returncode, out or ""
+    except subprocess.TimeoutExpired:
+        try:
+            if os.name == "posix":
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            else:
+                proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            out, _ = proc.communicate(timeout=5)
+        except Exception:  # noqa: BLE001
+            out = ""
+        return -9, (out or "") + f"\n[超时 {timeout}s，已终止]"
+
+
+def _resolve_drawing_file(row: DrawingFile) -> Path | None:
+    """按本地 → OSS 缓存顺序取图纸真实文件（与 routers/drawings.py 的解析器同口径）。"""
+    if row.local_path:
+        try:
+            path = drawing_storage.resolve_rel(row.local_path)
+        except Exception:  # noqa: BLE001
+            path = None
+        if path and path.exists():
+            return path
+    if row.oss_key:
+        name = row.original_name or "file"
+        cache = (
+            drawing_storage.ensure_root()
+            / "_cache"
+            / f"{row.id}_{drawing_storage.safe_name(name)}"
+        )
+        if cache.exists():
+            return cache
+        try:
+            ok, msg = drawing_storage.get_object(row.oss_key, cache)
+        except Exception as exc:  # noqa: BLE001
+            ok, msg = False, str(exc)
+        if ok and cache.exists():
+            return cache
+        log.warning("AI 出程序取图纸失败 %s: %s", row.id, msg)
+    return None
+
+
+def _company_names(db: Session, order: Order) -> list[str]:
+    """需要从发给模型的文字里替换掉的公司名：合同甲方 + 工单客户 + 我方公司名。"""
+    names: set[str] = set()
+    rows = (
+        db.query(Contract.party_a)
+        .join(ContractItem, ContractItem.contract_id == Contract.id)
+        .filter(ContractItem.order_id == order.id)
+        .all()
+    )
+    for (party_a,) in rows:
+        if party_a:
+            names.add(str(party_a).strip())
+    if getattr(order, "customer", ""):
+        names.add(str(order.customer).strip())
+    if settings.ship_from_company:
+        names.add(str(settings.ship_from_company).strip())
+    return sorted((n for n in names if len(n) >= 4), key=len, reverse=True)
+
+
+def _redact(text: str, names: list[str]) -> str:
+    for name in names:
+        if name in text:
+            text = text.replace(name, "[公司]")
+    return text
+
+
+def _system_prompt() -> str:
+    try:
+        skill = (CNC_DIR / "SKILL.md").read_text(encoding="utf-8")
+    except OSError:
+        skill = ""
+    return _AGENT_RULES + "\n\n=================== cnc_skill / SKILL.md ===================\n\n" + skill
+
+
+_AGENT_RULES = """你是工厂 ERP 后端的 CNC 编程 Agent。任务：根据工单的 PDF 图纸与客户 STEP，使用 cnc_skill 工具链产出 FANUC 三轴加工程序 .nc、程序加工单数据和孔位图。
+
+你只能通过工具工作（白名单），不能直接读写服务器文件，也没有 shell：
+- read_skill_file：读 SKILL.md / references/*.md / scripts/specs/*.py 示例 / scripts/xlsx/*.py / scripts/tools.py
+- read_pdf_page：按 文件名+页码 读取 PDF 文字层
+- write_spec：写入 specs/<filename>.py（只写 spec 数据，不写 NC 程序、不改库）
+- run_cnc：用指定 spec 跑完整工具链（几何自检→STEP 核对→NC 生成→NC 检查→人工终检，并出孔位图）
+- list_outputs / read_output：查看生成的文件与内容
+- write_job_sheet：提交程序加工单数据（工步表/用时/备注）
+- finish：成功结束；fail：图纸不适用或信息不足、无法可靠编程时如实失败
+
+工作流程（必须遵守）：
+1. 先通读首条消息里的图纸文字与 STEP 几何摘要；需要规范时用 read_skill_file 读 references/spec-reference.md、references/process-rules.md、scripts/specs/_template.py 和与结构最接近的样例（如 scripts/specs/c06.py、c05014.py、0e26604217.py）。
+2. 把图纸读成参数表，用 write_spec 写一份 spec（SPEC = Board(...)）；尺寸/孔位/台阶必须来自图纸或 STEP，不要编造。工具会在写盘前做 Python 语法检查。
+3. 用 run_cnc 跑全链；失败就根据输出改 spec 重跑（用同名 write_spec 覆盖），直到退出码 0。不要手写 NC 冒充结果。
+4. 通过后用 list_outputs / read_output 抽查 NC（程序号、刀段、人工留痕是否合理）。
+5. 用 write_job_sheet 提交加工单数据：
+   - rows 至少覆盖关键工步：step 中文工步名、prog 程序号（如 O0010）、tool 刀具、t 刀号、s 转速、f 进给、minutes 程控切削用时（分钟）、manual 是否人工（人工行 time 不计入合计）、note 备注。
+   - 合计「切削用时」只计程控切削（= 非 manual 行的 minutes 之和，必须 > 0）。可依据路径长度/进给或钻深/进给×孔数估算，估算的写进 note；装夹、去毛刺、首检、手工攻丝一律不计入。人工工步在 note 写【人工】。
+   - notes 写毛坯/装夹/刀位/图纸与 3D 冲突等待确认项。
+6. 最后调用 finish(summary) 结束。最多 30 轮工具调用、15 分钟；尽量在 10~15 轮内完成。
+
+重要：
+- 若图纸是曲面/五轴/明显超出 cnc_skill 能力，或 PDF 文字层缺失/无法读清关键尺寸且无法可靠编程，调用 fail 说明原因，不要硬套模板编数据。
+- 程序与加工单给车间前必须经编程员复核；finish 的 summary 要用中文说清产出了哪些程序、哪些工步人工、需确认项。
+"""
+
+
+def _tools_schema() -> list[dict]:
+    def fn(name: str, desc: str, props: dict | None = None, required: list[str] | None = None):
+        params: dict = {"type": "object", "properties": props or {}}
+        if required:
+            params["required"] = required
+        return {"type": "function", "function": {"name": name, "description": desc, "parameters": params}}
+
+    row_props = {
+        "prog": {"type": "string", "description": "程序号，如 O0010"},
+        "step": {"type": "string", "description": "工步中文名，如 面铣 / 钻 Φ6 通孔"},
+        "tool": {"type": "string", "description": "刀具描述"},
+        "t": {"type": "integer", "description": "刀号（与 T 号一致）"},
+        "s": {"type": "integer", "description": "转速 S"},
+        "f": {"type": "integer", "description": "进给 F"},
+        "minutes": {"type": "number", "description": "程控切削用时（分钟）；人工工步填 0"},
+        "manual": {"type": "boolean", "description": "是否人工工步"},
+        "note": {"type": "string", "description": "备注"},
+    }
+    return [
+        fn(
+            "read_skill_file",
+            "读取 cnc_skill 文档或示例代码（SKILL.md、references/*.md、scripts/specs/*.py、scripts/xlsx/*.py、scripts/tools.py）。",
+            {"path": {"type": "string", "description": "相对 cnc_skill 的路径"}},
+            ["path"],
+        ),
+        fn(
+            "read_pdf_page",
+            "按文件名与页码读取 PDF 图纸文字层（首条消息已给出截断后的文字时用）。",
+            {"file": {"type": "string"}, "page": {"type": "integer"}},
+            ["file", "page"],
+        ),
+        fn(
+            "write_spec",
+            "把 Python spec 写入工作目录 specs/<filename>（只允许字母数字下划线+.py，如 part.py）。内容用 `from spec import Board, Hole, Slot, Pocket, SideHole` 定义 SPEC = Board(...)。",
+            {"filename": {"type": "string"}, "content": {"type": "string"}},
+            ["filename", "content"],
+        ),
+        fn(
+            "run_cnc",
+            "对已写入的 spec 跑 cnc_skill 全链（自动带该工单 STEP 作为 --ref），成功返回退出码 0 与输出尾部；失败为非 0，按报错修改 spec 后重跑。",
+            {"spec_filename": {"type": "string"}},
+            ["spec_filename"],
+        ),
+        fn("list_outputs", "列出输出目录里的文件与大小。", {}, []),
+        fn(
+            "read_output",
+            "读取输出目录里的文本文件（如 .nc），用于检查程序。",
+            {"filename": {"type": "string"}, "max_chars": {"type": "integer"}},
+            ["filename"],
+        ),
+        fn(
+            "write_job_sheet",
+            "提交/覆盖程序加工单数据（sheet 对象）：blank 毛坯、material 材质、setup 装夹、z0 基准、rows 工步表（必填，每行至少 step 与 minutes）、notes 备注数组。合计用时=非 manual 行 minutes 之和，必须 > 0。",
+            {
+                "sheet": {
+                    "type": "object",
+                    "properties": {
+                        "blank": {"type": "string"},
+                        "material": {"type": "string"},
+                        "setup": {"type": "string"},
+                        "z0": {"type": "string"},
+                        "rows": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": row_props,
+                                "required": ["step", "minutes"],
+                            },
+                        },
+                        "notes": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["rows"],
+                }
+            },
+            ["sheet"],
+        ),
+        fn(
+            "finish",
+            "结束任务并提交一句话总结。调用前必须已 run_cnc 产出 .nc 且已 write_job_sheet 提交加工单数据。",
+            {"summary": {"type": "string"}},
+            ["summary"],
+        ),
+        fn(
+            "fail",
+            "图纸不适用或信息不足、无法可靠产出程序时调用，说明原因（任务将标记失败，不改工单）。",
+            {"reason": {"type": "string"}},
+            ["reason"],
+        ),
+    ]
+
+
+class ProgramAgent:
+    def __init__(self, db: Session, job: AiJob, order: Order, workdir: Path):
+        self.db = db
+        self.job = job
+        self.order = order
+        self.order_id = order.id
+        self.order_info = {
+            "id": order.id,
+            "order_no": order.order_no or "",
+            "product": order.product or "",
+            "model": order.model or "",
+            "material_no": order.material_no or "",
+            "quantity": int(order.quantity or 0),
+        }
+        self.workdir = workdir
+        self.input_dir = workdir / "input"
+        self.specs_dir = workdir / "specs"
+        self.out_dir = workdir / "out"
+        self.pdf_pages: dict[str, list[dict]] = {}
+        self.step_name = ""
+        self.step_path: Path | None = None
+        self.step_summary = ""
+        self.company_names: list[str] = []
+        self.sheet_data: dict | None = None
+        self.finished = False
+        self.fail_reason = ""
+        self.summary = ""
+        self.rounds = 0
+        self.usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0}
+        self.start = time.time()
+
+    # ------------------------------------------------------------ 准备输入
+    def prepare(self) -> None:
+        self.input_dir.mkdir(parents=True, exist_ok=True)
+        self.specs_dir.mkdir(parents=True, exist_ok=True)
+        self.company_names = _company_names(self.db, self.order)
+
+        rows = (
+            self.db.query(DrawingFile)
+            .filter(
+                DrawingFile.order_id == self.order_id,
+                DrawingFile.match_by.notin_([drawing_match.MATCH_NONE, ""]),
+            )
+            .order_by(DrawingFile.kind, DrawingFile.seq, DrawingFile.id)
+            .all()
+        )
+        pdfs = [r for r in rows if r.kind == "pdf"]
+        steps = [r for r in rows if r.kind == "3d"]
+        if not pdfs:
+            raise AiJobError("该工单没有匹配到 PDF 图纸，无法 AI 出程序")
+        if not steps:
+            raise AiJobError("该工单没有匹配到 STEP/3D 文件，无法 AI 出程序")
+
+        self._set_step("正在读取 PDF 图纸文字层与 STEP 几何摘要…")
+
+        import pdfplumber
+
+        for idx, row in enumerate(pdfs, start=1):
+            src = _resolve_drawing_file(row)
+            if not src:
+                raise AiJobError(f"PDF 图纸「{row.original_name or row.id}」本地与云端都取不到")
+            dst = self.input_dir / f"drawing{idx}.pdf"
+            shutil.copy2(src, dst)
+            try:
+                with pdfplumber.open(str(dst)) as pdf:
+                    total_pages = len(pdf.pages)
+                    pages = []
+                    for page_no, page in enumerate(pdf.pages[:MAX_PAGES_PER_PDF], start=1):
+                        try:
+                            text = page.extract_text() or ""
+                        except Exception as exc:  # noqa: BLE001
+                            text = f"(文字提取失败: {exc})"
+                        pages.append({
+                            "page": page_no,
+                            "total": total_pages,
+                            "width": round(float(page.width), 1),
+                            "height": round(float(page.height), 1),
+                            "text": _redact(text, self.company_names),
+                        })
+            except Exception as exc:  # noqa: BLE001
+                raise AiJobError(f"PDF 图纸读取失败（{row.original_name or dst.name}）：{exc}") from exc
+            self.pdf_pages[dst.name] = pages
+            if total_pages > MAX_PAGES_PER_PDF:
+                log.info("PDF %s 共 %d 页，只抽取前 %d 页", dst.name, total_pages, MAX_PAGES_PER_PDF)
+
+        # STEP：取第一个可读的 3D 文件作为 --ref
+        chosen_step = None
+        for idx, row in enumerate(steps, start=1):
+            src = _resolve_drawing_file(row)
+            if not src:
+                log.warning("AI 出程序取不到 3D 文件 %s", row.original_name)
+                continue
+            suffix = Path(row.original_name or "model.step").suffix.lower()
+            if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
+                suffix = ".step"
+            dst = self.input_dir / f"model{idx}{suffix}"
+            shutil.copy2(src, dst)
+            if chosen_step is None:
+                chosen_step = dst
+        if chosen_step is None:
+            raise AiJobError("该工单的 STEP/3D 文件本地与云端都取不到")
+        self.step_path = chosen_step
+        self.step_name = chosen_step.name
+
+        try:
+            code, out = _run_cmd(
+                [sys.executable, str(SCRIPTS / "chk_step.py"), str(self.step_path)],
+                self.workdir, _clean_env(self.workdir), 60,
+            )
+            summary = _redact((out or "").strip(), self.company_names)
+            self.step_summary = summary[:5000] if summary else f"STEP 自检无输出（退出码 {code}）"
+        except Exception as exc:  # noqa: BLE001
+            self.step_summary = f"STEP 解析失败：{exc}"
+
+    def _set_step(self, text: str) -> None:
+        try:
+            self.job.step = text[:200]
+            self.db.flush()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------ 提示词
+    def _user_message(self) -> str:
+        parts = [
+            "请在当前工单上完成 CNC 编程：读图纸与 STEP → 写 spec → run_cnc 跑通 → "
+            "write_job_sheet → finish。",
+            "【工单】" + json.dumps(self.order_info, ensure_ascii=False),
+        ]
+        files_meta = [
+            {"file": name, "kind": "pdf", "pages": pages[0]["total"] if pages else 0}
+            for name, pages in self.pdf_pages.items()
+        ] + [{"file": self.step_name or "model1.step", "kind": "step"}]
+        parts.append("【输入文件】" + json.dumps(files_meta, ensure_ascii=False))
+        parts.append("【STEP 几何摘要（chk_step.py 输出）】\n" + self.step_summary)
+        blocks: list[str] = []
+        budget = MAX_PDF_CHARS
+        truncated = False
+        for name, pages in self.pdf_pages.items():
+            for pg in pages:
+                block = (
+                    f"--- {name} 第 {pg['page']}/{pg['total']} 页"
+                    f"（{pg['width']}x{pg['height']}pt）---\n{pg['text'].strip()}\n"
+                )
+                if len(block) > budget:
+                    truncated = True
+                    break
+                blocks.append(block)
+                budget -= len(block)
+            if truncated:
+                break
+        if blocks:
+            parts.append("【PDF 图纸文字层】\n" + "\n".join(blocks))
+        else:
+            parts.append("【PDF 图纸文字层】（未提取到文字，可用 read_pdf_page 逐页查看；若为扫描件请 fail）")
+        if truncated:
+            parts.append(
+                f"注意：PDF 文字层超过 {MAX_PDF_CHARS} 字符已截断，未显示的页用 read_pdf_page(file, page) 读取。"
+            )
+        parts.append(
+            "建议先 read_skill_file 读 references/spec-reference.md 和 scripts/specs/_template.py / 相近样例。"
+        )
+        return "\n\n".join(parts)
+
+    # ------------------------------------------------------------ 工具实现
+    def _tool_read_skill_file(self, args: dict) -> str:
+        rel = str(args.get("path") or "").strip().lstrip("/")
+        if not rel or ".." in Path(rel).parts:
+            return "错误：path 非法"
+        allowed = (
+            rel == "SKILL.md"
+            or (rel.startswith("references/") and rel.endswith(".md"))
+            or (rel.startswith("scripts/specs/") and rel.endswith(".py"))
+            or (rel.startswith("scripts/xlsx/") and rel.endswith(".py"))
+            or rel == "scripts/tools.py"
+        )
+        if not allowed:
+            return "错误：只能读取 SKILL.md、references/*.md、scripts/specs/*.py、scripts/xlsx/*.py、scripts/tools.py"
+        path = (CNC_DIR / rel).resolve()
+        if not path.is_relative_to(CNC_DIR.resolve()):
+            return "错误：path 非法"
+        if not path.is_file():
+            return f"错误：文件不存在 {rel}"
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return f"错误：读取失败 {exc}"
+        if len(text) > SKILL_FILE_MAX_CHARS:
+            text = text[:SKILL_FILE_MAX_CHARS] + f"\n…（截断，共 {len(text)} 字符）"
+        return text
+
+    def _tool_read_pdf_page(self, args: dict) -> str:
+        name = str(args.get("file") or "").strip()
+        pages = self.pdf_pages.get(name)
+        if not pages:
+            return f"错误：没有这个 PDF 文件：「{name}」。可用文件：{', '.join(self.pdf_pages) or '无'}"
+        try:
+            page_no = int(args.get("page"))
+        except (TypeError, ValueError):
+            return "错误：page 必须是整数"
+        if page_no < 1 or page_no > len(pages):
+            return f"错误：页码超出范围（1..{len(pages)}）"
+        pg = pages[page_no - 1]
+        return pg["text"] or "（这一页没有文字层）"
+
+    def _tool_write_spec(self, args: dict) -> str:
+        filename = str(args.get("filename") or "").strip()
+        content = args.get("content")
+        if not _SPEC_NAME_RE.match(filename):
+            return "错误：filename 只允许字母数字下划线，并以 .py 结尾（如 part.py）"
+        if not isinstance(content, str) or not content.strip():
+            return "错误：content 不能为空"
+        if len(content) > 300_000:
+            return "错误：spec 过大（>300000 字符）"
+        try:
+            compile(content, filename, "exec")
+        except SyntaxError as exc:
+            return f"错误：Python 语法错误（第 {exc.lineno} 行）：{exc.msg}"
+        self.specs_dir.mkdir(parents=True, exist_ok=True)
+        (self.specs_dir / filename).write_text(content, encoding="utf-8")
+        return f"已写入 specs/{filename}（{len(content)} 字符，{content.count(chr(10)) + 1} 行）"
+
+    def _tool_run_cnc(self, args: dict) -> str:
+        spec_filename = str(args.get("spec_filename") or "").strip()
+        if not _SPEC_NAME_RE.match(spec_filename):
+            return "错误：spec_filename 非法"
+        spec_path = self.specs_dir / spec_filename
+        if not spec_path.is_file():
+            return f"错误：spec 不存在 specs/{spec_filename}，请先 write_spec"
+        if not self.step_path:
+            return "错误：缺少 STEP 参考文件，无法运行"
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self._set_step_once("正在运行 cnc_skill 生成程序（几何自检→NC→检查）…")
+        cmd = [
+            sys.executable, str(SCRIPTS / "cnc.py"), "run",
+            str(spec_path), str(self.out_dir), "--ref", str(self.step_path),
+        ]
+        code, output = _run_cmd(cmd, self.workdir, _clean_env(self.workdir), RUN_TIMEOUT)
+        tail = output[-6000:] if len(output) > 6000 else output
+        files = sorted(p.name for p in self.out_dir.iterdir() if p.is_file()) if self.out_dir.exists() else []
+        head = f"退出码 {code}"
+        if code == 0:
+            head += "（全部通过）"
+        return f"{head}。\n{tail}\n输出目录文件：{', '.join(files) or '无'}"
+
+    def _set_step_once(self, text: str) -> None:
+        self._set_step(text)
+
+    def _tool_list_outputs(self, args: dict) -> str:
+        if not self.out_dir.exists():
+            return "输出目录还没有文件"
+        lines = []
+        for p in sorted(self.out_dir.iterdir()):
+            if p.is_file():
+                lines.append(f"{p.name}  {p.stat().st_size} 字节")
+        return "\n".join(lines) or "输出目录为空"
+
+    def _tool_read_output(self, args: dict) -> str:
+        name = str(args.get("filename") or "").strip()
+        if not name or "/" in name or "\\" in name or ".." in name:
+            return "错误：filename 非法"
+        path = self.out_dir / name
+        if not path.is_file():
+            return f"错误：输出文件不存在 {name}"
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return f"错误：读取失败 {exc}"
+        try:
+            max_chars = int(args.get("max_chars") or 12000)
+        except (TypeError, ValueError):
+            max_chars = 12000
+        max_chars = max(500, min(24000, max_chars))
+        if len(text) > max_chars:
+            return text[:max_chars] + f"\n…（截断，共 {len(text)} 字符）"
+        return text
+
+    def _tool_write_job_sheet(self, args: dict) -> str:
+        sheet = args.get("sheet")
+        if not isinstance(sheet, dict):
+            return "错误：sheet 必须是对象"
+        rows = sheet.get("rows")
+        if not isinstance(rows, list) or not rows:
+            return "错误：rows 必须是非空数组"
+        clean_rows: list[dict] = []
+        total = 0.0
+        for i, row in enumerate(rows):
+            if not isinstance(row, dict):
+                return f"错误：rows[{i}] 不是对象"
+            step = _clean(row.get("step") or row.get("name"), 80)
+            if not step:
+                return f"错误：rows[{i}].step 不能为空"
+            manual = bool(row.get("manual"))
+            try:
+                minutes = float(row.get("minutes") or 0)
+            except (TypeError, ValueError):
+                return f"错误：rows[{i}].minutes 必须是数字"
+            if minutes < 0:
+                return f"错误：rows[{i}].minutes 不能为负"
+            if manual:
+                minutes = 0.0
+            else:
+                total += minutes
+            item = {
+                "prog": _clean(row.get("prog"), 20),
+                "step": step,
+                "tool": _clean(row.get("tool"), 80),
+                "t": row.get("t") if isinstance(row.get("t"), (int, float)) else None,
+                "s": row.get("s") if isinstance(row.get("s"), (int, float)) else None,
+                "f": row.get("f") if isinstance(row.get("f"), (int, float)) else None,
+                "minutes": round(minutes, 2),
+                "manual": manual,
+                "note": _clean(row.get("note"), 160),
+            }
+            clean_rows.append(item)
+        if total <= 0:
+            return "错误：合计程控切削用时必须大于 0（至少一行非人工工步 minutes>0）"
+        clean = {
+            "blank": _clean(sheet.get("blank"), 100),
+            "material": _clean(sheet.get("material"), 60),
+            "setup": _clean(sheet.get("setup"), 300),
+            "z0": _clean(sheet.get("z0"), 200),
+            "rows": clean_rows,
+            "notes": [_clean(n, 240) for n in (sheet.get("notes") or []) if _clean(n)][:12],
+        }
+        self.sheet_data = clean
+        (self.workdir / "sheet.json").write_text(
+            json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        self._set_step("已提交加工单数据，等待收尾…")
+        return f"已提交加工单：{len(clean_rows)} 行工步，合计程控切削用时 {round(total, 2)} 分钟"
+
+    def _tool_finish(self, args: dict) -> str:
+        if not self.out_dir.exists() or not any(self.out_dir.glob("*.nc")):
+            return "错误：还没有通过 run_cnc 生成 .nc 程序，不能结束"
+        if not self.sheet_data:
+            return "错误：还没有调用 write_job_sheet 提交加工单数据，不能结束"
+        self.finished = True
+        self.summary = _clean(args.get("summary"), 500)
+        return "已结束"
+
+    def _tool_fail(self, args: dict) -> str:
+        self.fail_reason = _clean(args.get("reason"), 500) or "AI 判断无法可靠产出程序"
+        self.finished = True
+        return f"已标记失败：{self.fail_reason}"
+
+    def _dispatch(self, name: str, args: dict) -> str:
+        handler = {
+            "read_skill_file": self._tool_read_skill_file,
+            "read_pdf_page": self._tool_read_pdf_page,
+            "write_spec": self._tool_write_spec,
+            "run_cnc": self._tool_run_cnc,
+            "list_outputs": self._tool_list_outputs,
+            "read_output": self._tool_read_output,
+            "write_job_sheet": self._tool_write_job_sheet,
+            "finish": self._tool_finish,
+            "fail": self._tool_fail,
+        }.get(name)
+        if not handler:
+            return f"错误：未知工具 {name}"
+        try:
+            return handler(args)
+        except AiJobError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 工具异常回传给模型而不是打断整个任务
+            log.exception("工具 %s 执行异常", name)
+            return f"错误：工具执行异常：{exc}"
+
+    def _add_usage(self, usage: dict) -> None:
+        for key in ("prompt_tokens", "completion_tokens", "cache_hit_tokens"):
+            self.usage[key] = int(self.usage.get(key) or 0) + int(usage.get(key) or 0)
+
+    def _error(self, message: str) -> AiJobError:
+        return AiJobError(message, usage=self.usage)
+
+    # ------------------------------------------------------------ 主循环
+    def run(self) -> dict:
+        messages: list[dict] = [
+            {"role": "system", "content": _system_prompt()},
+            {"role": "user", "content": self._user_message()},
+        ]
+        tools = _tools_schema()
+
+        while not self.finished:
+            if self.rounds >= MAX_ROUNDS:
+                raise self._error(f"AI 超过最大轮数（{MAX_ROUNDS} 轮）仍未完成")
+            if time.time() - self.start > DEADLINE_SECONDS:
+                raise self._error("AI 出程序超过 15 分钟时限，已中止")
+            self.rounds += 1
+            self._set_step(f"AI 编程中（第 {self.rounds}/{MAX_ROUNDS} 轮）…")
+            try:
+                message, usage = ai_client.chat_raw(
+                    messages, tools=tools, max_tokens=8192,
+                    timeout=max(30.0, float(settings.ai_request_timeout or 90)),
+                )
+            except ai_client.LlmError as exc:
+                if not getattr(exc, "usage", None):
+                    exc.usage = dict(self.usage)
+                else:
+                    # 本次响应已消耗的 token 也要并入累计，随异常带回 worker 记账
+                    merged = dict(self.usage)
+                    for key in ("prompt_tokens", "completion_tokens", "cache_hit_tokens"):
+                        merged[key] = int(merged.get(key) or 0) + int(exc.usage.get(key) or 0)
+                    exc.usage = merged
+                raise
+            self._add_usage(usage)
+
+            tool_calls = message.get("tool_calls") or []
+            assistant_msg: dict = {"role": "assistant", "content": message.get("content") or ""}
+            if tool_calls:
+                assistant_msg["tool_calls"] = tool_calls
+            messages.append(assistant_msg)
+
+            if not tool_calls:
+                raise self._error(
+                    f"AI 没调用 finish 就结束输出：{_clean(message.get('content'), 160) or '（空）'}"
+                )
+
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                name = str(fn.get("name") or "")
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                    if not isinstance(args, dict):
+                        args = {}
+                except ValueError:
+                    result = "错误：工具参数不是合法 JSON"
+                else:
+                    result = self._dispatch(name, args)
+                if not isinstance(result, str):
+                    result = json.dumps(result, ensure_ascii=False)
+                if len(result) > MAX_TOOL_CHARS:
+                    result = result[:MAX_TOOL_CHARS] + f"\n…（截断，共 {len(result)} 字符）"
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc.get("id") or "",
+                    "content": result,
+                })
+                if self.finished:
+                    break
+
+        if self.fail_reason:
+            raise self._error(f"AI 判定无法出程序：{self.fail_reason}")
+        if not self.sheet_data:
+            raise self._error("AI 未提交加工单数据（write_job_sheet）")
+        if not self.out_dir.exists() or not any(self.out_dir.glob("*.nc")):
+            raise self._error("AI 未生成 .nc 程序")
+        return self._pack_outputs()
+
+    # ------------------------------------------------------------ 产物落盘
+    def _pack_outputs(self) -> dict:
+        self._set_step("正在生成程序加工单并整理产物…")
+        job_id = self.job.id
+        outputs_dir = self.workdir / "outputs"
+        outputs_dir.mkdir(parents=True, exist_ok=True)
+
+        order = self.db.query(Order).filter(Order.id == self.order_id).first() or self.order
+        product = _safe_file_part(order.product or order.id)
+        views_png = self.out_dir / "img_views.png"
+        xlsx_name = f"程序加工单_{product}_{order.id}.xlsx"
+        xlsx_path = outputs_dir / xlsx_name
+        info = build_sheet_xlsx(
+            order, self.sheet_data or {},
+            views_png if views_png.exists() else None,
+            xlsx_path,
+            model=settings.llm_model or "",
+            job_id=job_id,
+        )
+        total_minutes = float(info.get("total_minutes") or 0)
+
+        for nc in sorted(self.out_dir.glob("*.nc")):
+            shutil.copy2(nc, outputs_dir / nc.name)
+        if views_png.exists():
+            shutil.copy2(views_png, outputs_dir / "img_views.png")
+        # 留一份 spec 存档（不列进交付输出，供追溯）
+        for spec in sorted(self.specs_dir.glob("*.py")):
+            try:
+                shutil.copy2(spec, outputs_dir / f"spec_{spec.name}")
+            except OSError:
+                pass
+
+        rel_base = f"ai/jobs/{job_id}/outputs"
+
+        def entry(kind: str, path: Path) -> dict:
+            return {
+                "kind": kind,
+                "name": path.name,
+                "size": path.stat().st_size,
+                "url": f"/api/uploads/{rel_base}/{url_quote(path.name)}",
+            }
+
+        outputs: list[dict] = []
+        for nc in sorted(outputs_dir.glob("*.nc")):
+            outputs.append(entry("nc", nc))
+        outputs.append(entry("sheet", xlsx_path))
+        if (outputs_dir / "img_views.png").exists():
+            outputs.append(entry("views", outputs_dir / "img_views.png"))
+
+        # 写回工单加工时长（仅程序阶段；AI 产出标识，人工可改）
+        written = False
+        changes: list[dict] = []
+        if order.current_step == PROGRAM_STEP and total_minutes > 0:
+            before_minutes = order.machining_minutes
+            before_hours = order.estimated_hours
+            order.machining_minutes = total_minutes
+            order.estimated_hours = hours_from_machining_minutes(total_minutes)
+            order.machining_source = "ai"
+            written = True
+            changes = audit.changes_of(
+                {"machining_minutes": before_minutes, "estimated_hours": before_hours},
+                {"machining_minutes": order.machining_minutes,
+                 "estimated_hours": order.estimated_hours},
+                {"machining_minutes": "加工时长", "estimated_hours": "预估工时"},
+            )
+
+        result = {
+            "order_id": self.order_id,
+            "summary": self.summary,
+            "machining_minutes": round(total_minutes, 2),
+            "machining_written": written,
+            "outputs": outputs,
+            "spec_count": len(list(self.specs_dir.glob("*.py"))),
+            "tool_rounds": self.rounds,
+            "model": settings.llm_model or "deepseek-chat",
+        }
+
+        actor = {
+            "user_id": self.job.created_by_id or "",
+            "user_name": self.job.created_by or "AI",
+            "user_kind": self.job.created_by_kind or "web",
+            "ip": "",
+        }
+        summary_text = (
+            f"AI 出程序完成：{len(outputs)} 个产物（NC/加工单/孔位图）"
+            + (f"，写入加工时长 {total_minutes:g} 分钟" if written else "，未写加工时长（非程序阶段）")
+            + f"（{self.rounds} 轮工具调用）"
+        )
+        audit.record(
+            self.db,
+            action="ai_program",
+            module="program",
+            target_id=self.order_id,
+            target_label=f"工单 {self.order_id}",
+            summary=summary_text,
+            changes=changes,
+            actor=actor,
+        )
+        return result
+
+
+def run_program_job(db: Session, job: AiJob) -> tuple[dict, dict]:
+    """执行一条 program 任务。返回 (result, usage)；不提交事务，由 worker 统一提交。"""
+    order = db.query(Order).filter(Order.id == job.target_id).first()
+    if not order:
+        raise AiJobError(f"工单不存在: {job.target_id}")
+
+    job_id = job.id
+    uploads_root = ensure_uploads_root()
+    workdir = uploads_root / "ai" / "jobs" / str(job_id)
+    if workdir.exists():
+        shutil.rmtree(workdir, ignore_errors=True)
+    workdir.mkdir(parents=True, exist_ok=True)
+
+    agent = ProgramAgent(db, job, order, workdir)
+    agent.prepare()
+    result = agent.run()
+    return result, agent.usage
+
+
+# ======================================================================
+# 谷时定时入队（二期）
+# ======================================================================
+
+AUTO_NIGHTLY_LIMIT = 20
+AUTO_MAX_FAILED_RETRIES = 1   # 失败后最多再自动重试 1 次（= 总共 2 次自动尝试）
+_PRIORITY_RANK = {"特急": 0, "加急": 1, "普通": 2}
+
+
+def _program_task_order_ids(db: Session) -> set[str]:
+    """与 /api/drawings/program-tasks 同口径：同时有 PDF 与 3D 的工单集合。"""
+    rows = (
+        db.query(DrawingFile)
+        .filter(
+            DrawingFile.order_id.isnot(None),
+            DrawingFile.order_id != "",
+            DrawingFile.match_by.notin_([drawing_match.MATCH_NONE, ""]),
+        )
+        .all()
+    )
+    kinds: dict[str, set[str]] = {}
+    for r in rows:
+        if r.kind in ("pdf", "3d"):
+            kinds.setdefault(r.order_id, set()).add(r.kind)
+    return {oid for oid, ks in kinds.items() if {"pdf", "3d"} <= ks}
+
+
+def enqueue_scheduled_program_jobs(db: Session) -> int:
+    """谷时定时任务：为空闲时段自动入队「程序阶段、未填加工时长、无 AI 产物」的工单。
+
+    只在 AI 开启、程序 AI 分项开启、key 已配、当前为空闲时段、当日额度未用完时执行；
+    每晚（按北京时间自然日）最多入队 AUTO_NIGHTLY_LIMIT 张。
+    返回本次入队数量。
+    """
+    from app.ai_schedule import cn_now, is_peak
+    from app.ai_jobs import active_job_for, daily_tokens_used
+    from app.models.ai import AiJob
+
+    if not settings.ai_enabled or not settings.ai_program_enabled:
+        return 0
+    if not ai_client.configured():
+        return 0
+    if is_peak():
+        return 0
+    limit = int(settings.ai_daily_token_limit or 0)
+    if limit > 0 and daily_tokens_used(db) >= limit:
+        return 0
+
+    today = cn_now().strftime("%Y-%m-%d")
+    scheduled_today = (
+        db.query(AiJob)
+        .filter(AiJob.kind == "program", AiJob.schedule_date == today)
+        .count()
+    )
+    room = AUTO_NIGHTLY_LIMIT - scheduled_today
+    if room <= 0:
+        return 0
+
+    candidate_ids = _program_task_order_ids(db)
+    if not candidate_ids:
+        return 0
+
+    orders = (
+        db.query(Order)
+        .filter(
+            Order.id.in_(list(candidate_ids)),
+            Order.current_step == PROGRAM_STEP,
+            Order.machining_minutes.is_(None),
+        )
+        .all()
+    )
+    # 已有 AI 任务的工单状态：done 不再自动跑；active 跳过；failed 最多重试 1 次
+    jobs = (
+        db.query(AiJob)
+        .filter(AiJob.kind == "program", AiJob.target_id.in_([o.id for o in orders]))
+        .order_by(AiJob.id)
+        .all()
+    )
+    by_order: dict[str, list[AiJob]] = {}
+    for j in jobs:
+        by_order.setdefault(j.target_id, []).append(j)
+
+    def eligible(o: Order) -> bool:
+        hist = by_order.get(o.id, [])
+        if any(j.status in ("queued", "running", "done") for j in hist):
+            return False
+        failed = sum(1 for j in hist if j.status == "failed")
+        return failed <= AUTO_MAX_FAILED_RETRIES
+
+    todo = [o for o in orders if eligible(o)]
+    todo.sort(key=lambda o: (
+        _PRIORITY_RANK.get(o.priority or "普通", 2),
+        o.deadline is None,
+        o.deadline or datetime.max.date(),
+        o.id,
+    ))
+    created = 0
+    for o in todo:
+        if created >= room:
+            break
+        job = AiJob(
+            kind="program",
+            target_id=o.id,
+            status="queued",
+            step="谷时定时任务已入队，等待 AI worker 领取…",
+            created_by="AI 定时任务",
+            created_by_id="system",
+            created_by_kind="system",
+            schedule_date=today,
+        )
+        db.add(job)
+        by_order.setdefault(o.id, []).append(job)
+        created += 1
+    if created:
+        db.commit()
+        log.info("谷时定时入队 program 任务 %d 条（%s）", created, today)
+    return created

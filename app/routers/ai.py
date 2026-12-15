@@ -14,6 +14,8 @@ from app.ai_schedule import is_peak
 from app.config import settings
 from app.database import get_db
 from app.models.ai import AiJob
+from app.models.drawing import MATCH_NONE, DrawingFile
+from app.models.order import Order
 from app.models.quote import Quote
 from app.routers.auth import get_current_user
 from app.schemas.ai import AiJobOut, AiStatusOut
@@ -21,15 +23,29 @@ from app.schemas.ai import AiJobOut, AiStatusOut
 router = APIRouter(prefix="/api/ai", tags=["ai"])
 
 
-def _require_quote_module(
-    user: dict = Depends(get_current_user), db: Session = Depends(get_db)
-) -> dict:
+def _module_set(db: Session, user: dict) -> tuple[bool, set[str]]:
     from app.routers.permissions import _load
 
     all_modules, modules = _load(db, user.get("position", ""), bool(user.get("is_super")))
-    if all_modules or "contracts" in modules or "quotes" in modules:
+    return all_modules, set(modules)
+
+
+def _require_quote_module(
+    user: dict = Depends(get_current_user), db: Session = Depends(get_db)
+) -> dict:
+    all_modules, modules = _module_set(db, user)
+    if all_modules or {"contracts", "quotes"} & modules:
         return user
     raise HTTPException(403, "没有报价管理权限")
+
+
+def _require_program_module(
+    user: dict = Depends(get_current_user), db: Session = Depends(get_db)
+) -> dict:
+    all_modules, modules = _module_set(db, user)
+    if all_modules or "program" in modules:
+        return user
+    raise HTTPException(403, "没有程序管理权限")
 
 
 @router.get("/status", response_model=AiStatusOut)
@@ -90,10 +106,68 @@ def latest_quote_job(
 @router.get("/jobs/{job_id}", response_model=AiJobOut)
 def get_ai_job(
     job_id: int,
-    user: dict = Depends(_require_quote_module),
+    user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> AiJobOut:
     job = db.query(AiJob).filter(AiJob.id == job_id).first()
     if not job:
         raise HTTPException(404, f"AI 任务不存在: {job_id}")
+    all_modules, modules = _module_set(db, user)
+    if job.kind == "program":
+        allowed = all_modules or "program" in modules
+    else:
+        allowed = all_modules or bool({"contracts", "quotes"} & modules)
+    if not allowed:
+        raise HTTPException(403, "没有该 AI 功能的权限")
     return ai_jobs.job_out(job)
+
+
+@router.post("/orders/{order_id}/program", response_model=AiJobOut)
+def enqueue_program_ai(
+    order_id: str,
+    user: dict = Depends(_require_program_module),
+    db: Session = Depends(get_db),
+) -> AiJobOut:
+    """把一张工单加入「AI 图纸出程序」队列（幂等：已有进行中任务则返回它）。"""
+    if not settings.ai_enabled:
+        raise HTTPException(400, "AI 功能未启用（服务器 .env 设置 AI_ENABLED=true 并重建容器）")
+    if not settings.ai_program_enabled:
+        raise HTTPException(400, "AI 出程序未启用（AI_PROGRAM_ENABLED=true 后生效）")
+    if not ai_client.configured():
+        raise HTTPException(503, "未配置 LLM_API_KEY，无法使用 AI 出程序")
+    limit = int(settings.ai_daily_token_limit or 0)
+    used = ai_jobs.daily_tokens_used(db)
+    if limit > 0 and used >= limit:
+        raise HTTPException(429, f"今日 AI token 额度已用完（{used}/{limit}）")
+
+    order = db.query(Order).filter(Order.id == order_id).first()
+    if not order:
+        raise HTTPException(404, f"工单不存在: {order_id}")
+    kinds = {
+        k
+        for (k,) in db.query(DrawingFile.kind)
+        .filter(
+            DrawingFile.order_id == order_id,
+            DrawingFile.match_by.notin_([MATCH_NONE, ""]),
+        )
+        .all()
+    }
+    if not {"pdf", "3d"} <= kinds:
+        raise HTTPException(400, "该工单缺少 PDF 图纸或 STEP/3D 文件，不能 AI 出程序")
+
+    actor_id = str(user.get("employee_id") or user.get("username") or user.get("name") or "")
+    actor_name = str(user.get("name") or user.get("username") or "")
+    job, _created = ai_jobs.enqueue_program_job(
+        db, order_id, user_id=actor_id, user_name=actor_name, user_kind="web"
+    )
+    return ai_jobs.job_out(job)
+
+
+@router.get("/orders/{order_id}/program/latest-job", response_model=AiJobOut | None)
+def latest_program_job(
+    order_id: str,
+    user: dict = Depends(_require_program_module),
+    db: Session = Depends(get_db),
+) -> AiJobOut | None:
+    job = ai_jobs.latest_job_for(db, "program", order_id)
+    return ai_jobs.job_out(job) if job else None

@@ -94,6 +94,65 @@ def _strip_fence(text: str) -> str:
     return s
 
 
+def _post_retry(payload: dict, timeout: float) -> dict:
+    for attempt in range(3):
+        try:
+            return _post(payload, timeout)
+        except _Retryable as exc:
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise LlmError(str(exc)) from exc
+    raise LlmError("调用模型失败")
+
+
+def _usage_of(data: dict) -> dict:
+    u = data.get("usage") or {}
+    return {
+        "prompt_tokens": int(u.get("prompt_tokens") or 0),
+        "completion_tokens": int(u.get("completion_tokens") or 0),
+        "cache_hit_tokens": int(u.get("prompt_cache_hit_tokens") or 0),
+    }
+
+
+def chat_raw(
+    messages: list[dict],
+    *,
+    model: str | None = None,
+    tools: list[dict] | None = None,
+    tool_choice: str = "auto",
+    temperature: float = 0.0,
+    max_tokens: int = 8192,
+    timeout: float | None = None,
+) -> tuple[dict, dict]:
+    """带工具支持的对话调用。返回 (assistant message, usage)。
+
+    message 形如 {"role": "assistant", "content": "...", "tool_calls": [...]}，
+    tool_calls 存在时由调用方执行工具并继续对话。
+    """
+    if not configured():
+        raise LlmError("未配置 LLM_API_KEY")
+    timeout = float(timeout or settings.ai_request_timeout or 90)
+    payload: dict = {
+        "model": model or settings.llm_model or "deepseek-chat",
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": int(max_tokens),
+        "stream": False,
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = tool_choice
+    data = _post_retry(payload, timeout)
+    try:
+        message = data["choices"][0]["message"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise LlmError("模型响应结构异常：缺少 choices[0].message") from exc
+    if not isinstance(message, dict):
+        raise LlmError("模型响应结构异常：message 不是对象")
+    return message, _usage_of(data)
+
+
 def chat_json(
     messages: list[dict],
     *,
@@ -117,31 +176,14 @@ def chat_json(
         "response_format": {"type": "json_object"},
         "stream": False,
     }
-
-    data: dict | None = None
-    for attempt in range(3):
-        try:
-            data = _post(payload, timeout)
-            break
-        except _Retryable as exc:
-            if attempt < 2:
-                time.sleep(1.5 * (attempt + 1))
-                continue
-            raise LlmError(str(exc)) from exc
-    assert data is not None
+    data = _post_retry(payload, timeout)
 
     try:
         content = data["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError) as exc:
         raise LlmError("模型响应结构异常：缺少 choices[0].message.content") from exc
 
-    u = data.get("usage") or {}
-    usage = {
-        "prompt_tokens": int(u.get("prompt_tokens") or 0),
-        "completion_tokens": int(u.get("completion_tokens") or 0),
-        "cache_hit_tokens": int(u.get("prompt_cache_hit_tokens") or 0),
-    }
-
+    usage = _usage_of(data)
     text = _strip_fence(content)
     try:
         obj = json.loads(text)

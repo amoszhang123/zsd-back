@@ -27,6 +27,7 @@ from app.database import SessionLocal, get_db, scoped
 from app.drawing_pdf import build_order_pdf, company_keywords, merge_pdfs
 from app.models.contract import Contract, ContractItem
 from app.models.drawing import KIND_3D, KIND_PDF, MATCH_NONE, DrawingFile
+from app.models.ai import AiJob
 from app.models.order import Order
 from app.models.production import in_production_order_ids
 from app.models.shipment import overridden_order_ids, shipped_qty_map
@@ -503,6 +504,15 @@ def program_tasks(db: Session = Depends(get_db)):
     shipped = shipped_qty_map(db, ids)
     overridden = overridden_order_ids(db, ids)
     seqs = _label_seq_map(db, ids)
+    # 最近一次 AI 出程序任务：一次查完按 target_id 取最新，列表上直接显示状态与产物
+    ai_latest: dict[str, AiJob] = {}
+    for j in (
+        db.query(AiJob)
+        .filter(AiJob.kind == "program", AiJob.target_id.in_(ids))
+        .order_by(AiJob.id.desc())
+        .all()
+    ):
+        ai_latest.setdefault(j.target_id, j)
 
     out = []
     for o in orders:
@@ -519,6 +529,18 @@ def program_tasks(db: Session = Depends(get_db)):
         data["step_count"] = len(b["3d"])
         data["pdf_files"] = b["pdf"]
         data["step_files"] = b["3d"]
+        job = ai_latest.get(o.id)
+        if job:
+            data["ai_status"] = job.status or ""
+            data["ai_job_id"] = job.id
+            data["ai_error"] = job.error or ""
+            if job.status == "done" and job.result_json:
+                try:
+                    ai_res = json.loads(job.result_json)
+                    outputs = ai_res.get("outputs") if isinstance(ai_res, dict) else None
+                    data["ai_outputs"] = outputs if isinstance(outputs, list) else []
+                except ValueError:
+                    data["ai_outputs"] = []
         out.append(data)
 
     def _seq_key(d):
