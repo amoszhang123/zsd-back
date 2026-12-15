@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     ai_program_auto_enabled: bool = False
     # 每日 token 上限（0 = 不限，只记账；先观察几天再定）
     ai_daily_token_limit: int = 0
+    # 单任务 token 上限（prompt+completion 合计）：防止 Agent 陷入死循环把账单打爆。
+    # 按 30 轮 × 6 万字符上下文估算每轮约 5~7 万 token，120 万约合 15~20 轮。
+    ai_job_token_limit: int = 1_200_000
     # 中国法定节假日（YYYY-MM-DD，逗号分隔），用于判断峰谷时段。
     # 高峰 = 周一至周五（不含这些日期）09:00-12:00、14:00-18:00（北京时间），
     # 其余时间（工作日午休、18:00 后到次日 9:00、周末、法定节假日全天）为空闲。

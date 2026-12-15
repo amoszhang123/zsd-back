@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import json
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
@@ -103,6 +105,13 @@ def latest_quote_job(
     return ai_jobs.job_out(job) if job else None
 
 
+def _job_allowed(job: AiJob, user: dict, db: Session) -> bool:
+    all_modules, modules = _module_set(db, user)
+    if job.kind == "program":
+        return all_modules or "program" in modules
+    return all_modules or bool({"contracts", "quotes"} & modules)
+
+
 @router.get("/jobs/{job_id}", response_model=AiJobOut)
 def get_ai_job(
     job_id: int,
@@ -112,14 +121,54 @@ def get_ai_job(
     job = db.query(AiJob).filter(AiJob.id == job_id).first()
     if not job:
         raise HTTPException(404, f"AI 任务不存在: {job_id}")
-    all_modules, modules = _module_set(db, user)
-    if job.kind == "program":
-        allowed = all_modules or "program" in modules
-    else:
-        allowed = all_modules or bool({"contracts", "quotes"} & modules)
-    if not allowed:
+    if not _job_allowed(job, user, db):
         raise HTTPException(403, "没有该 AI 功能的权限")
     return ai_jobs.job_out(job)
+
+
+@router.get("/jobs/{job_id}/debug-log")
+def get_ai_job_debug_log(
+    job_id: int,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """排障用：返回 Agent 最近几轮事件与对话（内容截断）。需要对应模块权限。"""
+    job = db.query(AiJob).filter(AiJob.id == job_id).first()
+    if not job:
+        raise HTTPException(404, f"AI 任务不存在: {job_id}")
+    if not _job_allowed(job, user, db):
+        raise HTTPException(403, "没有该 AI 功能的权限")
+
+    from app.invoice_storage import ensure_root
+
+    path = ensure_root() / "ai" / "jobs" / str(job_id) / "agent_log.json"
+    if not path.is_file():
+        return {"job_id": job_id, "events": [], "messages": []}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return {"job_id": job_id, "events": [], "messages": []}
+
+    events = data.get("events") or []
+    trimmed = []
+    for m in (data.get("messages") or [])[-12:]:
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        if not isinstance(content, str):
+            content = json.dumps(content, ensure_ascii=False) if content else ""
+        item: dict = {"role": m.get("role") or "", "content": content[:2500]}
+        tcs = m.get("tool_calls") or []
+        if tcs:
+            item["tool_calls"] = [
+                {
+                    "name": str((tc.get("function") or {}).get("name") or ""),
+                    "arguments": str((tc.get("function") or {}).get("arguments") or "")[:800],
+                }
+                for tc in tcs[:10]
+            ]
+        trimmed.append(item)
+    return {"job_id": job_id, "events": events[-30:], "messages": trimmed}
 
 
 @router.post("/orders/{order_id}/program", response_model=AiJobOut)

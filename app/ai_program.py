@@ -347,6 +347,8 @@ class ProgramAgent:
         self.summary = ""
         self.rounds = 0
         self.usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0}
+        self.events: list[dict] = []
+        self.messages: list[dict] = []
         self.start = time.time()
 
     # ------------------------------------------------------------ 准备输入
@@ -689,83 +691,113 @@ class ProgramAgent:
         for key in ("prompt_tokens", "completion_tokens", "cache_hit_tokens"):
             self.usage[key] = int(self.usage.get(key) or 0) + int(usage.get(key) or 0)
 
+    def _save_log(self) -> None:
+        """把每轮事件与对话落到 job 目录，失败后可回溯模型卡在哪（debug-log 接口读它）。"""
+        try:
+            self.workdir.mkdir(parents=True, exist_ok=True)
+            payload = {"events": self.events, "messages": self.messages}
+            (self.workdir / "agent_log.json").write_text(
+                json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
     def _error(self, message: str) -> AiJobError:
         return AiJobError(message, usage=self.usage)
 
     # ------------------------------------------------------------ 主循环
     def run(self) -> dict:
-        messages: list[dict] = [
+        self.messages = [
             {"role": "system", "content": _system_prompt()},
             {"role": "user", "content": self._user_message()},
         ]
         tools = _tools_schema()
-
-        while not self.finished:
-            if self.rounds >= MAX_ROUNDS:
-                raise self._error(f"AI 超过最大轮数（{MAX_ROUNDS} 轮）仍未完成")
-            if time.time() - self.start > DEADLINE_SECONDS:
-                raise self._error("AI 出程序超过 15 分钟时限，已中止")
-            self.rounds += 1
-            self._set_step(f"AI 编程中（第 {self.rounds}/{MAX_ROUNDS} 轮）…")
-            try:
-                message, usage = ai_client.chat_raw(
-                    messages, tools=tools, max_tokens=8192,
-                    timeout=max(30.0, float(settings.ai_request_timeout or 90)),
-                )
-            except ai_client.LlmError as exc:
-                if not getattr(exc, "usage", None):
-                    exc.usage = dict(self.usage)
-                else:
-                    # 本次响应已消耗的 token 也要并入累计，随异常带回 worker 记账
-                    merged = dict(self.usage)
-                    for key in ("prompt_tokens", "completion_tokens", "cache_hit_tokens"):
-                        merged[key] = int(merged.get(key) or 0) + int(exc.usage.get(key) or 0)
-                    exc.usage = merged
-                raise
-            self._add_usage(usage)
-
-            tool_calls = message.get("tool_calls") or []
-            assistant_msg: dict = {"role": "assistant", "content": message.get("content") or ""}
-            if tool_calls:
-                assistant_msg["tool_calls"] = tool_calls
-            messages.append(assistant_msg)
-
-            if not tool_calls:
-                raise self._error(
-                    f"AI 没调用 finish 就结束输出：{_clean(message.get('content'), 160) or '（空）'}"
-                )
-
-            for tc in tool_calls:
-                fn = tc.get("function") or {}
-                name = str(fn.get("name") or "")
-                raw_args = fn.get("arguments") or "{}"
+        try:
+            while not self.finished:
+                if self.rounds >= MAX_ROUNDS:
+                    raise self._error(f"AI 超过最大轮数（{MAX_ROUNDS} 轮）仍未完成")
+                if time.time() - self.start > DEADLINE_SECONDS:
+                    raise self._error("AI 出程序超过 15 分钟时限，已中止")
+                limit_tokens = int(settings.ai_job_token_limit or 0)
+                if limit_tokens > 0 and (
+                    self.usage["prompt_tokens"] + self.usage["completion_tokens"]
+                ) > limit_tokens:
+                    raise self._error(
+                        f"单任务 token 已超过上限 {limit_tokens}（防失控消耗），已中止"
+                    )
+                self.rounds += 1
+                self._set_step(f"AI 编程中（第 {self.rounds}/{MAX_ROUNDS} 轮）…")
                 try:
-                    args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-                    if not isinstance(args, dict):
-                        args = {}
-                except ValueError:
-                    result = "错误：工具参数不是合法 JSON"
-                else:
-                    result = self._dispatch(name, args)
-                if not isinstance(result, str):
-                    result = json.dumps(result, ensure_ascii=False)
-                if len(result) > MAX_TOOL_CHARS:
-                    result = result[:MAX_TOOL_CHARS] + f"\n…（截断，共 {len(result)} 字符）"
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": tc.get("id") or "",
-                    "content": result,
-                })
-                if self.finished:
-                    break
+                    message, usage = ai_client.chat_raw(
+                        self.messages, tools=tools, max_tokens=8192,
+                        timeout=max(30.0, float(settings.ai_request_timeout or 90)),
+                    )
+                except ai_client.LlmError as exc:
+                    if not getattr(exc, "usage", None):
+                        exc.usage = dict(self.usage)
+                    else:
+                        # 本次响应已消耗的 token 也要并入累计，随异常带回 worker 记账
+                        merged = dict(self.usage)
+                        for key in ("prompt_tokens", "completion_tokens", "cache_hit_tokens"):
+                            merged[key] = int(merged.get(key) or 0) + int(exc.usage.get(key) or 0)
+                        exc.usage = merged
+                    raise
+                self._add_usage(usage)
 
-        if self.fail_reason:
-            raise self._error(f"AI 判定无法出程序：{self.fail_reason}")
-        if not self.sheet_data:
-            raise self._error("AI 未提交加工单数据（write_job_sheet）")
-        if not self.out_dir.exists() or not any(self.out_dir.glob("*.nc")):
-            raise self._error("AI 未生成 .nc 程序")
-        return self._pack_outputs()
+                tool_calls = message.get("tool_calls") or []
+                self.events.append({
+                    "round": self.rounds,
+                    "usage": usage,
+                    "content": _clean(message.get("content"), 300),
+                    "tools": [
+                        str((tc.get("function") or {}).get("name") or "")
+                        for tc in tool_calls
+                    ],
+                })
+                assistant_msg: dict = {"role": "assistant", "content": message.get("content") or ""}
+                if tool_calls:
+                    assistant_msg["tool_calls"] = tool_calls
+                self.messages.append(assistant_msg)
+
+                if not tool_calls:
+                    raise self._error(
+                        f"AI 没调用 finish 就结束输出：{_clean(message.get('content'), 160) or '（空）'}"
+                    )
+
+                for tc in tool_calls:
+                    fn = tc.get("function") or {}
+                    name = str(fn.get("name") or "")
+                    raw_args = fn.get("arguments") or "{}"
+                    try:
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                        if not isinstance(args, dict):
+                            args = {}
+                    except ValueError:
+                        result = "错误：工具参数不是合法 JSON"
+                    else:
+                        result = self._dispatch(name, args)
+                    if not isinstance(result, str):
+                        result = json.dumps(result, ensure_ascii=False)
+                    if len(result) > MAX_TOOL_CHARS:
+                        result = result[:MAX_TOOL_CHARS] + f"\n…（截断，共 {len(result)} 字符）"
+                    self.messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.get("id") or "",
+                        "content": result,
+                    })
+                    if self.finished:
+                        break
+                self._save_log()
+
+            if self.fail_reason:
+                raise self._error(f"AI 判定无法出程序：{self.fail_reason}")
+            if not self.sheet_data:
+                raise self._error("AI 未提交加工单数据（write_job_sheet）")
+            if not self.out_dir.exists() or not any(self.out_dir.glob("*.nc")):
+                raise self._error("AI 未生成 .nc 程序")
+            return self._pack_outputs()
+        finally:
+            self._save_log()
 
     # ------------------------------------------------------------ 产物落盘
     def _pack_outputs(self) -> dict:
