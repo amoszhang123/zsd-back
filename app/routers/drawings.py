@@ -206,6 +206,13 @@ async def upload_drawings(
     if total == 0:
         drawing_storage.discard_inbox(upload_id)
         raise HTTPException(400, "压缩包是空文件")
+    try:
+        # 按文件头认真实格式，后缀不对就改名（供应商常把 .zip 改名成 .7z）。
+        # 这样 inbox 与 OSS 原包后缀都和内容一致，后台不会选错解压器。
+        archive = drawing_storage.normalize_archive(archive)
+    except HTTPException:
+        drawing_storage.discard_inbox(upload_id)
+        raise
 
     # 落盘即返回，不让解包和 200MB 的 OSS 上传卡住 HTTP 请求（前端 5 分钟会超时）
     _write_status(upload_id, {"status": "processing", "step": "已上传，排队处理中…"})

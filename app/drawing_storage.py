@@ -44,6 +44,10 @@ _ARCHIVE_EXTS = {".zip", ".7z"}
 # inbox 里落盘统一叫 archive.<ext>：后台任务只认扩展名，不依赖用户传的中文名，
 # 也不会把用户文件名带进 OSS key 或本地路径。
 ARCHIVE_STEM = "archive"
+# 压缩包文件头。供应商常把 .zip 直接改名成 .7z（或反过来）发过来，
+# 只按后缀挑解压器就会误报「不是有效的 7z」，所以一切以内容为准。
+_ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")  # 普通/空包/分卷
+_7Z_MAGIC = b"7z\xbc\xaf\x27\x1c"
 
 
 def _root() -> Path:
@@ -90,6 +94,43 @@ def find_archive(box: Path) -> Path | None:
         if p.exists():
             return p
     return None
+
+
+def sniff_archive(archive: Path) -> str:
+    """按文件头判定真实格式，返回 '.zip' / '.7z'；认不出返回空串。"""
+    try:
+        with open(archive, "rb") as f:
+            head = f.read(8)
+    except OSError:
+        return ""
+    if head.startswith(_7Z_MAGIC):
+        return ".7z"
+    if head[:4] in _ZIP_MAGICS:
+        return ".zip"
+    return ""
+
+
+def normalize_archive(archive: Path) -> Path:
+    """落盘后按真实格式校正后缀，返回（可能改名后的）路径。
+
+    顺手把「后缀与内容不符」这个坑在上传时就堵住：inbox 里的文件名和 OSS
+    原包 key 后缀都与内容一致，后台任务/以后从云端取回都不会再选错解压器。
+    """
+    real = sniff_archive(archive)
+    if not real:
+        raise HTTPException(
+            400,
+            "文件内容不是有效的 zip / 7z 压缩包（后缀可能被改过或文件已损坏），"
+            "请用 7-Zip 打开确认后另存为 .zip 或 .7z 再上传",
+        )
+    if archive.suffix.lower() == real:
+        return archive
+    target = archive.with_name(f"{ARCHIVE_STEM}{real}")
+    target.unlink(missing_ok=True)
+    archive.rename(target)
+    log.info("压缩包后缀与内容不符，已按真实格式改名：%s → %s",
+             archive.name, target.name)
+    return target
 
 
 def kind_of(filename: str) -> str:
@@ -254,7 +295,9 @@ def unpack_archive(archive: Path, dest: Path) -> list[dict]:
     清单里的 rel_name 保留包内相对路径 —— 供应商常把型号写在目录名上，
     丢掉目录信息会让匹配准确率明显下降。
     """
-    ext = archive.suffix.lower()
+    # 以内容为准：历史落盘的包后缀可能仍与内容不符（改过后缀的文件在旧版本里
+    # 已经进过 inbox / OSS），不能用 archive.suffix 挑解压器。
+    ext = sniff_archive(archive)
     if ext == ".zip":
         try:
             with zipfile.ZipFile(archive) as zf:
@@ -270,7 +313,11 @@ def unpack_archive(archive: Path, dest: Path) -> list[dict]:
     elif ext == ".7z":
         _extract_7z(archive, dest)
     else:
-        raise HTTPException(400, f"不支持的压缩包格式：{ext or '未知'}")
+        raise HTTPException(
+            400,
+            "压缩包内容不是有效的 zip / 7z（后缀可能被改过或文件已损坏），"
+            "请用 7-Zip 打开确认后另存为 .zip 或 .7z 再上传",
+        )
     files = _collect_files(dest)
     if not files:
         raise HTTPException(400, "压缩包里没有找到可识别的图纸文件（支持 PDF、常见 3D 格式与图片）")
