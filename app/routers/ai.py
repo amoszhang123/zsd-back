@@ -151,13 +151,15 @@ def get_ai_job_debug_log(
 
     events = data.get("events") or []
     trimmed = []
-    for m in (data.get("messages") or [])[-20:]:
+    for m in (data.get("messages") or [])[-30:]:
         if not isinstance(m, dict):
             continue
         content = m.get("content")
         if not isinstance(content, str):
             content = json.dumps(content, ensure_ascii=False) if content else ""
-        item: dict = {"role": m.get("role") or "", "content": content[:2500]}
+        role = m.get("role") or ""
+        cap = 12000 if role == "tool" else 4000
+        item: dict = {"role": role, "content": content[:cap]}
         tcs = m.get("tool_calls") or []
         if tcs:
             item["tool_calls"] = [

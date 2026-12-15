@@ -51,6 +51,37 @@ RUN_TIMEOUT = 180
 MAX_PDF_CHARS = 60_000
 MAX_PAGES_PER_PDF = 30
 MAX_TOOL_CHARS = 12_000
+
+_CNC_FIX_HINT = (
+    "【下一步】请直接依据上面的【关键报错】用 write_spec 修改 spec 后重跑 run_cnc；"
+    "不要返回去 read_skill_file 重读已看过的文档/示例（浪费时间与 token）。"
+    "体积偏差：偏小多为漏孔/孔径或孔深偏小（Hole 只表示贯穿圆孔；盲孔/沉孔/锥面倒角需用 pockets/slots，"
+    "图纸上的不通孔不能当通孔写），偏大说明多写了孔或外形/倒角少减；"
+    "逐项核对 PDF 孔表的规格、数量、孔径与是否贯穿。确实图纸信息不足或不适用才 fail。"
+)
+
+
+def _summarize_cnc_output(output: str, limit: int = 1600) -> str:
+    """从 cnc.py run 的长输出里提炼错误摘要，放最前面让模型一眼看到失败原因。"""
+    lines: list[str] = []
+    for raw in (output or "").splitlines():
+        line = raw.rstrip()
+        st = line.strip()
+        if not st:
+            continue
+        if st.startswith("!!") or st.startswith("Traceback") or "Error" in st:
+            lines.append(st[:260])
+        elif st.startswith("- ") and lines:
+            # 跟在 !! 后面的条目（spec 自检逐条原因）
+            lines.append("  " + st[:240])
+        elif st.startswith("已生成") or st.startswith("全部通过"):
+            lines.append(st[:200])
+    if not lines:
+        return (output or "").strip()[-limit:]
+    text = "\n".join(lines)
+    if len(text) > limit:
+        text = text[:limit] + "\n…（摘要截断）"
+    return text
 SKILL_FILE_MAX_CHARS = 24_000
 _UNSUPPORTED_HINTS = (
     "钣金", "折弯", "满焊", "焊接", "焊后", "喷塑", "喷涂", "电泳",
@@ -212,7 +243,7 @@ def _system_prompt() -> str:
 _AGENT_RULES = """你是工厂 ERP 后端的 CNC 编程 Agent。任务：根据工单的 PDF 图纸与客户 STEP，使用 cnc_skill 工具链产出 FANUC 三轴加工程序 .nc、程序加工单数据和孔位图。
 
 你只能通过工具工作（白名单），不能直接读写服务器文件，也没有 shell：
-- read_skill_file：读 SKILL.md / references/*.md / scripts/specs/*.py 示例 / scripts/xlsx/*.py / scripts/tools.py
+- read_skill_file：读 SKILL.md / references/*.md / scripts/specs/*.py 示例 / scripts/tools.py（加工单 xlsx 由后端自动生成，不用读 scripts/xlsx/）
 - read_pdf_page：按 文件名+页码 读取 PDF 文字层
 - write_spec：写入 specs/<filename>.py（只写 spec 数据，不写 NC 程序、不改库）
 - run_cnc：用指定 spec 跑完整工具链（几何自检→STEP 核对→NC 生成→NC 检查→人工终检，并出孔位图）
@@ -235,6 +266,7 @@ _AGENT_RULES = """你是工厂 ERP 后端的 CNC 编程 Agent。任务：根据�
 - **字段参考与模板已预附在首条用户消息里**（`references/spec-reference.md` 与 `scripts/specs/_template.py`），**不要**再调 read_skill_file 读这两份；已附过的 PDF 页也不要读第二遍。
 - **板类件即使有上百个孔也用普通 Board（`mode="plate"`）**：`holes`/`slots`/`side_holes` 是列表，可以放任意多个；`mode="table"`（表驱动）只用于带悬臂立板/多级台阶/非板类结构的复合件，不要因为「孔多」就改成 table。
 - **用最少步骤开工**：读完订单/图纸文字后，最多再 read_skill_file 看 1 个最相近的样例 spec，然后**必须立刻 write_spec 写一版初版**（写错 run_cnc 会报错，靠它迭代，不要靠继续翻文档）。`scripts/xlsx/*.py` 不用读（加工单由后端自动生成）。重复调用同一工具/参数第 2 次只回提示、连续第 3 次判定死循环中止；read_skill_file 实际读取累计超过 10 次或连续 12 轮仍没写 spec 也会中止。
+- **run_cnc 失败是正常迭代，不是回去翻文档的信号**：工具返回开头的【关键报错】就是原因，直接据此用 write_spec 改 spec 后重跑 run_cnc。失败后**不要**再 read_skill_file 重读已看过的文档/示例（会只回「已读过」并直接给回上次报错）。常见报错对应：`offset_via='macro'`/`coord` 冲突→改 `coord="G55"` 或 `offset_via="g52"`；`spec 自检不通过`→按 `-` 列出的字段改；**STEP 体积偏差**→ spec 的孔/槽/倒角/外形和客户 3D 不一致：偏小说明漏孔/孔径或孔深偏小（Hole 只能表示贯穿圆孔，盲孔/沉孔/沉头倒角要用 pockets/slots，图纸上的不通孔不能当通孔写），偏大说明多写孔或外形少减；`NC 检查`/`人工工步`→按列出条目改字段/参数；缺刀具→换 spec 支持的规格或用 table 模式。
 - **判断适用性优先于找样例**：cnc_skill 只适用于**机加工板类件**（铣/钻/攻/镗的矩形板件，或表驱动复合件）。若图纸/文字出现「钣金、折弯、满焊、焊接、焊后酸洗、喷塑、铸造、注塑、橡胶/硅胶件」等非机加工特征，或 STEP 与图纸明显对不上，**立即调用 fail 说明原因**，不要翻示例 spec。
 - 若图纸是曲面/五轴/明显超出 cnc_skill 能力，或 PDF 文字层缺失/无法读清关键尺寸且无法可靠编程，调用 fail 说明原因，不要硬套模板编数据。
 - 程序与加工单给车间前必须经编程员复核；finish 的 summary 要用中文说清产出了哪些程序、哪些工步人工、需确认项。
@@ -366,6 +398,7 @@ class ProgramAgent:
         self.tool_calls_seen: dict[str, int] = {}
         self.last_tool_sig = ""
         self.consecutive_same = 0
+        self.last_cnc_error = ""
         self.read_skill_calls = 0
         self.blocked_read_streak = 0
         self.wrote_spec = False
@@ -632,12 +665,20 @@ class ProgramAgent:
             str(spec_path), str(self.out_dir), "--ref", str(self.step_path),
         ]
         code, output = _run_cmd(cmd, self.workdir, _clean_env(self.workdir), RUN_TIMEOUT)
-        tail = output[-6000:] if len(output) > 6000 else output
+        tail = output[-5000:] if len(output) > 5000 else output
         files = sorted(p.name for p in self.out_dir.iterdir() if p.is_file()) if self.out_dir.exists() else []
-        head = f"退出码 {code}"
         if code == 0:
-            head += "（全部通过）"
-        return f"{head}。\n{tail}\n输出目录文件：{', '.join(files) or '无'}"
+            self.last_cnc_error = ""
+            return (
+                f"退出码 0（全部通过）。\n{tail}\n输出目录文件：{', '.join(files) or '无'}"
+            )
+        summary = _summarize_cnc_output(output)
+        self.last_cnc_error = summary[:400]
+        return (
+            f"退出码 {code}（失败，未通过校验）。\n【关键报错】\n{summary}\n\n"
+            f"{_CNC_FIX_HINT}\n\n【完整输出尾部（用于核对细节）】\n{tail}\n"
+            f"输出目录文件：{', '.join(files) or '无'}"
+        )
 
     def _set_step_once(self, text: str) -> None:
         self._set_step(text)
@@ -889,6 +930,11 @@ class ProgramAgent:
                                         "AI 连续重复读取已提供过/无需读取的内容，判定陷入循环，已中止"
                                     )
                                 result = hint or self._tool_read_skill_file(args)
+                                if self.last_cnc_error and "上次 run_cnc" not in result:
+                                    result += (
+                                        "\n【上次 run_cnc 失败原因】" + self.last_cnc_error
+                                        + "\n请据此修改 spec 后重跑 run_cnc，不要重读文档/示例。"
+                                    )
                             elif seen >= 2:
                                 self.blocked_read_streak += 1
                                 if self.blocked_read_streak >= MAX_BLOCKED_READ_STREAK:
@@ -906,6 +952,11 @@ class ProgramAgent:
                                     "请勿再重复调用；直接进入下一步：write_spec 写 spec，或 run_cnc 跑程序，"
                                     "或 write_job_sheet / finish / fail；若图纸不适用请立即 fail。"
                                 )
+                                if self.last_cnc_error:
+                                    result += (
+                                        "\n【上次 run_cnc 失败原因】" + self.last_cnc_error
+                                        + "\n请据此修改 spec 后重跑 run_cnc，不要重读文档/示例。"
+                                    )
                             else:
                                 self.blocked_read_streak = 0
                                 if name == "read_skill_file":
