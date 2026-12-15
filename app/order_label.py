@@ -99,6 +99,17 @@ def _font(size: int) -> ImageFont.FreeTypeFont:
     return _font_cache[size]
 
 
+def _one_line(value) -> str:
+    """把合同/Excel 单元格带进来的换行、制表符压成单个空格。
+
+    PIL 的 draw.textlength 遇到 "\\n" 会抛
+    "can't measure length of multiline text"，而标签是逐行排版，多行文本既量不了
+    也不该画。合同导入（PDF/Excel 单元格内换行）出现过
+    product="Tape Mounter\\nTable"，导致这张单的订单码直接 500。
+    """
+    return "" if value is None else " ".join(str(value).split())
+
+
 @dataclass
 class LabelData:
     order_no: str
@@ -110,14 +121,21 @@ class LabelData:
     seq: str        # 合同明细序号，右上角大字
     deadline: str   # 交期，右下角大字，如「9月22日」
 
+    def __post_init__(self):
+        # 在数据源头收口：所有构造点（web 预览、批量出图、图纸叠加标签）共用，
+        # 免得每个调用方都要记得洗一遍。
+        for field in ("order_no", "project_no", "model", "material_no",
+                      "product", "seq", "deadline"):
+            setattr(self, field, _one_line(getattr(self, field)))
+
 
 def order_qr_content(order) -> str:
     """订单二维码内容。web 端 /orders/{id}/qrcode 与标签共用这一份，避免两处漂移。"""
     import json
     return json.dumps({
         "workOrderNo": order.id,
-        "orderNo": order.order_no,
-        "projectNo": order.project_no,
+        "orderNo": _one_line(order.order_no),
+        "projectNo": _one_line(order.project_no),
     }, ensure_ascii=False)
 
 

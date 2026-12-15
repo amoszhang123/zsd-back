@@ -95,13 +95,18 @@ def _strip_colon(text: str) -> str:
 
 
 def _cell(cell) -> str:
+    """单元格取文本：去首尾空白，并把单元格内的人工换行/制表符压成空格。
+
+    Excel 单元格里手动换行的品名（"Tape Mounter\\nTable"）原样入库后，
+    订单码标签渲染时 PIL 量不了多行文本会直接 500（见 order_label._one_line）。
+    合同导入是这些字段的源头，在这里收口比在下游各模块分别兜底更稳；
+    PDF 表格单元格同样经过这里。
+    """
     if cell is None:
         return ""
-    if isinstance(cell, str):
-        return cell.strip()
     if isinstance(cell, float) and cell.is_integer():
         return str(int(cell))
-    return str(cell).strip()
+    return " ".join(str(cell).split())
 
 
 def _num(cell):
