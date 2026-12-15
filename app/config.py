@@ -70,6 +70,10 @@ class Settings(BaseSettings):
 
     # 生成/打印图纸 PDF 时要抹掉的图面公司信息不在这里配置：
     # 直接取合同甲方 contracts.party_a（见 drawing_pdf.company_keywords）。
+    # 下面这个字段只为兼容旧版 .env 保留，代码不再读取：BaseSettings 默认禁止
+    # env_file 里出现未声明的键，服务器 .env 若还留着 DRAWING_HIDE_TEXTS 会直接
+    # 启动失败。以后可安全删除（同时删掉 .env 里那一行）。
+    drawing_hide_texts: str = ""
 
     # ---- 合同资料（图纸压缩包）的云端长期档案 ----
     # 与数据库备份用的 ossutil 是两回事：那边是运维脚本、只给 PutObject；
