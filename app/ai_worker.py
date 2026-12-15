@@ -191,9 +191,10 @@ def main() -> None:
         return
 
     log.info(
-        "ai_worker 启动: poll=%.1fs ai_enabled=%s quote_enabled=%s program_enabled=%s model=%s",
+        "ai_worker 启动: poll=%.1fs ai_enabled=%s quote_enabled=%s program_enabled=%s program_auto=%s model=%s",
         poll, settings.ai_enabled, settings.ai_quote_enabled,
-        settings.ai_program_enabled, settings.llm_model or "deepseek-chat",
+        settings.ai_program_enabled, settings.ai_program_auto_enabled,
+        settings.llm_model or "deepseek-chat",
     )
     last_auto_check = 0.0
     while True:

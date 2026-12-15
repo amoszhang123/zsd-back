@@ -56,6 +56,10 @@ class Settings(BaseSettings):
     # 分项开关：总开关打开后才看这两个
     ai_quote_enabled: bool = True
     ai_program_enabled: bool = False
+    # 谷时空闲时段自动批量入队（图纸出程序）：独立开关，默认关。
+    # 先手动点几张验证 AI 产物，确认后再改 true 放开；否则一开 AI_PROGRAM_ENABLED
+    # 当晚就会把空闲批次的 20 张一起排上。
+    ai_program_auto_enabled: bool = False
     # 每日 token 上限（0 = 不限，只记账；先观察几天再定）
     ai_daily_token_limit: int = 0
     # 中国法定节假日（YYYY-MM-DD，逗号分隔），用于判断峰谷时段。

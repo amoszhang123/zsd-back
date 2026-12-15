@@ -927,6 +927,9 @@ def enqueue_scheduled_program_jobs(db: Session) -> int:
 
     if not settings.ai_enabled or not settings.ai_program_enabled:
         return 0
+    if not settings.ai_program_auto_enabled:
+        # 定时批量默认关：先手动点几张验证 AI 产物，确认后再显式打开
+        return 0
     if not ai_client.configured():
         return 0
     if is_peak():
