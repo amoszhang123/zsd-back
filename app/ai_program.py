@@ -56,6 +56,10 @@ _UNSUPPORTED_HINTS = (
     "钣金", "折弯", "满焊", "焊接", "焊后", "喷塑", "喷涂", "电泳",
     "铸造", "压铸", "注塑", "橡胶", "硅胶", "非金属",
 )
+# 这两份直接预附在首条消息里，模型不需要（也不该）再调 read_skill_file 去读
+_PREFILLED_SKILL_FILES = {"references/spec-reference.md", "scripts/specs/_template.py"}
+MAX_SKILL_READS = 8
+MAX_BLOCKED_READ_STREAK = 4
 
 _SPEC_NAME_RE = re.compile(r"^[A-Za-z0-9_]+\.py$")
 
@@ -226,8 +230,9 @@ _AGENT_RULES = """你是工厂 ERP 后端的 CNC 编程 Agent。任务：根据�
 6. 最后调用 finish(summary) 结束。最多 30 轮工具调用、15 分钟；尽量在 10~15 轮内完成。
 
 重要：
-- **不要反复读同一个文件**：每个 read_skill_file / read_pdf_page / list_outputs / read_output 的「文件名/页码」只读一次；读完模板与最相近的一个样例就立即 write_spec → run_cnc。重复调用同一工具/参数会收到「已读过」提示并省掉内容，第 3 次直接判定死循环中止任务；read_skill_file 总计超过 8 次也会中止。
-- **判断适用性优先于找样例**：cnc_skill 只适用于**机加工板类件**（铣/钻/攻/镗的矩形板件，或表驱动复合件）。若图纸/文字出现「钣金、折弯、满焊、焊接、焊后酸洗、喷塑、铸造、注塑、橡胶/硅胶件」等非机加工特征，或 STEP 与图纸明显对不上，**立即调用 fail 说明原因**，不要反复翻示例 spec（最多看 3 个最接近的样例）。
+- **字段参考与模板已预附在首条用户消息里**（`references/spec-reference.md` 与 `scripts/specs/_template.py`），**不要**再调 read_skill_file 读这两份；已附过的 PDF 页也不要读第二遍。
+- **用最少步骤开工**：读完订单/图纸文字后，最多再 read_skill_file 看 1 个最相近的样例 spec 就立即 write_spec → run_cnc；重复调用同一工具/参数第 2 次只回提示、第 3 次直接判定死循环中止；read_skill_file 累计超过 8 次也会中止。
+- **判断适用性优先于找样例**：cnc_skill 只适用于**机加工板类件**（铣/钻/攻/镗的矩形板件，或表驱动复合件）。若图纸/文字出现「钣金、折弯、满焊、焊接、焊后酸洗、喷塑、铸造、注塑、橡胶/硅胶件」等非机加工特征，或 STEP 与图纸明显对不上，**立即调用 fail 说明原因**，不要翻示例 spec。
 - 若图纸是曲面/五轴/明显超出 cnc_skill 能力，或 PDF 文字层缺失/无法读清关键尺寸且无法可靠编程，调用 fail 说明原因，不要硬套模板编数据。
 - 程序与加工单给车间前必须经编程员复核；finish 的 summary 要用中文说清产出了哪些程序、哪些工步人工、需确认项。
 """
@@ -357,6 +362,8 @@ class ProgramAgent:
         self.messages: list[dict] = []
         self.tool_calls_seen: dict[str, int] = {}
         self.read_skill_calls = 0
+        self.blocked_read_streak = 0
+        self.included_pdf_pages: set[tuple[str, int]] = set()
         self.start = time.time()
 
     # ------------------------------------------------------------ 准备输入
@@ -475,6 +482,7 @@ class ProgramAgent:
                     truncated = True
                     break
                 blocks.append(block)
+                self.included_pdf_pages.add((name, int(pg["page"])))
                 budget -= len(block)
             if truncated:
                 break
@@ -489,16 +497,54 @@ class ProgramAgent:
         all_text = "\n".join(blocks)
         hits = [k for k in _UNSUPPORTED_HINTS if k in all_text]
         if hits:
-            parts.append(
-                "【图纸类型提示】PDF 文字里检测到「" + "、".join(hits) + "」等字样。"
-                "cnc_skill 只适用于机加工板类件（铣/钻/攻/镗）；若它实际是钣金折弯/焊接/铸造/注塑/橡胶类零件，"
-                "请**立即调用 fail 说明原因**，不要继续读示例或硬写 spec。"
+            # 放在消息最前面：模型对长上下文的开头更敏感
+            parts.insert(
+                0,
+                "【重要-图纸类型提示】检测到 PDF 文字含「" + "、".join(hits) + "」等字样。"
+                "cnc_skill 只适用于机加工板类件（铣/钻/攻/镗的矩形板件/表驱动复合件）；"
+                "若本件实际是钣金折弯/焊接/铸造/注塑/橡胶等非机加工件，请**第一轮就调用 fail 说明原因**，不要读任何示例 spec。",
             )
+        # 把字段参考与模板直接预附，省掉模型反复 read_skill_file 摸文档的轮次
+        for label, rel, cap in (
+            ("spec 字段参考（已附，无需 read_skill_file）", "references/spec-reference.md", 14000),
+            ("新件模板（已附，无需 read_skill_file）", "scripts/specs/_template.py", 12000),
+        ):
+            try:
+                text = (CNC_DIR / rel).read_text(encoding="utf-8")
+                if len(text) > cap:
+                    text = text[:cap] + f"\n…（截断，共 {len(text)} 字符）"
+                parts.append(f"【{label}】\n{text}")
+            except OSError:
+                pass
         parts.append(
-            "先 read_skill_file 读 references/spec-reference.md 与 scripts/specs/_template.py，"
-            "最多再看 1~2 个最相近的样例 spec；确认结构适用后立刻 write_spec。"
+            "字段参考与模板已在上方给出：**不要再调用 read_skill_file 读 references/spec-reference.md "
+            "或 scripts/specs/_template.py**，已附过的 PDF 页也不要重读。最多再 read_skill_file 看 1 个最相近的"
+            "样例 spec（普通板 scripts/specs/c06.py、带外形/侧孔 c05014.py、复合件 0e26604217.py），"
+            "然后**立刻 write_spec → run_cnc**；3 轮内没开始写 spec 会按过度探索处理。"
         )
         return "\n\n".join(parts)
+
+    def _prefilled_hint(self, name: str, args: dict) -> str:
+        """已预附/已给过的内容：不再重复返回，提示模型直接进入下一步。"""
+        if name == "read_skill_file":
+            rel = os.path.normpath(str(args.get("path") or "").strip().lstrip("/"))
+            if rel in _PREFILLED_SKILL_FILES:
+                return (
+                    "提示：references/spec-reference.md 与 scripts/specs/_template.py 已完整附在首条消息里，"
+                    "无需再读；请直接使用已有内容 write_spec，最多再看 1 个相近样例，不适用就 fail。"
+                )
+        elif name == "read_pdf_page":
+            try:
+                fname = str(args.get("file") or "")
+                page_no = int(args.get("page"))
+            except (TypeError, ValueError):
+                return ""
+            if (fname, page_no) in self.included_pdf_pages:
+                return (
+                    f"提示：{fname} 第 {page_no} 页的文字已完整附在首条消息中，无需重复读取；"
+                    "请直接基于已有文字写 spec，若图纸不适用请 fail。"
+                )
+        return ""
 
     # ------------------------------------------------------------ 工具实现
     def _tool_read_skill_file(self, args: dict) -> str:
@@ -799,19 +845,20 @@ class ProgramAgent:
                         if name in (
                             "read_skill_file", "read_pdf_page", "list_outputs", "read_output"
                         ):
-                            if name == "read_skill_file":
-                                self.read_skill_calls += 1
-                                if self.read_skill_calls > 8:
+                            hint = self._prefilled_hint(name, args)
+                            if hint:
+                                self.blocked_read_streak += 1
+                                if self.blocked_read_streak >= MAX_BLOCKED_READ_STREAK:
                                     raise self._error(
-                                        "AI 读取文档/示例超过 8 次仍未开始写 spec，"
-                                        "可能该图纸不属于 cnc_skill 适用的板类机加工件"
-                                        "（钣金/焊接/铸造等），已中止"
+                                        "AI 连续重复读取已提供过的内容，判定陷入循环，已中止"
                                     )
-                            if seen >= 3:
-                                raise self._error(
-                                    f"AI 重复调用同一工具 3 次（{name}），判定陷入循环，已中止"
-                                )
-                            if seen >= 2:
+                                result = hint
+                            elif seen >= 2:
+                                self.blocked_read_streak += 1
+                                if seen >= 3:
+                                    raise self._error(
+                                        f"AI 重复调用同一工具 {seen} 次（{name}），判定陷入循环，已中止"
+                                    )
                                 # 不重复灌内容（省 token），同时给模型一个明确出口
                                 result = (
                                     "提示：这次调用的工具与参数和前面完全相同，结果已在上文给出，"
@@ -820,8 +867,17 @@ class ProgramAgent:
                                     "若图纸不适用请立即 fail。"
                                 )
                             else:
+                                self.blocked_read_streak = 0
+                                if name == "read_skill_file":
+                                    self.read_skill_calls += 1
+                                    if self.read_skill_calls > MAX_SKILL_READS:
+                                        raise self._error(
+                                            f"AI 读取文档/示例超过 {MAX_SKILL_READS} 次仍未开始写 spec，"
+                                            "判定过度探索或图纸不属于 cnc_skill 适用件，已中止"
+                                        )
                                 result = self._dispatch(name, args)
                         else:
+                            self.blocked_read_streak = 0
                             if name in ("write_spec", "run_cnc", "write_job_sheet") and seen >= 3:
                                 raise self._error(
                                     f"AI 重复调用 {name} 3 次且参数完全相同，判定陷入循环，已中止"
