@@ -1,3 +1,5 @@
+from datetime import date
+
 from pydantic import BaseModel, Field
 
 
@@ -49,3 +51,37 @@ class DrawingOut(BaseModel):
     oss_key: str = ""
 
     model_config = {"from_attributes": True}
+
+
+class ProgramTaskOut(BaseModel):
+    """编程页的一条「程序任务」。
+
+    口径：合同上传过资料（drawing_files 有记录），且这张工单**同时**匹配到了
+    PDF 图纸和 STEP/3D 源文件。没有编程资料的单不进这个列表 —— 编程人员
+    打开就要能直接拿到图纸和 3D 模型，不用自己再去接单管理里翻。
+    """
+
+    id: str
+    order_no: str = ""
+    project_no: str = ""
+    material_no: str = ""
+    contract_id: str = ""
+    contract_seq: str = ""
+    contract_status: str = ""
+    product: str = ""
+    model: str = ""
+    customer: str = ""
+    quantity: int = 0
+    priority: str = ""
+    current_step: int = 0
+    status: str = ""
+    machining_minutes: float | None = None
+    estimated_hours: float = 0
+    create_date: date | None = None
+    deadline: date | None = None
+    # 资料情况：数量用于列表上的角标，文件名用于 hover 时看清具体是哪几份
+    drawing_count: int = 0
+    pdf_count: int = 0
+    step_count: int = 0
+    pdf_files: list[str] = []
+    step_files: list[str] = []

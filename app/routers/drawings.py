@@ -13,26 +13,35 @@ import logging
 import shutil
 import time
 import uuid
+from collections import defaultdict
 from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func
 
 from app import audit, drawing_match, drawing_storage
 from app.database import SessionLocal, get_db, scoped
 from app.drawing_pdf import build_order_pdf, merge_pdfs
 from app.models.contract import Contract, ContractItem
-from app.models.drawing import DrawingFile
+from app.models.drawing import KIND_3D, KIND_PDF, MATCH_NONE, DrawingFile
 from app.models.order import Order
-from app.routers.orders import _label_seq_map
+from app.models.production import in_production_order_ids
+from app.models.shipment import overridden_order_ids, shipped_qty_map
+from app.routers.orders import (
+    _contract_map,
+    _label_seq_map,
+    _quality_results_map,
+    _to_response,
+)
 from app.schemas.drawing import (
     DrawingBatchPdfIn,
     DrawingConfirmIn,
     DrawingConfirmOut,
     DrawingOut,
+    ProgramTaskOut,
 )
 
 log = logging.getLogger(__name__)
@@ -416,6 +425,94 @@ def list_order_drawings(order_id: str, db: Session = Depends(get_db)):
         .all()
     )
     return [_out(r) for r in rows]
+
+
+@router.get("/program-tasks", response_model=list[ProgramTaskOut])
+def program_tasks(db: Session = Depends(get_db)):
+    """编程页的程序任务：上传过资料的合同里，同时匹配到 PDF 与 STEP 的工单。
+
+    口径（与「图纸」下载/打印保持同源，都是 drawing_files）：
+      * 「上传了资料」= 该合同在 drawing_files 里有记录（结案清本地但记录与 OSS 保留）；
+      * 「匹配」= order_id 非空且 match_by 不是 none（自动匹配或人工改绑都算）；
+      * 同一工单下必须**同时**有 kind=pdf 的图纸和 kind=3d 的 STEP 族源文件。
+        drawing_storage 把 .step/.stp/.igs/.x_t 等都归到 3d，现场给的不全是 .step，
+        所以按 kind 判定、文件名照实返回，编程人员自己能核对具体是哪几份。
+    """
+    rows = (
+        db.query(DrawingFile)
+        .filter(
+            scoped(db, DrawingFile),
+            DrawingFile.order_id.isnot(None),
+            DrawingFile.order_id != "",
+            # 补列/早期数据可能留空串，和 none 一样都算「没匹配上」
+            DrawingFile.match_by.notin_([MATCH_NONE, ""]),
+        )
+        .order_by(DrawingFile.contract_id, DrawingFile.order_id, DrawingFile.id)
+        .all()
+    )
+    # 一个工单一个桶，桶里按类型分文件名；合同号取该工单第一条资料的（正常都相同）
+    files: dict[str, dict] = defaultdict(
+        lambda: {"pdf": [], "3d": [], "all": 0, "contract": ""}
+    )
+    for r in rows:
+        if not r.order_id:
+            continue
+        bucket = files[r.order_id]
+        bucket["all"] += 1
+        if not bucket["contract"]:
+            bucket["contract"] = r.contract_id
+        if r.kind == KIND_PDF:
+            bucket["pdf"].append(r.original_name)
+        elif r.kind == KIND_3D:
+            bucket["3d"].append(r.original_name)
+
+    eligible = {
+        oid: b for oid, b in files.items() if b["pdf"] and b["3d"]
+    }
+    if not eligible:
+        return []
+    ids = list(eligible)
+    orders = (
+        db.query(Order)
+        .options(
+            joinedload(Order.steps),
+            joinedload(Order.materials),
+            joinedload(Order.quality_results),
+        )
+        .filter(scoped(db, Order), Order.id.in_(ids))
+        .all()
+    )
+    # 与 /api/orders 用同一组装函数，状态/合同/序号/质检口径不会漂
+    contracts = _contract_map(db, ids)
+    qualities = _quality_results_map(db, ids)
+    producing = in_production_order_ids(db, ids)
+    shipped = shipped_qty_map(db, ids)
+    overridden = overridden_order_ids(db, ids)
+    seqs = _label_seq_map(db, ids)
+
+    out = []
+    for o in orders:
+        b = eligible[o.id]
+        cid, cstatus = contracts.get(o.id, (b["contract"], ""))
+        data = _to_response(
+            o, cid, cstatus, qualities.get(o.id, []), producing, shipped,
+            o.id in overridden,
+            contract_seq=seqs.get(o.id, ""),
+            drawing_count=b["all"],
+            drawing_pdf_count=len(b["pdf"]),
+        )
+        data["pdf_count"] = len(b["pdf"])
+        data["step_count"] = len(b["3d"])
+        data["pdf_files"] = b["pdf"]
+        data["step_files"] = b["3d"]
+        out.append(data)
+
+    def _seq_key(d):
+        s = str(d.get("contract_seq") or "")
+        return int(s) if s.isdigit() else 999999
+
+    out.sort(key=lambda d: (d["contract_id"], _seq_key(d), d["id"]))
+    return out
 
 
 def _resolve_drawing(row: dict) -> Path | None:
