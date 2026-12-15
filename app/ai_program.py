@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import os
@@ -91,6 +92,66 @@ _UNSUPPORTED_HINTS = (
 _PREFILLED_SKILL_FILES = {"references/spec-reference.md", "scripts/specs/_template.py"}
 MAX_SKILL_READS = 10
 MAX_BLOCKED_READ_STREAK = 4
+MAX_RUN_CNC_FAILURES = 6
+
+_DEFAULT_CAP = (
+    "钻头只支持 Φ2.5/3.3/3.4/4.2/5.0/5.5/6.8/14.5/34.5；丝锥只支持 M4/M5/M8（人工攻丝代号 tap_m4/tap_m5/tap_m8）；"
+    "平底铣刀只支持 Φ3/4/6/8/10；铰刀只支持 Φ15/35。"
+)
+
+
+def _tool_capabilities() -> str:
+    """从 cnc_skill/scripts/tools.py 解析刀库硬能力，附进给模型的提示里（防它硬套不支持的孔）。"""
+    try:
+        tree = ast.parse((SCRIPTS / "tools.py").read_text(encoding="utf-8"))
+        vals: dict = {}
+        for node in tree.body:
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and getattr(node.targets[0], "id", "") in ("DRILL", "TAP", "FLAT", "REAMER")
+            ):
+                vals[node.targets[0].id] = ast.literal_eval(node.value)
+        drills = vals.get("DRILL") or {}
+        taps = vals.get("TAP") or {}
+        flats = vals.get("FLAT") or {}
+        reamers = vals.get("REAMER") or {}
+        if not drills or not taps:
+            return _DEFAULT_CAP
+        tap_codes = "/".join("tap_m%g" % k for k in sorted(taps))
+        return (
+            "钻头只支持 " + "、".join("Φ%g" % k for k in sorted(drills))
+            + "；丝锥只支持 " + "、".join("M%g" % k for k in sorted(taps))
+            + f"（人工攻丝代号 {tap_codes}）"
+            + "；平底铣刀只支持 " + "、".join("Φ%g" % k for k in sorted(flats))
+            + "；铰刀只支持 " + "、".join("Φ%g" % k for k in sorted(reamers)) + "。"
+        )
+    except Exception:  # noqa: BLE001
+        return _DEFAULT_CAP
+
+
+def _hard_capability_error(summary: str) -> str:
+    """识别「刀库/工步表硬能力缺失」类错误：这类改 spec 写法也过不去，直接给出明确失败原因。"""
+    text = summary or ""
+    m = re.search(r"刀库无\s*(?:Φ)?\s*([0-9.]+)\s*([^\s，；']+)", text)
+    if m:
+        return (
+            f"图纸特征超出 cnc_skill 当前刀库能力：刀库无 Φ{m.group(1)} {m.group(2)}（当前{_tool_capabilities()}）。"
+            "无法自动出程序，需人工编程或扩展刀库；已中止，未产出半成品。"
+        )
+    m = re.search(r"刀库无\s*(M[0-9.]+)\s*丝锥", text)
+    if m:
+        return (
+            f"图纸螺纹规格 {m.group(1)} 超出 cnc_skill 当前丝锥/人工工步能力（当前{_tool_capabilities()}）。"
+            "已中止，未产出半成品。"
+        )
+    for num in re.findall(r"manual 里的「tap_m([0-9.]+)」不是有效工步代号", text):
+        if num not in ("4", "5", "8"):
+            return (
+                f"图纸螺纹规格 M{num} 需要攻丝，但当前 cnc_skill 刀库/人工工步只支持 M4/M5/M8（无 tap_m{num} 可用，{_tool_capabilities()}）。"
+                "已中止，未产出半成品。"
+            )
+    return ""
 PRE_SPEC_MAX_ROUNDS = 12
 NUDGE_AFTER_ROUNDS = 4
 
@@ -268,6 +329,7 @@ _AGENT_RULES = """你是工厂 ERP 后端的 CNC 编程 Agent。任务：根据�
 - **用最少步骤开工**：读完订单/图纸文字后，最多再 read_skill_file 看 1 个最相近的样例 spec，然后**必须立刻 write_spec 写一版初版**（写错 run_cnc 会报错，靠它迭代，不要靠继续翻文档）。`scripts/xlsx/*.py` 不用读（加工单由后端自动生成）。重复调用同一工具/参数第 2 次只回提示、连续第 3 次判定死循环中止；read_skill_file 实际读取累计超过 10 次或连续 12 轮仍没写 spec 也会中止。
 - **run_cnc 失败是正常迭代，不是回去翻文档的信号**：工具返回开头的【关键报错】就是原因，直接据此用 write_spec 改 spec 后重跑 run_cnc。失败后**不要**再 read_skill_file 重读已看过的文档/示例（会只回「已读过」并直接给回上次报错）。常见报错对应：`offset_via='macro'`/`coord` 冲突→改 `coord="G55"` 或 `offset_via="g52"`；`spec 自检不通过`→按 `-` 列出的字段改；**STEP 体积偏差**→ spec 的孔/槽/倒角/外形和客户 3D 不一致：偏小说明漏孔/孔径或孔深偏小（Hole 只能表示贯穿圆孔，盲孔/沉孔/沉头倒角要用 pockets/slots，图纸上的不通孔不能当通孔写），偏大说明多写孔或外形少减；`NC 检查`/`人工工步`→按列出条目改字段/参数；缺刀具→换 spec 支持的规格或用 table 模式。
 - **判断适用性优先于找样例**：cnc_skill 只适用于**机加工板类件**（铣/钻/攻/镗的矩形板件，或表驱动复合件）。若图纸/文字出现「钣金、折弯、满焊、焊接、焊后酸洗、喷塑、铸造、注塑、橡胶/硅胶件」等非机加工特征，或 STEP 与图纸明显对不上，**立即调用 fail 说明原因**，不要翻示例 spec。
+- **先核对刀库/工步硬能力**（首条消息里有【刀库/工步硬能力】，来自 tools.py）：`Hole` 只能是顶面贯穿圆孔且直径必须在钻头表里（用底孔/孔径，不是螺纹规格）；攻丝只支持 M4/M5/M8（人工代号 tap_m4/tap_m5/tap_m8）；盲孔/沉孔用 `Pocket` 时铣刀直径=孔径且必须在平底刀表里。图纸若含表外特征（例如 **M3/M6 螺纹、Φ246 这类大通孔、表外直径的盲孔/沉孔**），不要写 spec 硬凑、也不要改写法绕，**读完图纸第一轮就 fail**，原因写「超出 cnc_skill 当前刀库/工步能力：<具体特征>」。run_cnc 返回的报错含「刀库无 Φ… 钻头」或「tap_m3/tap_m6 不是有效工步代号」时，工具会直接判定超出能力并中止，不再重试。
 - 若图纸是曲面/五轴/明显超出 cnc_skill 能力，或 PDF 文字层缺失/无法读清关键尺寸且无法可靠编程，调用 fail 说明原因，不要硬套模板编数据。
 - 程序与加工单给车间前必须经编程员复核；finish 的 summary 要用中文说清产出了哪些程序、哪些工步人工、需确认项。
 """
@@ -399,6 +461,7 @@ class ProgramAgent:
         self.last_tool_sig = ""
         self.consecutive_same = 0
         self.last_cnc_error = ""
+        self.run_cnc_failures = 0
         self.read_skill_calls = 0
         self.blocked_read_streak = 0
         self.wrote_spec = False
@@ -508,6 +571,13 @@ class ProgramAgent:
             for name, pages in self.pdf_pages.items()
         ] + [{"file": self.step_name or "model1.step", "kind": "step"}]
         parts.append("【输入文件】" + json.dumps(files_meta, ensure_ascii=False))
+        parts.append(
+            "【刀库/工步硬能力（来自 tools.py，先核对）】" + _tool_capabilities()
+            + " Hole 只表示顶面贯穿圆孔（直径必须是钻头表里的底孔/孔径，不是螺纹规格）；"
+            "盲孔/沉孔用 Pocket 时铣刀直径=孔径且必须在平底刀表中。"
+            "若图纸含表外特征（如 M3/M6 螺纹、Φ246 这类大通孔、表外直径盲孔/沉孔），"
+            "不要写 spec 硬凑，读完图纸第一轮就调用 fail 说明「超出 cnc_skill 当前刀库/工步能力：…」。"
+        )
         parts.append("【STEP 几何摘要（chk_step.py 输出）】\n" + self.step_summary)
         blocks: list[str] = []
         budget = MAX_PDF_CHARS
@@ -669,11 +739,21 @@ class ProgramAgent:
         files = sorted(p.name for p in self.out_dir.iterdir() if p.is_file()) if self.out_dir.exists() else []
         if code == 0:
             self.last_cnc_error = ""
+            self.run_cnc_failures = 0
             return (
                 f"退出码 0（全部通过）。\n{tail}\n输出目录文件：{', '.join(files) or '无'}"
             )
         summary = _summarize_cnc_output(output)
         self.last_cnc_error = summary[:400]
+        self.run_cnc_failures += 1
+        hard = _hard_capability_error(summary)
+        if hard:
+            raise self._error(hard)
+        if self.run_cnc_failures >= MAX_RUN_CNC_FAILURES:
+            raise self._error(
+                f"AI 连续 {MAX_RUN_CNC_FAILURES} 次 run_cnc 未通过校验（最后报错：{summary[:240]}），"
+                "判定超出 cnc_skill 能力或图纸信息不足，已中止，未产出半成品"
+            )
         return (
             f"退出码 {code}（失败，未通过校验）。\n【关键报错】\n{summary}\n\n"
             f"{_CNC_FIX_HINT}\n\n【完整输出尾部（用于核对细节）】\n{tail}\n"
