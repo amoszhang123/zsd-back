@@ -7,8 +7,8 @@
   - 标签绝不能盖住原图纸内容：用 pdfplumber 量出该页所有字符/线条/矩形/
     曲线的包围盒，优先找右上角、左上、右下的空白区放标签；实在没有足够
     空白就缩放（二维码保持可扫），再不行就扩展页面画布，在新增白边上放。
-  - 图面上带公司信息（标题栏的供应商/客户公司名）时用白框遮掉，关键词
-    由 DRAWING_HIDE_TEXTS 配置，按文字层坐标精确定位，不盖住表格线。
+  - 图面上带公司信息（标题栏的供应商/客户公司名）时用白框遮掉，公司名取自
+    合同甲方（contracts.party_a），按文字层坐标精确定位，不盖住表格线。
 
 坐标约定：pdfplumber 用「左上原点」(top/bottom)，reportlab overlay 用「左下
 原点」(y 向上)。_content_boxes 统一换算到左下原点，overlay 直接在左下原点画。
@@ -30,7 +30,6 @@ from pypdf import PdfReader, PdfWriter
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
-from app.config import settings
 from app.order_label import LabelData, order_qr_image, render_label
 
 log = logging.getLogger(__name__)
@@ -48,15 +47,39 @@ _GRID = 8.0                # 兜底扫描的网格步长(pt)
 _REDACT_PAD = 1.0          # 白框比文字外接矩形外扩多少(pt)，只盖字不盖表格线
 
 
-def _hide_keywords() -> tuple[str, ...]:
-    """要抹掉的 company 信息关键词。空 = 关闭遮盖。"""
-    raw = getattr(settings, "drawing_hide_texts", "") or ""
-    return tuple(k.strip() for k in raw.replace("，", ",").split(",") if k.strip())
+# 公司名的常见尾巴。标题栏常只写主体名（"苏州泰松智能科技"），
+# 所以除了合同里存的全称，再派生一个去后缀的短词一起匹配。
+_COMPANY_SUFFIXES = (
+    "股份有限公司", "有限责任公司", "集团有限公司", "有限公司",
+    "科技公司", "集团", "公司", "厂",
+)
 
 
-def _hide_cache_tag() -> str:
-    """把关键词塞进落点缓存 key：改配置后旧缓存自动失效，不会漏遮。"""
-    return hashlib.sha1("|".join(_hide_keywords()).encode("utf-8")).hexdigest()[:12]
+def company_keywords(*names: str) -> tuple[str, ...]:
+    """把合同信息里的公司名变成要抹掉的关键词（无需任何配置）。
+
+    返回 (去空白全称, 去后缀主体名)。主体名太短（<6 字）不派生，
+    避免 "XX公司" 这种短词在图面上到处误命中。
+    """
+    out: list[str] = []
+    for raw in names:
+        s = "".join((raw or "").split())   # 匹配时也会忽略行内空格，这里先统一
+        if len(s) < 4 or s in out:
+            continue
+        out.append(s)
+        stem = s
+        for suf in _COMPANY_SUFFIXES:
+            if stem.endswith(suf) and len(stem) > len(suf):
+                stem = stem[: -len(suf)]
+                break
+        if len(stem) >= 6 and stem not in out:
+            out.append(stem)
+    return tuple(out)
+
+
+def _hide_cache_tag(keywords: tuple[str, ...]) -> str:
+    """公司名塞进落点缓存 key：不同合同的图纸、合同改名后旧缓存自动失效。"""
+    return hashlib.sha1("|".join(keywords).encode("utf-8")).hexdigest()[:12]
 
 
 def _merge_rects(rects: list[tuple[float, float, float, float]]):
@@ -436,13 +459,13 @@ def merge_pdfs(parts: list[bytes]) -> bytes:
 # 这里把「这页标签放哪」按 (文件 mtime+size, 标签尺寸, 页码) 缓存到磁盘，
 # 命中就完全跳过解析，只剩 pypdf 合并（约 0.1s）。
 
-def _layout_cache_file(path, base_w: float) -> Path | None:
+def _layout_cache_file(path, base_w: float, keywords: tuple[str, ...]) -> Path | None:
     try:
         st = Path(path).stat()
     except OSError:
         return None
     raw = (f"{Path(path).resolve()}|{st.st_mtime_ns}|{st.st_size}|{base_w:.2f}"
-           f"|{_hide_cache_tag()}")
+           f"|{_hide_cache_tag(keywords)}")
     key = hashlib.sha1(raw.encode("utf-8")).hexdigest()
     folder = _cache_root() / "layout"
     folder.mkdir(parents=True, exist_ok=True)
@@ -454,8 +477,8 @@ def _cache_root() -> Path:
     return drawing_storage.ensure_root() / "_cache"
 
 
-def _load_layout_cache(path, base_w: float) -> dict[int, dict]:
-    f = _layout_cache_file(path, base_w)
+def _load_layout_cache(path, base_w: float, keywords: tuple[str, ...]) -> dict[int, dict]:
+    f = _layout_cache_file(path, base_w, keywords)
     if not f or not f.exists():
         return {}
     try:
@@ -465,8 +488,9 @@ def _load_layout_cache(path, base_w: float) -> dict[int, dict]:
         return {}
 
 
-def _save_layout_cache(path, base_w: float, decisions: dict[int, dict], total: int) -> None:
-    f = _layout_cache_file(path, base_w)
+def _save_layout_cache(path, base_w: float, decisions: dict[int, dict],
+                       total: int, keywords: tuple[str, ...]) -> None:
+    f = _layout_cache_file(path, base_w, keywords)
     if not f or len(decisions) < total:
         return
     try:
@@ -508,12 +532,12 @@ def _decide_from(pw: float, ph: float,
             "scale": spot[2], "extra": extra, "redact": redacts or []}
 
 
-def _decide_layout(page, base_w: float) -> dict:
+def _decide_layout(page, base_w: float, keywords: tuple[str, ...]) -> dict:
     """算出一页的标签落点与遮盖框。结果可缓存，所以只返回纯数据。"""
     return _decide_from(
         float(page.width), float(page.height),
         _content_boxes(page), _frame_region(page), base_w,
-        redacts=_redact_rects(page, _hide_keywords()),
+        redacts=_redact_rects(page, keywords),
     )
 
 
@@ -527,7 +551,8 @@ def _scale_base_w(label_scale: float) -> float:
 PREWARM_SCALES = (0.5, 0.7, 1.0)
 
 
-def prewarm_layout_cache(path, scales=PREWARM_SCALES, max_pages: int = 80) -> int:
+def prewarm_layout_cache(path, scales=PREWARM_SCALES, max_pages: int = 80,
+                         keywords: tuple[str, ...] = ()) -> int:
     """预热一张图纸的落点缓存，返回本次新算出的「页×档」数。
 
     放在上传确认后的后台任务里跑：用户传完资料，解析的活儿在后台付掉，
@@ -557,7 +582,7 @@ def prewarm_layout_cache(path, scales=PREWARM_SCALES, max_pages: int = 80) -> in
     pending: dict[float, dict[int, dict]] = {}
     for s in scales:
         base_w = _scale_base_w(s)
-        cached = _load_layout_cache(path, base_w)
+        cached = _load_layout_cache(path, base_w, keywords)
         if len(cached) < total:
             pending[base_w] = cached
     if not pending:
@@ -576,7 +601,7 @@ def prewarm_layout_cache(path, scales=PREWARM_SCALES, max_pages: int = 80) -> in
                 boxes = _content_boxes(page)
                 region = _frame_region(page)
                 grid = _page_grid(boxes, pw, ph)
-                redacts = _redact_rects(page, _hide_keywords())
+                redacts = _redact_rects(page, keywords)
                 for base_w in missing:
                     pending[base_w][idx] = _decide_from(pw, ph, boxes, region, base_w, grid,
                                                         redacts=redacts)
@@ -587,12 +612,13 @@ def prewarm_layout_cache(path, scales=PREWARM_SCALES, max_pages: int = 80) -> in
 
     for base_w, decisions in pending.items():
         if len(decisions) >= total:
-            _save_layout_cache(path, base_w, decisions, total)
+            _save_layout_cache(path, base_w, decisions, total, keywords)
     return computed
 
 
 def build_order_pdf(
-    order, seq: str, drawings: list[dict], resolver, label_scale: float = 0.7
+    order, seq: str, drawings: list[dict], resolver, label_scale: float = 0.7,
+    hide_texts: tuple[str, ...] = (),
 ) -> tuple[bytes, list[str]]:
     """返回 (PDF 字节, 警告列表)。
 
@@ -600,11 +626,13 @@ def build_order_pdf(
     label_scale：标签基准尺寸系数（1.0 = 80mm 宽，即热敏标签原尺寸）。
     图纸上默认 0.7（约 56mm），够看清又不占太多图面。
     resolver(drawing) -> Path | None：按记录取本地文件；本地已清时由调用方从 OSS 拉回。
+    hide_texts：合同里取到的公司名（甲方/客户），用来遮掉图面标题栏的公司信息。
     某个 PDF 读不出来不会让整批失败，警告带回前端说明原因。
     """
     warnings: list[str] = []
     writer = PdfWriter()
     label = _label_png(order, seq)  # 同一张标签，所有页复用
+    keywords = company_keywords(*hide_texts)
     # 用户可调的基准尺寸。夹在合理区间：太小二维码扫不出，太大必然压住图面
     base_w = _scale_base_w(label_scale)
 
@@ -635,7 +663,7 @@ def build_order_pdf(
             staged.seek(0)
 
             num_pages = len(tmp.pages)
-            decisions = _load_layout_cache(path, base_w)
+            decisions = _load_layout_cache(path, base_w, keywords)
             decisions = {i: d for i, d in decisions.items() if 0 <= i < num_pages}
             if len(decisions) < num_pages:
                 # 只有缓存没命中才解析；命中后连 pdfplumber 都不开
@@ -643,18 +671,19 @@ def build_order_pdf(
                     for idx, page in enumerate(pdf.pages):
                         if idx in decisions:
                             continue
-                        decisions[idx] = _decide_layout(page, base_w)
-                _save_layout_cache(path, base_w, decisions, num_pages)
+                        decisions[idx] = _decide_layout(page, base_w, keywords)
+                _save_layout_cache(path, base_w, decisions, num_pages, keywords)
 
-            keywords = _hide_keywords()
             if keywords:
                 hidden = sum(len(x.get("redact") or []) for x in decisions.values())
                 if hidden:
-                    log.info("图纸 %s 已遮盖公司信息 %d 处", name, hidden)
+                    log.info("图纸 %s 已按合同公司名 %s 遮盖 %d 处",
+                             name, "/".join(keywords), hidden)
                 else:
                     # CAD 把文字转成曲线/图片时 pdfplumber 取不到字符，只能提示，
                     # 不能按固定区域乱盖（各家标题栏位置不一样，会误伤图面）。
-                    log.info("图纸 %s 未命中文字层遮盖关键词（可能是矢量/图片图纸）", name)
+                    log.info("图纸 %s 未命中合同公司名 %s（可能是矢量/图片图纸）",
+                             name, "/".join(keywords))
 
             for idx in range(num_pages):
                 d = decisions[idx]

@@ -21,11 +21,18 @@ from sqlalchemy import create_engine, text  # noqa: E402
 
 from app import drawing_storage  # noqa: E402
 from app.config import settings  # noqa: E402
-from app.drawing_pdf import prewarm_layout_cache  # noqa: E402
+from app.drawing_pdf import company_keywords, prewarm_layout_cache  # noqa: E402
 
 # 生产走 settings；本地自测可用 DIAG_DB_URL 指向一个 sqlite
 engine = create_engine(os.environ.get("DIAG_DB_URL") or settings.database_url)
 with engine.connect() as conn:
+    # 遮盖的公司名与打印时同源：合同甲方，取不到就不遮盖（关键词为空）
+    party = conn.execute(
+        text("SELECT party_a FROM contracts WHERE id = :cid"), {"cid": CONTRACT}
+    ).first()
+    party_a = (party[0] if party else "") or ""
+    keywords = company_keywords(party_a)
+    print(f"合同甲方：{party_a or '（空）'}，遮盖关键词：{'/'.join(keywords) or '（不遮盖）'}")
     rows = [
         dict(r._mapping)
         for r in conn.execute(
@@ -72,7 +79,7 @@ for i, r in enumerate(pdfs, 1):
         missing.append(f"{r['order_id'] or '-'} {r['original_name']}")
         continue
     try:
-        n = prewarm_layout_cache(path)
+        n = prewarm_layout_cache(path, keywords=keywords)
     except Exception as exc:  # noqa: BLE001
         print(f"  [{i}/{len(pdfs)}] {r['original_name']} 预热失败：{exc}")
         continue

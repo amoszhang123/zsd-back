@@ -24,7 +24,7 @@ from sqlalchemy import func
 
 from app import audit, drawing_match, drawing_storage
 from app.database import SessionLocal, get_db, scoped
-from app.drawing_pdf import build_order_pdf, merge_pdfs
+from app.drawing_pdf import build_order_pdf, company_keywords, merge_pdfs
 from app.models.contract import Contract, ContractItem
 from app.models.drawing import KIND_3D, KIND_PDF, MATCH_NONE, DrawingFile
 from app.models.order import Order
@@ -361,14 +361,16 @@ def confirm_drawings(
     # 标签落点预热：放后台，响应先回。用户确认完就去干别的，
     # 等真点「打印图纸」时缓存已经就位；预热失败也不影响任何功能。
     if prewarm_paths:
-        background_tasks.add_task(_prewarm_drawings, prewarm_paths)
+        # 公司名按当前合同取（不用配置），预热和真正打印必须用同一套关键词，
+        # 否则预热出来的落点缓存里没有遮盖框，第一次打印会漏遮。
+        background_tasks.add_task(_prewarm_drawings, prewarm_paths, (contract.party_a,))
 
     return DrawingConfirmOut(
         created=created, skipped=skipped, replaced=replaced, warnings=warnings
     )
 
 
-def _prewarm_drawings(paths: list[str]) -> None:
+def _prewarm_drawings(paths: list[str], hide_texts: tuple[str, ...] = ()) -> None:
     """后台预热图纸标签落点缓存（小/中/大三档）。
 
     上传确认之后立刻跑，把「解析 PDF 找空白位置」这件慢活付掉。
@@ -384,12 +386,13 @@ def _prewarm_drawings(paths: list[str]) -> None:
     # 没预热的那部分第一次点打印时照常现场算，行为不变。
     limit = 200
     todo = paths[:limit]
+    keywords = company_keywords(*hide_texts)
     started = time.time()
     pages = 0
     ok = 0
     for path in todo:
         try:
-            n = prewarm_layout_cache(path)
+            n = prewarm_layout_cache(path, keywords=keywords)
             if n:
                 pages += n
                 ok += 1
@@ -540,6 +543,27 @@ def _resolve_drawing(row: dict) -> Path | None:
     return None
 
 
+def _company_names_for_order(db: Session, order: Order) -> tuple[str, ...]:
+    """抹图面公司信息的名字从合同来：甲方 party_a 为准，工单 customer 兜底。
+
+    工单的 customer 是接单时从合同带过来的客户名；合同后来改了甲方，
+    以合同为准但两个都遮，兼容历史工单与不同写法。都取不到就不遮盖。
+    """
+    row = (
+        db.query(Contract.party_a)
+        .join(ContractItem, ContractItem.contract_id == Contract.id)
+        .filter(
+            ContractItem.order_id == order.id,
+            scoped(db, Contract),
+            scoped(db, ContractItem),
+        )
+        .order_by(ContractItem.id)
+        .first()
+    )
+    names = (row[0] if row else "", getattr(order, "customer", "") or "")
+    return tuple(dict.fromkeys(x for x in names if x))
+
+
 def _build_order_pdf(db: Session, order: Order, label_scale: float):
     """一张工单 → 带标签的 PDF 字节 + 警告。单张下载与批量打印共用。"""
     drawings = (
@@ -556,7 +580,10 @@ def _build_order_pdf(db: Session, order: Order, label_scale: float):
          "source": "本地" if d.local_path else "云端"}
         for d in drawings
     ]
-    return build_order_pdf(order, seq, data, _resolve_drawing, label_scale=label_scale)
+    return build_order_pdf(
+        order, seq, data, _resolve_drawing, label_scale=label_scale,
+        hide_texts=_company_names_for_order(db, order),
+    )
 
 
 @router.post("/orders/pdf-batch")

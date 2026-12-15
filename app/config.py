@@ -68,10 +68,8 @@ class Settings(BaseSettings):
 
     ship_from_company: str = "苏州展晟达精密科技有限公司"
 
-    # 生成/打印图纸 PDF 时要在图面上抹掉的公司信息（逗号分隔，子串匹配）。
-    # 供应商/客户图纸的标题栏常带对方公司名，发到车间或外协时不该带出去。
-    # 留空则完全不遮盖；改这里不需要动代码，缓存会自动失效重算。
-    drawing_hide_texts: str = "苏州泰松智能科技有限公司"
+    # 生成/打印图纸 PDF 时要抹掉的图面公司信息不在这里配置：
+    # 直接取合同甲方 contracts.party_a（见 drawing_pdf.company_keywords）。
 
     # ---- 合同资料（图纸压缩包）的云端长期档案 ----
     # 与数据库备份用的 ossutil 是两回事：那边是运维脚本、只给 PutObject；
