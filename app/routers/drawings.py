@@ -120,10 +120,12 @@ def _write_status(upload_id: str, payload: dict) -> None:
 def _process_upload(contract_id: str, upload_id: str, total: int) -> None:
     """后台解包 + 匹配 + 原包云端备份。全程不碰请求连接，超时与它无关。"""
     box = drawing_storage.ensure_root() / drawing_storage.INBOX_DIR / upload_id
-    archive = box / "archive.zip"
+    archive = drawing_storage.find_archive(box)
     files_dir = box / "files"
     _write_status(upload_id, {"status": "processing", "step": "正在解包压缩包…"})
     try:
+        if archive is None:
+            raise HTTPException(400, "上传任务已过期，请重新上传压缩包")
         files_dir.mkdir(parents=True, exist_ok=True)
         files = drawing_storage.unpack_archive(archive, files_dir)
 
@@ -138,7 +140,9 @@ def _process_upload(contract_id: str, upload_id: str, total: int) -> None:
         matches = drawing_match.match_files(items, files, existing)
 
         _write_status(upload_id, {"status": "processing", "step": "正在备份原包到云端…"})
-        archive_key = drawing_storage.oss_key(contract_id, "", f"{upload_id}.zip", archive=True)
+        archive_key = drawing_storage.oss_key(
+            contract_id, "", f"{upload_id}{archive.suffix.lower()}", archive=True
+        )
         synced, msg = drawing_storage.put_object(archive, archive_key)
         if not synced:
             log.info("压缩包云端备份未成功（%s），本地仍可继续匹配", msg)
@@ -185,11 +189,11 @@ async def upload_drawings(
     """接收压缩包后立即返回；解包/匹配/云端备份在后台跑，前端轮询 status。"""
     _find_contract(db, contract_id)
     if not drawing_storage.archive_ext_ok(file.filename or ""):
-        raise HTTPException(400, "请上传 .zip 压缩包（暂不支持 rar / 7z）")
+        raise HTTPException(400, "请上传 .zip 或 .7z 压缩包（暂不支持 rar）")
 
     upload_id = str(uuid.uuid4())
     box = drawing_storage.inbox_dir(upload_id)
-    archive = box / "archive.zip"
+    archive = box / drawing_storage.archive_name(file.filename or "")
     total = 0
     with open(archive, "wb") as dst:
         while chunk := await file.read(1024 * 1024):
@@ -220,7 +224,7 @@ def upload_status(contract_id: str, upload_id: str):
     status_file = box / _STATUS_FILE
     if not status_file.exists():
         # 刚落盘、后台还没写第一条状态时按 processing 处理，别让前端误判失败
-        if (box / "archive.zip").exists():
+        if drawing_storage.find_archive(box) is not None:
             return {"status": "processing", "step": "排队处理中…"}
         raise HTTPException(404, "上传任务不存在或已过期，请重新上传")
     try:

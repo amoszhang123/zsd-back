@@ -28,4 +28,7 @@ reportlab>=4.2
 pypdf>=5.0
 # 图纸压缩包的云端长期档案（与 db_backup.sh 用的 ossutil CLI 是两套东西）
 oss2>=2.19
+# 合同资料除 .zip 外还支持 .7z。py7zr 是纯 Python + C 扩展实现，
+# 不用在 slim 镜像里 apt 装 7z/7za；Dockerfile 里已有 gcc 供 C 扩展编译。
+py7zr>=1.0
 gunicorn>=23.0.0

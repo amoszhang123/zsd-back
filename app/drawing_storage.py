@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import io
 import logging
 import shutil
 import uuid
@@ -41,7 +40,10 @@ THREE_D_EXTS = {
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 ALLOWED_EXTS = PDF_EXTS | THREE_D_EXTS | IMAGE_EXTS
 
-_ARCHIVE_EXTS = {".zip"}
+_ARCHIVE_EXTS = {".zip", ".7z"}
+# inbox 里落盘统一叫 archive.<ext>：后台任务只认扩展名，不依赖用户传的中文名，
+# 也不会把用户文件名带进 OSS key 或本地路径。
+ARCHIVE_STEM = "archive"
 
 
 def _root() -> Path:
@@ -66,8 +68,28 @@ def resolve_rel(rel: str) -> Path:
     return path
 
 
+def archive_ext(filename: str) -> str:
+    """压缩包后缀（小写、含点）；不支持的返回空串。"""
+    ext = Path(filename or "").suffix.lower()
+    return ext if ext in _ARCHIVE_EXTS else ""
+
+
 def archive_ext_ok(filename: str) -> bool:
-    return Path(filename or "").suffix.lower() in _ARCHIVE_EXTS
+    return bool(archive_ext(filename))
+
+
+def archive_name(filename: str) -> str:
+    """落盘文件名，如 archive.zip / archive.7z。"""
+    return f"{ARCHIVE_STEM}{archive_ext(filename) or '.zip'}"
+
+
+def find_archive(box: Path) -> Path | None:
+    """在 inbox 里找已落盘的原包（后台任务与 status 轮询共用）。"""
+    for ext in (".zip", ".7z"):
+        p = box / f"{ARCHIVE_STEM}{ext}"
+        if p.exists():
+            return p
+    return None
 
 
 def kind_of(filename: str) -> str:
@@ -117,52 +139,139 @@ def _decode_zip_name(info: zipfile.ZipInfo) -> str:
         return name
 
 
+def _safe_parts(name: str, strict: bool) -> list[str] | None:
+    """包内路径 → 安全的相对路径段；该跳过的条目返回 None。
+
+    zip 由我们自己按 parts 写盘，所以只要滤掉 '..' 段就不会穿越；
+    7z 的 extract(targets=...) 按**包内原名**写盘，故 strict 模式直接拒绝
+    绝对路径、盘符和任何含 '..' 的条目，不做"洗白"后继续用。
+    """
+    original = (name or "").replace("\\", "/")
+    raw = original.lstrip("/")
+    segs = raw.split("/")
+    if strict and (raw != original or ".." in segs):
+        return None
+    parts = [p for p in segs if p not in ("", ".", "..")]
+    if not parts:
+        return None
+    if strict and ":" in parts[0]:
+        return None
+    low = [p.lower() for p in parts]
+    if any(p == "__macosx" for p in low):
+        return None
+    basename = parts[-1]
+    if basename.startswith(".") or basename.lower() in {"thumbs.db", "desktop.ini"}:
+        return None
+    if Path(basename).suffix.lower() not in ALLOWED_EXTS:
+        return None
+    return parts
+
+
+def _checked(entries, strict: bool) -> list[tuple[str, int, object]]:
+    """统一预检：白名单、隐藏文件、路径穿越、文件数与解包总量上限。
+
+    entries 是 (包内名, 解压后大小, extra) 三元组；extra 给各自的解压分支用
+    （zip 是 ZipInfo，7z 是包内原名），返回 (安全相对路径, 大小, extra)。
+    """
+    kept: list[tuple[str, int, object]] = []
+    total = 0
+    for name, size, extra in entries:
+        parts = _safe_parts(name, strict)
+        if parts is None:
+            continue
+        size = int(size or 0)
+        if len(kept) >= MAX_UNPACK_FILES or total + size > MAX_UNPACK_BYTES:
+            raise HTTPException(413, "压缩包解开后文件太多或太大，请分批上传")
+        kept.append(("/".join(parts), size, extra))
+        total += size
+    return kept
+
+
+def _zip_entries(zf: zipfile.ZipFile):
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        yield _decode_zip_name(info), info.file_size, info
+
+
+def _7z_entries(z):
+    for info in z.list():
+        if info.is_directory or info.is_symlink:
+            continue
+        yield info.filename, info.uncompressed, info.filename
+
+
+def _extract_7z(archive: Path, dest: Path) -> None:
+    """7z 走 py7zr，一次顺序解压（7z 常为 solid 压缩，逐文件读会退化成 O(n²)）。"""
+    try:
+        import py7zr
+    except ImportError as exc:
+        raise HTTPException(
+            500, "服务端未安装 7z 解压组件（py7zr），请让运维执行 ./deploy.sh 重建镜像"
+        ) from exc
+    try:
+        with py7zr.SevenZipFile(archive, "r", max_extract_size=MAX_UNPACK_BYTES) as z:
+            kept = _checked(_7z_entries(z), strict=True)
+            targets = [extra for _, _, extra in kept]
+            if targets:
+                z.extract(path=dest, targets=targets)
+    except py7zr.PasswordRequired as exc:
+        raise HTTPException(400, "7z 压缩包已加密，请上传未加密的压缩包") from exc
+    except py7zr.Bad7zFile as exc:
+        raise HTTPException(400, f"压缩包已损坏或不是有效的 7z：{exc}") from exc
+    except py7zr.DecompressionBombError as exc:
+        raise HTTPException(413, "压缩包解开后文件太多或太大，请分批上传") from exc
+    except py7zr.UnsupportedCompressionMethodError as exc:
+        raise HTTPException(400, f"7z 用了不支持的压缩算法，请用 7-Zip 另存为 LZMA2 后重试：{exc}") from exc
+    except py7zr.DecompressionError as exc:
+        raise HTTPException(400, f"7z 解压失败，文件可能已损坏：{exc}") from exc
+
+
+def _collect_files(dest: Path) -> list[dict]:
+    """扫描解包目录组装清单，两个格式共用同一套过滤口径。"""
+    files: list[dict] = []
+    for target in sorted(dest.rglob("*")):
+        if not target.is_file():
+            continue
+        parts = list(target.relative_to(dest).parts)
+        if not _safe_parts("/".join(parts), strict=True):
+            continue
+        basename = parts[-1]
+        files.append({
+            "rel_name": "/".join(parts),
+            "original_name": basename,
+            "ext": Path(basename).suffix.lower(),
+            "kind": kind_of(basename),
+            "size": target.stat().st_size,
+            "path": str(target),
+        })
+    return files
+
+
 def unpack_archive(archive: Path, dest: Path) -> list[dict]:
     """解包到临时目录，返回可读文件清单。
 
     清单里的 rel_name 保留包内相对路径 —— 供应商常把型号写在目录名上，
     丢掉目录信息会让匹配准确率明显下降。
     """
-    files: list[dict] = []
-    total = 0
-    try:
-        with zipfile.ZipFile(archive) as zf:
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                name = _decode_zip_name(info).replace("\\", "/").lstrip("/")
-                parts = [p for p in name.split("/") if p not in ("", ".", "..")]
-                if not parts:
-                    continue
-                low = [p.lower() for p in parts]
-                if any(p == "__macosx" for p in low):
-                    continue
-                basename = parts[-1]
-                if basename.startswith(".") or basename.lower() in {"thumbs.db", "desktop.ini"}:
-                    continue
-                ext = Path(basename).suffix.lower()
-                if ext not in ALLOWED_EXTS:
-                    continue
-                target = dest.joinpath(*parts).resolve()
-                if not target.is_relative_to(dest.resolve()):
-                    continue  # zip slip：包里有 ../../ 直接丢掉
-                if len(files) >= MAX_UNPACK_FILES or total + info.file_size > MAX_UNPACK_BYTES:
-                    raise HTTPException(413, "压缩包解开后文件太多或太大，请分批上传")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(info) as src, open(target, "wb") as dst:
-                    shutil.copyfileobj(src, dst, 1024 * 1024)
-                real_size = target.stat().st_size
-                total += real_size
-                files.append({
-                    "rel_name": "/".join(parts),
-                    "original_name": basename,
-                    "ext": ext,
-                    "kind": kind_of(basename),
-                    "size": real_size,
-                    "path": str(target),
-                })
-    except zipfile.BadZipFile as exc:
-        raise HTTPException(400, f"压缩包已损坏或不是有效的 zip：{exc}") from exc
+    ext = archive.suffix.lower()
+    if ext == ".zip":
+        try:
+            with zipfile.ZipFile(archive) as zf:
+                for rel_name, _, info in _checked(_zip_entries(zf), strict=True):
+                    target = (dest / rel_name).resolve()
+                    if not target.is_relative_to(dest.resolve()):
+                        continue  # zip slip 双保险
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info) as src, open(target, "wb") as dst:
+                        shutil.copyfileobj(src, dst, 1024 * 1024)
+        except zipfile.BadZipFile as exc:
+            raise HTTPException(400, f"压缩包已损坏或不是有效的 zip：{exc}") from exc
+    elif ext == ".7z":
+        _extract_7z(archive, dest)
+    else:
+        raise HTTPException(400, f"不支持的压缩包格式：{ext or '未知'}")
+    files = _collect_files(dest)
     if not files:
         raise HTTPException(400, "压缩包里没有找到可识别的图纸文件（支持 PDF、常见 3D 格式与图片）")
     return files
