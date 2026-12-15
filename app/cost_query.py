@@ -44,6 +44,24 @@ AMOUNT_EXPR = func.round(CostRecord.unit_price * CostRecord.quantity, 2)
 GROUP_DATE = func.max(CostRecord.purchase_date)
 
 _MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+# 小程序 wx.request 会把 GET data 里的 undefined 序列化成字符串 "undefined"，
+# 后端若照单全收就成了 category="undefined" 这类永远命不中的条件，表现为
+# 「统计有数、列表全空」。这里统一归一成空值，前端没更新也能自愈。
+_JUNK_STRINGS = frozenset({"undefined", "null", "none", "nan"})
+_REIMBURSE_VALUES = frozenset({"corporate", "done", "pending"})
+_INVOICE_VALUES = frozenset({"formal", "missing"})
+
+
+def _clean_str(value) -> str:
+    if value is None:
+        return ""
+    s = str(value).strip()
+    return "" if s.lower() in _JUNK_STRINGS else s
+
+
+def _clean_choice(value, allowed) -> str:
+    s = _clean_str(value)
+    return s if s in allowed else ""
 
 
 def _unwrap(value, default):
@@ -85,16 +103,18 @@ class CostFilter:
         before_date = _unwrap(before_date, None)
         before_key = _unwrap(before_key, None)
 
+        month = _clean_str(month)
         if month and not _MONTH_RE.match(month):
             raise HTTPException(400, "月份格式应为 YYYY-MM")
         self.start_date = start_date
         self.end_date = end_date
         self.month = month
-        self.category = category.strip()
-        self.operator = operator.strip()
-        self.reimburse = reimburse
-        self.invoice = invoice
-        self.keyword = keyword.strip()
+        self.category = _clean_str(category)
+        self.operator = _clean_str(operator)
+        # 枚举类筛选只认约定值；未知值当作没筛，避免脏参数把结果清空
+        self.reimburse = _clean_choice(reimburse, _REIMBURSE_VALUES)
+        self.invoice = _clean_choice(invoice, _INVOICE_VALUES)
+        self.keyword = _clean_str(keyword)
         self.page_size = page_size
         self.before_date = before_date
         self.before_key = before_key
