@@ -44,6 +44,22 @@ services:
       npm_net:
         ipv4_address: 172.18.0.10
 
+  # AI 任务 worker：复用同一镜像，循环领取 ai_jobs 里的任务（一期：报价估单）。
+  # 不对外开端口；日志 `docker compose logs -f worker`；deploy.sh 的 up -d 会自动拉起。
+  worker:
+    build: .
+    container_name: zsd-ai-worker
+    restart: always
+    env_file: .env
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["python", "-m", "app.ai_worker"]
+    volumes:
+      - ./uploads:/app/uploads
+    networks:
+      - appnet
+
 volumes:
   mysql_data:
 

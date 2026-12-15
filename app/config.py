@@ -47,6 +47,26 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_model: str = "deepseek-chat"
+
+    # ---- AI 报价 / 图纸出程序（同一个 DeepSeek key，一期只开了报价） ----
+    # 总开关默认关：填好 LLM_API_KEY 后要在 .env 显式写 AI_ENABLED=true 并
+    # docker compose up -d 才生效（restart 不会重读 env_file）。
+    # 关掉时所有 AI 接口返回「未启用」、worker 把已排队任务标 failed，其它功能不受影响。
+    ai_enabled: bool = False
+    # 分项开关：总开关打开后才看这两个
+    ai_quote_enabled: bool = True
+    ai_program_enabled: bool = False
+    # 每日 token 上限（0 = 不限，只记账；先观察几天再定）
+    ai_daily_token_limit: int = 0
+    # 中国法定节假日（YYYY-MM-DD，逗号分隔），用于判断峰谷时段。
+    # 高峰 = 周一至周五（不含这些日期）09:00-12:00、14:00-18:00（北京时间），
+    # 其余时间（工作日午休、18:00 后到次日 9:00、周末、法定节假日全天）为空闲。
+    # 调休与年度公告都会变，每年手动更新一次；留空只按周一到周五判断。
+    ai_cn_holidays: str = ""
+    # worker 轮询间隔与单次 LLM 请求超时（秒）
+    ai_worker_poll_seconds: float = 3.0
+    ai_request_timeout: float = 90.0
+
     mp_sms_test_phone: str = ""
     mp_sms_test_code: str = ""
 

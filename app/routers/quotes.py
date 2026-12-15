@@ -53,6 +53,7 @@ def _item_out(item: QuoteItem) -> QuoteItemOut:
         unit=item.unit,
         brand=item.brand,
         price=item.price,
+        price_source=item.price_source or "",
         # 总价 = 报价 × 用量，实时算不落库，避免与手填的报价对不上
         total_price=round(item.price * item.quantity, 2) if item.price is not None else None,
         delivery=item.delivery,
@@ -97,6 +98,7 @@ def import_quote(payload: QuoteImport, db: Session = Depends(get_db)):
                 unit=item.unit.strip(),
                 brand=item.brand.strip(),
                 price=item.price,
+                price_source="human" if item.price is not None else "",
                 delivery=item.delivery.strip(),
             )
         )
@@ -142,6 +144,8 @@ def update_quote_item(
     # 用 model_fields_set 区分「没传」和「显式传 null（清空报价）」
     if "price" in req.model_fields_set:
         item.price = req.price
+        # 人工改过/清空后不再是 AI 产出（前端「AI」徽标随之消失）
+        item.price_source = "human" if req.price is not None else ""
     if "delivery" in req.model_fields_set:
         item.delivery = (req.delivery or "").strip()
 

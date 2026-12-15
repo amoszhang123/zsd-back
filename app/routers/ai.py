@@ -1,0 +1,99 @@
+"""AI 功能接口：状态、报价估单入队、任务查询。
+
+权限跟现有模块走：能进「报价管理」的人（contracts 模块的工种 / 管理员 / 超管）
+才能触发和查看 AI 任务；不新增角色，小程序端不开放。
+"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from app import ai_client, ai_jobs
+from app.ai_schedule import is_peak
+from app.config import settings
+from app.database import get_db
+from app.models.ai import AiJob
+from app.models.quote import Quote
+from app.routers.auth import get_current_user
+from app.schemas.ai import AiJobOut, AiStatusOut
+
+router = APIRouter(prefix="/api/ai", tags=["ai"])
+
+
+def _require_quote_module(
+    user: dict = Depends(get_current_user), db: Session = Depends(get_db)
+) -> dict:
+    from app.routers.permissions import _load
+
+    all_modules, modules = _load(db, user.get("position", ""), bool(user.get("is_super")))
+    if all_modules or "contracts" in modules or "quotes" in modules:
+        return user
+    raise HTTPException(403, "没有报价管理权限")
+
+
+@router.get("/status", response_model=AiStatusOut)
+def ai_status(db: Session = Depends(get_db)) -> AiStatusOut:
+    """前端渲染按钮/提示用；不返回 key 与完整配置。"""
+    return AiStatusOut(
+        enabled=bool(settings.ai_enabled),
+        quote_enabled=bool(settings.ai_enabled and settings.ai_quote_enabled),
+        program_enabled=bool(settings.ai_enabled and settings.ai_program_enabled),
+        configured=ai_client.configured(),
+        model=settings.llm_model or "deepseek-chat",
+        is_peak=is_peak(),
+        daily_token_limit=int(settings.ai_daily_token_limit or 0),
+        daily_tokens_used=ai_jobs.daily_tokens_used(db),
+    )
+
+
+@router.post("/quotes/{quote_id}/estimate", response_model=AiJobOut)
+def estimate_quote_ai(
+    quote_id: str,
+    user: dict = Depends(_require_quote_module),
+    db: Session = Depends(get_db),
+) -> AiJobOut:
+    """把一张报价记录单加入 AI 估价队列（幂等：已有进行中任务则返回它）。"""
+    if not settings.ai_enabled:
+        raise HTTPException(400, "AI 功能未启用（服务器 .env 设置 AI_ENABLED=true 并重建容器）")
+    if not settings.ai_quote_enabled:
+        raise HTTPException(400, "AI 报价未启用（AI_QUOTE_ENABLED=false）")
+    if not ai_client.configured():
+        raise HTTPException(503, "未配置 LLM_API_KEY，无法使用 AI 报价")
+    limit = int(settings.ai_daily_token_limit or 0)
+    used = ai_jobs.daily_tokens_used(db)
+    if limit > 0 and used >= limit:
+        raise HTTPException(429, f"今日 AI token 额度已用完（{used}/{limit}）")
+
+    quote = db.query(Quote).filter(Quote.id == quote_id).first()
+    if not quote:
+        raise HTTPException(404, f"报价记录单不存在: {quote_id}")
+
+    actor_id = str(user.get("employee_id") or user.get("username") or user.get("name") or "")
+    actor_name = str(user.get("name") or user.get("username") or "")
+    job, _created = ai_jobs.enqueue_quote_job(
+        db, quote_id, user_id=actor_id, user_name=actor_name, user_kind="web"
+    )
+    return ai_jobs.job_out(job)
+
+
+@router.get("/quotes/{quote_id}/latest-job", response_model=AiJobOut | None)
+def latest_quote_job(
+    quote_id: str,
+    user: dict = Depends(_require_quote_module),
+    db: Session = Depends(get_db),
+) -> AiJobOut | None:
+    job = ai_jobs.latest_job_for(db, "quote", quote_id)
+    return ai_jobs.job_out(job) if job else None
+
+
+@router.get("/jobs/{job_id}", response_model=AiJobOut)
+def get_ai_job(
+    job_id: int,
+    user: dict = Depends(_require_quote_module),
+    db: Session = Depends(get_db),
+) -> AiJobOut:
+    job = db.query(AiJob).filter(AiJob.id == job_id).first()
+    if not job:
+        raise HTTPException(404, f"AI 任务不存在: {job_id}")
+    return ai_jobs.job_out(job)

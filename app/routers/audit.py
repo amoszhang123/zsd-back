@@ -41,6 +41,7 @@ ACTION_LABELS = {
     "create": "新增",
     "update": "修改",
     "delete": "删除",
+    "ai_estimate": "AI 估价",
     "approve": "批准",
     "reject": "驳回",
     "cancel": "撤销",

@@ -40,6 +40,9 @@ class QuoteItem(TenantScoped, Base):
     unit: Mapped[str] = mapped_column(String(20), default="")
     brand: Mapped[str] = mapped_column(String(100), default="")
     price: Mapped[float | None] = mapped_column(Double, nullable=True)
+    # 单价来源："" 未标注（历史数据/未填）、"ai" AI 估价写入、"human" 人工填写或改过。
+    # 人工改价（PATCH）会把 "ai" 覆盖成 "human"，前端徽标随之消失。
+    price_source: Mapped[str] = mapped_column(String(10), default="")
     delivery: Mapped[str] = mapped_column(String(50), default="")
 
     quote: Mapped["Quote"] = relationship(back_populates="items")

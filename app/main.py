@@ -12,7 +12,7 @@ from app.invoice_storage import ensure_root
 from app.routers import (
     health, dashboard, orders, contracts, quotes, shipments, production,
     employees, auth, mp, quality, costs, materials, machines, bank, permissions,
-    mp_materials, cash, revenue, overview, attendance, audit, drawings,
+    mp_materials, cash, revenue, overview, attendance, audit, drawings, ai,
 )
 from app.routers.auth import (
     PLAINTEXT_USERS,
@@ -159,6 +159,8 @@ app.include_router(attendance.router, dependencies=AUTH)
 app.include_router(audit.router, dependencies=[Depends(require_super_admin)])
 # 合同资料（图纸压缩包 → 挂工单 → 带二维码 PDF）
 app.include_router(drawings.router, dependencies=AUTH)
+# AI 功能（报价估单队列；worker 是独立进程，见 app/ai_worker.py）
+app.include_router(ai.router, dependencies=AUTH)
 
 # 发票图片：直接按 /api/uploads/invoices/2026/11/<uuid>.jpg 直出。
 # 挂在 /api 前缀下是为了复用现有反代（线上 /api 已经指向本服务），

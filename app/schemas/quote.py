@@ -39,6 +39,8 @@ class QuoteItemOut(BaseModel):
     unit: str = ""
     brand: str = ""
     price: float | None = None
+    # "" / "ai" / "human"：前端据此显示「AI」来源标记
+    price_source: str = ""
     total_price: float | None = None
     delivery: str = ""
 
