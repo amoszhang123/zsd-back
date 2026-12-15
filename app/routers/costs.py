@@ -1,10 +1,13 @@
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from fastapi.responses import StreamingResponse
+
 from app import audit
+from app.cost_query import CostFilter
 from app.database import get_db, scoped
 from app.invoice_storage import (
     MAX_INVOICES_PER_COST,
@@ -18,13 +21,16 @@ from app.routers.auth import get_current_user
 from app.schemas.cost import (
     CostBatchIn,
     CostBatchOut,
+    CostGroupsOut,
     CostInvoiceOut,
     CostInvoiceUpdate,
     CostReimburseIn,
     CostReimburseOut,
+    CostReimbursePreviewOut,
     CostRecordIn,
     CostRecordOut,
     CostRecordUpdate,
+    CostStatsOut,
 )
 
 router = APIRouter(prefix="/api/costs", tags=["costs"])
@@ -327,17 +333,14 @@ def _batch_out(db: Session, batch: CostBatch) -> CostBatchOut:
 
 @router.get("/batches", response_model=list[CostBatchOut])
 def list_batches(db: Session = Depends(get_db)):
-    """所有采购单（带发票与合计）。
+    """所有采购单（带发票与合计）。旧全量接口，P0 起只作为兼容/回滚入口保留。
 
-    与 /api/costs 分开：明细列表要的是"一行一个物品"，采购单要的是"一行一张单"，
-    排序与分页口径都不一样，混在一个接口里迟早互相牵制。
+    P0 起改走 cost_query.list_batches_fast：原来是每张单 1 次发票 + 1 次明细合计
+    （N+1），几百张单就是几百次 SQL；现在固定 3 次查询。
     """
-    rows = (
-        db.query(CostBatch)
-        .order_by(CostBatch.purchase_date.desc(), CostBatch.id.desc())
-        .all()
-    )
-    return [_batch_out(db, b) for b in rows]
+    from app.cost_query import list_batches_fast
+
+    return list_batches_fast(db)
 
 
 def create_batch_core(
@@ -454,6 +457,95 @@ async def upload_batch_invoice(
     db.commit()
     db.refresh(invoice)
     return _invoice_out(invoice)
+
+
+# ==================== 服务端筛选 / 分组分页 / 统计 / 导出（P0 性能改造） ====================
+# ⚠ 这些静态路径必须声明在 /{record_id} 之前：FastAPI 按声明顺序匹配。
+# 旧的全量接口 GET "" 与 GET /batches 保留作回滚兜底，前端已切到下面这组。
+
+@router.get("/groups", response_model=CostGroupsOut)
+def list_cost_groups(f: CostFilter = Depends(), db: Session = Depends(get_db)):
+    """按组游标分页：一张采购单（含全部物品）或一条散单为一组，组内不拆页。"""
+    from app.cost_query import list_groups
+
+    return list_groups(db, f)
+
+
+@router.get("/stats", response_model=CostStatsOut)
+def cost_stats(f: CostFilter = Depends(), db: Session = Depends(get_db)):
+    """统计与筛选项全部用 SQL 算，前端不再需要全量数据做聚合。"""
+    from app.cost_query import stats
+
+    return stats(db, f)
+
+
+@router.get("/reimburse/preview", response_model=CostReimbursePreviewOut)
+def reimburse_preview(
+    by: str = Query(""),
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """批量报销弹窗的行与合计。资格在后端重算，与 batch_reimburse 同一口径。"""
+    if not _is_super(user):
+        raise HTTPException(403, "只有超级管理员可以进行批量报销")
+    from app.cost_query import reimburse_preview as preview
+
+    return preview(db, by)
+
+
+@router.get("/export")
+def export_costs(f: CostFilter = Depends(), db: Session = Depends(get_db)):
+    """按当前筛选条件导出 xlsx，不受分页限制。
+
+    列顺序与前端导出一致：日期/经办人/类别/规格/数量/单价/金额，末行汇总金额。
+    逐批 yield_per 写行，几万行也不会把内存吃满。
+    """
+    import io
+    from urllib.parse import quote
+
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    from app.cost_query import filtered_records
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "支出明细"
+    ws.append(["日期", "经办人", "类别", "规格", "数量", "单价", "金额"])
+    for c in ws[1]:
+        c.font = Font(bold=True)
+
+    total = 0.0
+    for r in filtered_records(db, f):
+        amount = round((r.unit_price or 0) * (r.quantity or 0), 2)
+        total = round(total + amount, 2)
+        ws.append([
+            r.purchase_date.isoformat() if r.purchase_date else "",
+            r.created_by_name or "", r.category or "", r.spec or "",
+            r.quantity or 0, r.unit_price or 0, amount,
+        ])
+
+    last = ws.max_row + 1
+    ws.cell(row=last, column=1, value="合计")
+    ws.merge_cells(start_row=last, start_column=1, end_row=last, end_column=6)
+    total_cell = ws.cell(row=last, column=7, value=total)
+    total_cell.font = Font(bold=True)
+    for i, w in enumerate([14, 14, 14, 34, 10, 12, 14], start=1):
+        ws.column_dimensions[ws.cell(row=1, column=i).column_letter].width = w
+    ws.freeze_panes = "A2"
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    label = f.start_date or (f"{f.month}-01" if f.month else "") or "全部"
+    if f.end_date:
+        label = f"{label}_{f.end_date}"
+    filename = f"成本支出明细-{label}.xlsx"
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+    )
 
 
 @router.post("/reimburse", response_model=CostReimburseOut)

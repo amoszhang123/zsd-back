@@ -160,6 +160,8 @@ from app.schemas.contract import (
 )
 from app.schemas.cost import CostInvoiceOut, CostInvoiceUpdate, CostRecordIn, CostRecordOut
 from app.schemas.cost import CostBatchIn, CostBatchOut
+from app.schemas.cost import CostGroupsOut, CostStatsOut
+from app.cost_query import CostFilter
 from app.schemas.attendance import (
     AttendanceCalendarOut,
     AttendancePendingOut,
@@ -2717,6 +2719,32 @@ def submit_my_judgment(
 # 改数、删记录、入库都涉及账实一致，错误代价高且需要看全局上下文，
 # 留在 web 端。现场真正高频的是两件事 —— 买完当场记一笔、拍张发票补上去。
 # 录错了不提供撤销，卡片展开区和列表顶部都提示「要改请到 web 端」。
+
+
+@router.get("/costs/groups", response_model=CostGroupsOut)
+def mp_list_cost_groups(
+    f: CostFilter = Depends(),
+    user=Depends(_get_mp_user),
+    db: Session = Depends(get_db),
+):
+    """按组游标分页的成本明细。与 web 的 /api/costs/groups 同一套筛选与口径。"""
+    _require_admin(user, db, "成本管理")
+    from app.cost_query import list_groups
+
+    return list_groups(db, f)
+
+
+@router.get("/costs/stats", response_model=CostStatsOut)
+def mp_cost_stats(
+    f: CostFilter = Depends(),
+    user=Depends(_get_mp_user),
+    db: Session = Depends(get_db),
+):
+    """月度合计、分类分布、缺票数与筛选项，全由 SQL 聚合，不再拉全量明细。"""
+    _require_admin(user, db, "成本管理")
+    from app.cost_query import stats
+
+    return stats(db, f)
 
 
 @router.get("/costs/batches", response_model=list[CostBatchOut])

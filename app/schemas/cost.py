@@ -159,3 +159,57 @@ class CostBatchOut(BaseModel):
     created_by_id: str = ""
     created_by_name: str = ""
     invoices: list[CostInvoiceOut] = []
+
+
+# ==================== 服务端筛选 / 分组分页 / 统计（P0 性能改造） ====================
+# 前端原来的显示单位是「组」：一张采购单（含所有物品明细）或一条散单。
+# 服务端按同样的组分页，返回的字段名刻意与前端 allGroups 的结构对齐，
+# web 的 snake→camel 拦截器、小程序直接读 snake 都能不改模板。
+
+class CostCursor(BaseModel):
+    before_date: date
+    before_key: int
+
+
+class CostGroupOut(BaseModel):
+    key: str                       # 'b<batchId>' 或 'r<recordId>'
+    batch: CostBatchOut | None = None
+    rows: list[CostRecordOut] = []
+    total: float = 0
+    mismatch: bool = False
+
+
+class CostGroupsOut(BaseModel):
+    groups: list[CostGroupOut] = []
+    next_cursor: CostCursor | None = None
+    has_more: bool = False
+    total_groups: int = 0
+    total_rows: int = 0            # 当前筛选命中的明细行数（统计/导出口径）
+
+
+class CostCategoryStat(BaseModel):
+    category: str
+    amount: float = 0
+    percent: float = 0
+
+
+class CostStatsOut(BaseModel):
+    month_amount: float = 0
+    month_count: int = 0
+    all_amount: float = 0
+    all_count: int = 0
+    filtered_amount: float = 0
+    filtered_count: int = 0
+    total_groups: int = 0
+    category_stats: list[CostCategoryStat] = []
+    missing_count: int = 0
+    category_options: list[str] = []
+    operator_options: list[str] = []
+
+
+class CostReimbursePreviewOut(BaseModel):
+    by: str = ""
+    rows: list[CostRecordOut] = []
+    total: float = 0
+    count: int = 0
+    operator_options: list[str] = []
