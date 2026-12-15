@@ -58,8 +58,10 @@ _UNSUPPORTED_HINTS = (
 )
 # 这两份直接预附在首条消息里，模型不需要（也不该）再调 read_skill_file 去读
 _PREFILLED_SKILL_FILES = {"references/spec-reference.md", "scripts/specs/_template.py"}
-MAX_SKILL_READS = 8
+MAX_SKILL_READS = 10
 MAX_BLOCKED_READ_STREAK = 4
+PRE_SPEC_MAX_ROUNDS = 12
+NUDGE_AFTER_ROUNDS = 4
 
 _SPEC_NAME_RE = re.compile(r"^[A-Za-z0-9_]+\.py$")
 
@@ -231,7 +233,8 @@ _AGENT_RULES = """你是工厂 ERP 后端的 CNC 编程 Agent。任务：根据�
 
 重要：
 - **字段参考与模板已预附在首条用户消息里**（`references/spec-reference.md` 与 `scripts/specs/_template.py`），**不要**再调 read_skill_file 读这两份；已附过的 PDF 页也不要读第二遍。
-- **用最少步骤开工**：读完订单/图纸文字后，最多再 read_skill_file 看 1 个最相近的样例 spec 就立即 write_spec → run_cnc；重复调用同一工具/参数第 2 次只回提示、第 3 次直接判定死循环中止；read_skill_file 累计超过 8 次也会中止。
+- **板类件即使有上百个孔也用普通 Board（`mode="plate"`）**：`holes`/`slots`/`side_holes` 是列表，可以放任意多个；`mode="table"`（表驱动）只用于带悬臂立板/多级台阶/非板类结构的复合件，不要因为「孔多」就改成 table。
+- **用最少步骤开工**：读完订单/图纸文字后，最多再 read_skill_file 看 1 个最相近的样例 spec，然后**必须立刻 write_spec 写一版初版**（写错 run_cnc 会报错，靠它迭代，不要靠继续翻文档）。`scripts/xlsx/*.py` 不用读（加工单由后端自动生成）。重复调用同一工具/参数第 2 次只回提示、连续第 3 次判定死循环中止；read_skill_file 实际读取累计超过 10 次或连续 12 轮仍没写 spec 也会中止。
 - **判断适用性优先于找样例**：cnc_skill 只适用于**机加工板类件**（铣/钻/攻/镗的矩形板件，或表驱动复合件）。若图纸/文字出现「钣金、折弯、满焊、焊接、焊后酸洗、喷塑、铸造、注塑、橡胶/硅胶件」等非机加工特征，或 STEP 与图纸明显对不上，**立即调用 fail 说明原因**，不要翻示例 spec。
 - 若图纸是曲面/五轴/明显超出 cnc_skill 能力，或 PDF 文字层缺失/无法读清关键尺寸且无法可靠编程，调用 fail 说明原因，不要硬套模板编数据。
 - 程序与加工单给车间前必须经编程员复核；finish 的 summary 要用中文说清产出了哪些程序、哪些工步人工、需确认项。
@@ -361,8 +364,12 @@ class ProgramAgent:
         self.events: list[dict] = []
         self.messages: list[dict] = []
         self.tool_calls_seen: dict[str, int] = {}
+        self.last_tool_sig = ""
+        self.consecutive_same = 0
         self.read_skill_calls = 0
         self.blocked_read_streak = 0
+        self.wrote_spec = False
+        self.nudged_after_reads = False
         self.included_pdf_pages: set[tuple[str, int]] = set()
         self.start = time.time()
 
@@ -551,15 +558,19 @@ class ProgramAgent:
         rel = str(args.get("path") or "").strip().lstrip("/")
         if not rel or ".." in Path(rel).parts:
             return "错误：path 非法"
+        if rel.startswith("scripts/xlsx/"):
+            return (
+                "提示：程序加工单 xlsx 由后端自动生成，不需要读 scripts/xlsx/*.py；"
+                "请直接 write_spec 写 spec，再 run_cnc 校验。"
+            )
         allowed = (
             rel == "SKILL.md"
             or (rel.startswith("references/") and rel.endswith(".md"))
             or (rel.startswith("scripts/specs/") and rel.endswith(".py"))
-            or (rel.startswith("scripts/xlsx/") and rel.endswith(".py"))
             or rel == "scripts/tools.py"
         )
         if not allowed:
-            return "错误：只能读取 SKILL.md、references/*.md、scripts/specs/*.py、scripts/xlsx/*.py、scripts/tools.py"
+            return "错误：只能读取 SKILL.md、references/*.md、scripts/specs/*.py、scripts/tools.py"
         path = (CNC_DIR / rel).resolve()
         if not path.is_relative_to(CNC_DIR.resolve()):
             return "错误：path 非法"
@@ -602,6 +613,7 @@ class ProgramAgent:
             return f"错误：Python 语法错误（第 {exc.lineno} 行）：{exc.msg}"
         self.specs_dir.mkdir(parents=True, exist_ok=True)
         (self.specs_dir / filename).write_text(content, encoding="utf-8")
+        self.wrote_spec = True
         return f"已写入 specs/{filename}（{len(content)} 字符，{content.count(chr(10)) + 1} 行）"
 
     def _tool_run_cnc(self, args: dict) -> str:
@@ -788,6 +800,26 @@ class ProgramAgent:
                     raise self._error(
                         f"单任务 token 已超过上限 {limit_tokens}（防失控消耗），已中止"
                     )
+                if not self.wrote_spec and self.rounds >= PRE_SPEC_MAX_ROUNDS:
+                    raise self._error(
+                        f"AI 连续 {PRE_SPEC_MAX_ROUNDS} 轮只读资料仍未开始写 spec，"
+                        "判定过度探索，已中止"
+                    )
+                if (
+                    not self.wrote_spec
+                    and self.rounds >= NUDGE_AFTER_ROUNDS
+                    and not self.nudged_after_reads
+                ):
+                    self.nudged_after_reads = True
+                    self.messages.append({
+                        "role": "user",
+                        "content": (
+                            "【提醒】资料已读够：下一轮请立刻调用 write_spec 写一版 spec 初版"
+                            "（普通板用 Board + holes/slots/side_holes，孔多也能用；不确定的地方先写，"
+                            "run_cnc 会指出错哪），不要再调用 read_skill_file 读文档/示例；"
+                            "确实不适用再 fail。"
+                        ),
+                    })
                 self.rounds += 1
                 self._set_step(f"AI 编程中（第 {self.rounds}/{MAX_ROUNDS} 轮）…")
                 try:
@@ -842,29 +874,37 @@ class ProgramAgent:
                         sig = name + ":" + json.dumps(args, sort_keys=True, ensure_ascii=False)
                         seen = self.tool_calls_seen.get(sig, 0) + 1
                         self.tool_calls_seen[sig] = seen
+                        self.consecutive_same = (
+                            self.consecutive_same + 1 if sig == self.last_tool_sig else 1
+                        )
+                        self.last_tool_sig = sig
                         if name in (
                             "read_skill_file", "read_pdf_page", "list_outputs", "read_output"
                         ):
                             hint = self._prefilled_hint(name, args)
-                            if hint:
+                            if hint or (name == "read_skill_file" and str(args.get("path") or "").strip().lstrip("/").startswith("scripts/xlsx/")):
                                 self.blocked_read_streak += 1
                                 if self.blocked_read_streak >= MAX_BLOCKED_READ_STREAK:
                                     raise self._error(
-                                        "AI 连续重复读取已提供过的内容，判定陷入循环，已中止"
+                                        "AI 连续重复读取已提供过/无需读取的内容，判定陷入循环，已中止"
                                     )
-                                result = hint
+                                result = hint or self._tool_read_skill_file(args)
                             elif seen >= 2:
                                 self.blocked_read_streak += 1
-                                if seen >= 3:
+                                if self.blocked_read_streak >= MAX_BLOCKED_READ_STREAK:
                                     raise self._error(
-                                        f"AI 重复调用同一工具 {seen} 次（{name}），判定陷入循环，已中止"
+                                        "AI 连续重复读取已看过的内容，判定陷入循环，已中止"
                                     )
-                                # 不重复灌内容（省 token），同时给模型一个明确出口
+                                if self.consecutive_same >= 3:
+                                    raise self._error(
+                                        f"AI 连续 {self.consecutive_same} 次重复调用同一工具（{name}），"
+                                        "判定陷入循环，已中止"
+                                    )
+                                # 分散重复：只回提示不重灌内容，让模型带着已有信息继续
                                 result = (
-                                    "提示：这次调用的工具与参数和前面完全相同，结果已在上文给出，"
-                                    "这里不再重复返回。请不要再次调用同一工具/参数，直接进入下一步："
-                                    "write_spec 写 spec，或 run_cnc 跑程序，或 write_job_sheet / finish / fail；"
-                                    "若图纸不适用请立即 fail。"
+                                    "提示：这个工具+参数之前已经调用过，结果在上文，不再重复返回。"
+                                    "请勿再重复调用；直接进入下一步：write_spec 写 spec，或 run_cnc 跑程序，"
+                                    "或 write_job_sheet / finish / fail；若图纸不适用请立即 fail。"
                                 )
                             else:
                                 self.blocked_read_streak = 0
@@ -878,9 +918,14 @@ class ProgramAgent:
                                 result = self._dispatch(name, args)
                         else:
                             self.blocked_read_streak = 0
-                            if name in ("write_spec", "run_cnc", "write_job_sheet") and seen >= 3:
+                            if (
+                                name in ("write_spec", "run_cnc", "write_job_sheet")
+                                and seen >= 3
+                                and self.consecutive_same >= 3
+                            ):
                                 raise self._error(
-                                    f"AI 重复调用 {name} 3 次且参数完全相同，判定陷入循环，已中止"
+                                    f"AI 连续 {self.consecutive_same} 次重复调用 {name} 且参数完全一致，"
+                                    "判定陷入循环，已中止"
                                 )
                             result = self._dispatch(name, args)
                     if not isinstance(result, str):
