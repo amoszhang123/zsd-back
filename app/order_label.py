@@ -267,7 +267,7 @@ def render_label(data: LabelData, qr: Image.Image, transparent: bool = False,
         val, BLACK, False, gap, val_right)
 
     # 行 F：数量，值不得压到右下角交期。
-    # 仅数量数字自适应放大到尽量大（保留「数量：」与 pcs 原字号），其余行字号保持原版。
+    # 仅数量行（「数量：」+ 数字 + pcs）统一取尽量大的同字号，其余行字号保持原版。
     _draw_quantity(
         draw, x0 + pad, (ys[5] + ys[6]) // 2, data.quantity,
         x1 - pad - dl_w - _px(24), ys[5], ys[6],
@@ -298,44 +298,48 @@ def _bold_width(draw, s, size):
 
 
 def _draw_quantity(draw, x, ymid, quantity, right_limit, row_top, row_bottom):
-    """数量行：「数量：」和「pcs」保持原字号，只有数量数字取能放下的尽量大字号。
+    """数量行：「数量：」、数字、单位 pcs 统一取能放下的最大同字号（尽量大）。
 
-    数字按行高（不碰上下边框线）与可用宽度（让出 pcs 和右侧交期）双向限制，
-    二分找最大字号；数字特别长时自动缩小，极端放不下再退回原版 _draw_fit。
+    三个部分同字号，靠行高（约 2/3 行）与可用宽度（让出右侧交期/手写槽）双向约束，
+    二分找最大字号；数字或字段很长时自动缩小，极端放不下再退回原版 _draw_fit。
     """
     label = "数量："
-    label_size = _px(44)
-    _text(draw, (x, ymid), label, label_size, BLACK, anchor="lm")
-    vx = x + draw.textlength(label, font=_font(label_size)) + _px(30)
-
     num = str(quantity)
     unit = "pcs"
-    unit_size = _px(46)
-    unit_w = _bold_width(draw, unit, unit_size)
-    unit_gap = _px(20)
-    avail_num = right_limit - vx - unit_w - unit_gap
-    if avail_num <= 0:
-        _draw_fit(draw, (vx, ymid), f"{num} {unit}", unit_size, TEAL,
-                  right_limit, bold=True)
-        return
+    avail_total = right_limit - x
+    lo = _px(24)
+    hi = max(_px(46), int((row_bottom - row_top) * 0.68))
 
     top_lim = row_top + LINE_W // 2 + _px(8)
     bot_lim = row_bottom - LINE_W // 2 - _px(8)
-    lo = _px(24)
-    # 上限收一点：约占行高 2/3，比满行略小，不贴上下边框线（2026-12-16 用户要求再小一点）
-    hi = max(_px(46), int((row_bottom - row_top) * 0.68))
+
+    def label_gap(size: int) -> int:
+        return max(_px(30), round(size * 0.5))
+
+    def unit_gap(size: int) -> int:
+        return max(_px(20), round(size * 0.28))
 
     def fits(size: int) -> bool:
-        w = draw.textlength(num, font=_font(size)) + 8
-        if w > avail_num:
+        f = _font(size)
+        total = (
+            draw.textlength(label, font=f)
+            + label_gap(size)
+            + draw.textlength(num, font=f) + 8
+            + unit_gap(size)
+            + draw.textlength(unit, font=f) + 8
+        )
+        if total > avail_total:
             return False
-        b = draw.textbbox((vx, ymid), num, font=_font(size), anchor="lm",
-                          stroke_width=2)
-        return b[1] >= top_lim and b[3] <= bot_lim
+        # 中文字形最高（数字/英文更矮）：拿标签与数字一起核对上下不碰边框线
+        for txt in (label, num):
+            b = draw.textbbox((x, ymid), txt, font=f, anchor="lm", stroke_width=2)
+            if b[1] < top_lim or b[3] > bot_lim:
+                return False
+        return True
 
     if not fits(lo):
-        _draw_fit(draw, (vx, ymid), f"{num} {unit}", unit_size, TEAL,
-                  right_limit, bold=True)
+        _draw_fit(draw, (x, ymid), f"{label}{num} {unit}", _px(44), BLACK,
+                  right_limit, bold=False)
         return
 
     left, right = lo, hi
@@ -345,10 +349,12 @@ def _draw_quantity(draw, x, ymid, quantity, right_limit, row_top, row_bottom):
             left = mid
         else:
             right = mid - 1
-    num_size = left
-    _text(draw, (vx, ymid), num, num_size, TEAL, bold=True, anchor="lm")
-    num_w = draw.textlength(num, font=_font(num_size))
-    _text(draw, (vx + num_w + unit_gap, ymid), unit, unit_size, TEAL,
+    size = left
+    _text(draw, (x, ymid), label, size, BLACK, anchor="lm")
+    vx = x + draw.textlength(label, font=_font(size)) + label_gap(size)
+    _text(draw, (vx, ymid), num, size, TEAL, bold=True, anchor="lm")
+    num_w = draw.textlength(num, font=_font(size)) + 8
+    _text(draw, (vx + num_w + unit_gap(size), ymid), unit, size, TEAL,
           bold=True, anchor="lm")
 
 
