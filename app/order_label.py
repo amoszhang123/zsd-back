@@ -322,7 +322,8 @@ def _draw_quantity(draw, x, ymid, quantity, right_limit, row_top, row_bottom):
     top_lim = row_top + LINE_W // 2 + _px(8)
     bot_lim = row_bottom - LINE_W // 2 - _px(8)
     lo = _px(24)
-    hi = max(_px(46), int((row_bottom - row_top) * 1.2))
+    # 上限收一点：约占行高 2/3，比满行略小，不贴上下边框线（2026-12-16 用户要求再小一点）
+    hi = max(_px(46), int((row_bottom - row_top) * 0.68))
 
     def fits(size: int) -> bool:
         w = draw.textlength(num, font=_font(size)) + 8
