@@ -21,6 +21,20 @@ ok()    { echo -e "${GREEN}[ OK ]${NC}  $*"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 error() { echo -e "${RED}[FAIL]${NC}  $*"; }
 
+# 清理 compose 在 recreate 中途异常退出留下的临时容器。
+# 这种容器名形如 <12位hash>_zsd-web（只认 web / ai-worker，不会碰 zsd-web/db 本体与数据卷）。
+# 不清理的话，下次 up 可能报：
+#   Conflict. The container name "/xxxx_zsd-web" is already in use by container ...
+cleanup_stale_containers() {
+    local ids
+    ids=$(docker ps -a --format '{{.ID}} {{.Names}}' 2>/dev/null \
+        | awk '$2 ~ /^[0-9a-f]+_zsd-(web|ai-worker)$/ {print $1}')
+    if [ -n "$ids" ]; then
+        warn "清理 compose 异常残留的临时容器: $(echo $ids | tr '\n' ' ')"
+        docker rm -f $ids >/dev/null 2>&1 || true
+    fi
+}
+
 #----------- 全程错误捕获：失败自动回滚 -----------#
 PREV_COMMIT=""
 rollback() {
@@ -28,6 +42,7 @@ rollback() {
         error "部署失败，回滚到上一个版本: $PREV_COMMIT"
         cd "$APP_DIR"
         git reset --hard "$PREV_COMMIT"
+        cleanup_stale_containers
         $COMPOSE up -d --build || error "回滚也失败了，请手动检查！"
     fi
 }
@@ -101,6 +116,7 @@ ok "镜像构建完成"
 
 #----------- 4. 优雅重启服务 -----------#
 info "4/6 重启服务（后台常驻）..."
+cleanup_stale_containers
 $COMPOSE up -d --remove-orphans
 ok "容器已启动"
 
