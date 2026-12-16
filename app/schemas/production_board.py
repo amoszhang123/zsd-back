@@ -53,8 +53,10 @@ class BoardOrderOut(BaseModel):
     status: str = ""
     # 聚合/筛选用的标准状态键（"待出货（已出 1/2）" → "待出货"）
     status_key: str = ""
-    # 该单折算完成度（0/15/30/45/60/75/90/95/100）
-    progress: int = 0
+    # 订单自身进度：仅「生产中」有值（已完成件数/总数，0-100 取整）；其它状态为 null
+    progress: int | None = None
+    # 生产中已完成件数（WorkOrderItem.completed_qty 累计），其它状态为 0
+    completed_qty: int = 0
     current_step: int = 0
 
 

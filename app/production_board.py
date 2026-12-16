@@ -8,6 +8,8 @@
     「待出货（已出 x/y）」；
   * 合同完成度 = 合同下所有订单的阶段折算百分比算术平均（按订单数，不按数量），
     四舍五入取整数；状态权重见 STATUS_WEIGHT；
+  * 订单自身进度只在「生产中」展示：按已完成件数 / 总数算百分比（取整），
+    其它状态不下发进度值（前端只显示状态）；
   * 排序：未完结合同按最早未完结订单交期升序（无交期排后），已完结沉底并按
     最近完结时间倒序；合同详情里订单未完结优先、按交期升序，已完结排最后。
 """
@@ -18,12 +20,13 @@ from datetime import date, datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.database import scoped
 from app.models.contract import CONTRACT_STATUS_NORMAL, Contract, ContractItem
 from app.models.order import SHIPPING_STEP, Order, resolve_order_status
-from app.models.production import in_production_order_ids
+from app.models.production import WorkOrderItem, in_production_order_ids
 from app.models.shipment import shipped_qty_map
 from app.schemas.production_board import (
     BoardContractDetailOut,
@@ -63,15 +66,35 @@ def _round_pct(total: int, count: int) -> int:
     return int(avg.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
+def _completed_qty_map(db: Session, order_ids: list[str]) -> dict[str, int]:
+    """订单累计已完成件数（各开工单 WorkOrderItem.completed_qty 之和）。"""
+    if not order_ids:
+        return {}
+    rows = (
+        db.query(WorkOrderItem.order_id, func.sum(WorkOrderItem.completed_qty))
+        .filter(
+            WorkOrderItem.order_id.in_(order_ids),
+            WorkOrderItem.completed_qty.isnot(None),
+            scoped(db, WorkOrderItem),
+        )
+        .group_by(WorkOrderItem.order_id)
+        .all()
+    )
+    return {oid: int(total or 0) for oid, total in rows}
+
+
 def _resolve_status_detail(
     order: Order,
     producing_ids: set[str],
     shipped: dict[str, int],
-) -> tuple[str, str, int]:
-    """返回 (展示原状态, 标准状态键, 折算完成度)。
+    completed_qty: int = 0,
+) -> tuple[str, str, int, int | None, int]:
+    """返回 (展示原状态, 标准状态键, 合同阶段权重, 订单自身进度%, 已完成件数)。
 
-    与 web 订单列表同口径：已完结只认 fulfilled_at；出货阶段部分出货显示
-    「待出货（已出 done/qty）」；生产阶段由未完工开工单判定「生产中」。
+    * 与 web 订单列表同口径：出货阶段部分出货显示「待出货（已出 done/qty）」；
+      完成出货（累计出货量 ≥ 工单数量）才显示「已完结」，否则仍是待出货。
+    * 生产阶段由未完工开工单判定「生产中」，仅该状态返回订单进度
+      （已完成件数 / 总数，四舍五入）；其它状态进度为 None（只显示状态）。
     """
     done = int(shipped.get(order.id, 0) or 0)
     qty = int(order.quantity or 0)
@@ -79,15 +102,26 @@ def _resolve_status_detail(
     # 只有 fulfilled_at 但出货量不足（脏数据/未出完）不算完结，仍按待出货展示。
     fully_shipped = qty > 0 and done >= qty
     if fully_shipped or (order.fulfilled_at and qty <= 0):
-        return "已完结", "已完结", STATUS_WEIGHT["已完结"]
+        return "已完结", "已完结", STATUS_WEIGHT["已完结"], None, 0
     if order.current_step == SHIPPING_STEP:
+        weight = STATUS_WEIGHT["待出货"]
         if done > 0:
-            return f"待出货（已出 {done}/{qty}）", "待出货", STATUS_WEIGHT["待出货"]
-        return "待出货", "待出货", STATUS_WEIGHT["待出货"]
+            return f"待出货（已出 {done}/{qty}）", "待出货", weight, None, 0
+        return "待出货", "待出货", weight, None, 0
     status = resolve_order_status(order, producing_ids)
     status = _STATUS_ALIAS.get(status, status)
     key = status if status in STATUS_WEIGHT else "待确认"
-    return status, key, STATUS_WEIGHT[key]
+    weight = STATUS_WEIGHT[key]
+    order_progress: int | None = None
+    completed = 0
+    if key == "生产中":
+        completed = int(completed_qty or 0)
+        if qty > 0:
+            ratio = Decimal(completed) * Decimal(100) / Decimal(qty)
+            order_progress = max(0, min(100, int(ratio.quantize(Decimal("1"), rounding=ROUND_HALF_UP))))
+        else:
+            order_progress = 0
+    return status, key, weight, order_progress, completed
 
 
 def _contract_base(contract: Contract) -> dict[str, Any]:
@@ -159,19 +193,28 @@ def _compute_contract(
     seq_map: dict[str, int],
     producing_ids: set[str],
     shipped: dict[str, int],
+    completed_map: dict[str, int] | None = None,
 ) -> tuple[BoardContractOut, list[BoardOrderOut], list[int], datetime | None]:
     counts: dict[str, int] = {}
     weights: list[int] = []
     order_rows: list[BoardOrderOut] = []
     earliest: date | None = None
     latest_fulfilled: datetime | None = None
+    completed_map = completed_map or {}
     for o in orders:
-        status, key, pct = _resolve_status_detail(o, producing_ids, shipped)
+        status, key, weight, order_progress, completed = _resolve_status_detail(
+            o, producing_ids, shipped, completed_map.get(o.id, 0)
+        )
         counts[key] = counts.get(key, 0) + 1
-        weights.append(pct)
+        weights.append(weight)
         if key == "已完结":
-            if o.fulfilled_at and (latest_fulfilled is None or o.fulfilled_at > latest_fulfilled):
-                latest_fulfilled = o.fulfilled_at
+            done = int(shipped.get(o.id, 0) or 0)
+            qty = int(o.quantity or 0)
+            stamp = o.fulfilled_at
+            if stamp is None and qty > 0 and done >= qty:
+                stamp = o.deadline or datetime.combine(o.create_date or date.today(), datetime.min.time())
+            if stamp and (latest_fulfilled is None or stamp > latest_fulfilled):
+                latest_fulfilled = stamp
         elif o.deadline and (earliest is None or o.deadline < earliest):
             earliest = o.deadline
         order_rows.append(
@@ -186,7 +229,8 @@ def _compute_contract(
                 deadline=o.deadline,
                 status=status,
                 status_key=key,
-                progress=pct,
+                progress=order_progress,
+                completed_qty=completed,
                 current_step=int(o.current_step or 0),
             )
         )
@@ -249,6 +293,7 @@ def get_board_overview(db: Session) -> BoardOverviewOut:
     all_order_ids = [o.id for cid in contract_ids for o in grouped.get(cid, [])]
     producing_ids = in_production_order_ids(db, all_order_ids)
     shipped = shipped_qty_map(db, all_order_ids)
+    completed_map = _completed_qty_map(db, all_order_ids)
 
     rows: list[tuple[tuple, BoardContractOut]] = []
     total_orders = 0
@@ -257,7 +302,7 @@ def get_board_overview(db: Session) -> BoardOverviewOut:
     for c in contracts:
         orders = grouped.get(c.id, [])
         card, _orders, weights, latest_fulfilled = _compute_contract(
-            c, orders, seq_map, producing_ids, shipped
+            c, orders, seq_map, producing_ids, shipped, completed_map
         )
         rows.append((_contract_sort_key(c, card, latest_fulfilled), card))
         total_orders += card.order_count
@@ -290,8 +335,9 @@ def get_contract_detail(db: Session, contract_id: str) -> BoardContractDetailOut
     order_ids = [o.id for o in orders]
     producing_ids = in_production_order_ids(db, order_ids)
     shipped = shipped_qty_map(db, order_ids)
+    completed_map = _completed_qty_map(db, order_ids)
     card, order_rows, _weights, _latest = _compute_contract(
-        contract, orders, seq_map, producing_ids, shipped
+        contract, orders, seq_map, producing_ids, shipped, completed_map
     )
     order_rows.sort(key=_order_sort_key)
     return BoardContractDetailOut(**card.model_dump(), orders=order_rows)
