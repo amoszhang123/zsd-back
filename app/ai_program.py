@@ -239,6 +239,55 @@ def _run_cmd(args: list[str], cwd: Path, env: dict, timeout: int) -> tuple[int, 
         return -9, (out or "") + f"\n[超时 {timeout}s，已终止]"
 
 
+def _sample_for_model(model: str) -> str:
+    """图号与本技能内置样例 spec 的 Board.name 完全一致时返回样例文件名。
+
+    命中时让模型先读该样例做写法参考（仍要求按当前图纸/STEP 核对），
+    避免它对着零散文字从零猜结构。
+    """
+    model = (model or "").strip()
+    specs_dir = SCRIPTS / "specs"
+    if not model or not specs_dir.is_dir():
+        return ""
+    needles = (f'name="{model}"', f"name='{model}'")
+    for f in sorted(specs_dir.glob("*.py")):
+        if f.name.startswith("_"):
+            continue
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if any(ndl in text for ndl in needles):
+            return f.name
+    return ""
+
+
+def _page_visible_text(page) -> str:
+    """抽取 PDF 当前页面“可见范围内”的文字层。
+
+    CAD 导出的 PDF 模板/图框外偶尔残留别件或旧模板的文字（例如 WO56746MD
+    的气缸固定板 PDF 在页面右侧 x>页宽处藏着另一套“焊接/焊后酸洗”技术要求），
+    pdfplumber 的 extract_text 默认连页外字符一起抽，会误导模型把机加工件当
+    焊接件直接 fail。这里只保留落在页面可见范围内的字符。
+    """
+    w, h = float(page.width), float(page.height)
+
+    def keep(obj) -> bool:
+        if obj.get("object_type") != "char":
+            return True
+        return (
+            (obj.get("x1") or 0) > 0
+            and (obj.get("x0") or 0) < w
+            and (obj.get("bottom") or 0) > 0
+            and (obj.get("top") or 0) < h
+        )
+
+    try:
+        return page.filter(keep).extract_text() or ""
+    except Exception:  # noqa: BLE001 - 过滤失败退回整页抽取，不影响主流程
+        return page.extract_text() or ""
+
+
 def _resolve_drawing_file(row: DrawingFile) -> Path | None:
     """按本地 → OSS 缓存顺序取图纸真实文件（与 routers/drawings.py 的解析器同口径）。"""
     if row.local_path:
@@ -507,7 +556,9 @@ class ProgramAgent:
                     pages = []
                     for page_no, page in enumerate(pdf.pages[:MAX_PAGES_PER_PDF], start=1):
                         try:
-                            text = page.extract_text() or ""
+                            text = _page_visible_text(page)
+                            if not text.strip():
+                                text = page.extract_text() or ""
                         except Exception as exc:  # noqa: BLE001
                             text = f"(文字提取失败: {exc})"
                         pages.append({
@@ -607,12 +658,15 @@ class ProgramAgent:
         all_text = "\n".join(blocks)
         hits = [k for k in _UNSUPPORTED_HINTS if k in all_text]
         if hits:
-            # 放在消息最前面：模型对长上下文的开头更敏感
+            # 只是提示：CAD 模板有时会残留别件的“焊接/折弯”等字样（甚至藏在页面外），
+            # 不能只凭这几个字就判非机加工件，要以图纸标题/视图/STEP 几何为准。
             parts.insert(
                 0,
-                "【重要-图纸类型提示】检测到 PDF 文字含「" + "、".join(hits) + "」等字样。"
-                "cnc_skill 只适用于机加工板类件（铣/钻/攻/镗的矩形板件/表驱动复合件）；"
-                "若本件实际是钣金折弯/焊接/铸造/注塑/橡胶等非机加工件，请**第一轮就调用 fail 说明原因**，不要读任何示例 spec。",
+                "【图纸类型提示】PDF 可见文字里出现「" + "、".join(hits) + "」字样。"
+                "PDF 模板偶尔会混入别件/页外的技术要求，不代表本件就是该类件。"
+                "请以本页图纸标题、视图与 STEP 几何为准：只有确认本件确实是钣金折弯/焊接/铸造/注塑/橡胶等"
+                "非机加工件时才调用 fail；若它是机加工板类件（尺寸标注清楚且 STEP 对得上），照常写 spec，"
+                "不要仅凭这几个字 fail。",
             )
         # 把字段参考与模板直接预附，省掉模型反复 read_skill_file 摸文档的轮次
         for label, rel, cap in (
@@ -626,12 +680,24 @@ class ProgramAgent:
                 parts.append(f"【{label}】\n{text}")
             except OSError:
                 pass
+        sample = _sample_for_model(str(self.order_info.get("model") or ""))
+        sample_hint = ""
+        if sample:
+            sample_hint = (
+                f"【同图号样例】工单图号与本技能内置样例 scripts/specs/{sample} 的 Board.name 完全一致："
+                f"先 read_skill_file 读它作写法参考（其中沉窝/槽/侧孔等结构可直接对照），"
+                "再按本页图纸文字与 STEP 核对后写 spec；不要因为 STEP 体积比外形方料小就判无法编程"
+                "（沉窝/槽/侧孔都会减体积）。"
+            )
         parts.append(
             "字段参考与模板已在上方给出：**不要再调用 read_skill_file 读 references/spec-reference.md "
             "或 scripts/specs/_template.py**，已附过的 PDF 页也不要重读。最多再 read_skill_file 看 1 个最相近的"
-            "样例 spec（普通板 scripts/specs/c06.py、带外形/侧孔 c05014.py、复合件 0e26604217.py），"
-            "然后**立刻 write_spec → run_cnc**；3 轮内没开始写 spec 会按过度探索处理。"
+            "样例 spec（普通板 scripts/specs/c06.py、带外形/侧孔 c05014.py、复合件 0e26604217.py）"
+            + ("；本次优先读同图号样例 " + sample if sample else "")
+            + "，然后**立刻 write_spec → run_cnc**；3 轮内没开始写 spec 会按过度探索处理。"
         )
+        if sample_hint:
+            parts.append(sample_hint)
         return "\n\n".join(parts)
 
     def _prefilled_hint(self, name: str, args: dict) -> str:
