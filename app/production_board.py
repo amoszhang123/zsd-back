@@ -2,8 +2,10 @@
 
 口径（2026-12-16 确认）：
   * 只统计状态为「正常」的合同；结案/暂停/取消不进大盘，查详情返回 404；
-  * 订单按原始状态展示（待确认/备料中/齐备/待生产/生产中/质检中/表处中/终检中/
-    待出货（含已出 x/y）/已完结），不做五段归并；
+  * 订单按原状态展示，但「齐备（程序阶段）」归并显示为「待生产」（计数与权重
+    一并按待生产 45% 算）；「出货阶段」只有实际出满（累计出货量 ≥ 工单数量，
+    或 fulfilled_at 且有足额出货）才显示「已完结」，否则展示「待出货」/
+    「待出货（已出 x/y）」；
   * 合同完成度 = 合同下所有订单的阶段折算百分比算术平均（按订单数，不按数量），
     四舍五入取整数；状态权重见 STATUS_WEIGHT；
   * 排序：未完结合同按最早未完结订单交期升序（无交期排后），已完结沉底并按
@@ -34,14 +36,13 @@ from app.schemas.production_board import (
 
 # 原状态展示顺序（按工序推进）
 STATUS_ORDER = (
-    "待确认", "备料中", "齐备", "待生产", "生产中",
+    "待确认", "备料中", "待生产", "生产中",
     "质检中", "表处中", "终检中", "待出货", "已完结",
 )
-# 阶段折算完成度（%）。已完结只认 fulfilled_at（累计出货够数）。
+# 阶段折算完成度（%）。「齐备」归并到待生产（45）；已完结只认完成出货。
 STATUS_WEIGHT = {
     "待确认": 0,
     "备料中": 15,
-    "齐备": 30,
     "待生产": 45,
     "生产中": 45,
     "质检中": 60,
@@ -50,6 +51,8 @@ STATUS_WEIGHT = {
     "待出货": 95,
     "已完结": 100,
 }
+# 原状态 → 大盘展示状态（齐备归并到待生产；其它保持原样）
+_STATUS_ALIAS = {"齐备": "待生产"}
 
 
 def _round_pct(total: int, count: int) -> int:
@@ -70,14 +73,19 @@ def _resolve_status_detail(
     与 web 订单列表同口径：已完结只认 fulfilled_at；出货阶段部分出货显示
     「待出货（已出 done/qty）」；生产阶段由未完工开工单判定「生产中」。
     """
-    if order.fulfilled_at:
+    done = int(shipped.get(order.id, 0) or 0)
+    qty = int(order.quantity or 0)
+    # 完成出货才是「已完结」：必须实际出满（累计出货量 ≥ 工单数量）；
+    # 只有 fulfilled_at 但出货量不足（脏数据/未出完）不算完结，仍按待出货展示。
+    fully_shipped = qty > 0 and done >= qty
+    if fully_shipped or (order.fulfilled_at and qty <= 0):
         return "已完结", "已完结", STATUS_WEIGHT["已完结"]
-    status = resolve_order_status(order, producing_ids)
     if order.current_step == SHIPPING_STEP:
-        done = int(shipped.get(order.id, 0) or 0)
         if done > 0:
-            status = f"待出货（已出 {done}/{order.quantity}）"
-        return status, "待出货", STATUS_WEIGHT["待出货"]
+            return f"待出货（已出 {done}/{qty}）", "待出货", STATUS_WEIGHT["待出货"]
+        return "待出货", "待出货", STATUS_WEIGHT["待出货"]
+    status = resolve_order_status(order, producing_ids)
+    status = _STATUS_ALIAS.get(status, status)
     key = status if status in STATUS_WEIGHT else "待确认"
     return status, key, STATUS_WEIGHT[key]
 
