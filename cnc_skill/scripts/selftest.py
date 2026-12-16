@@ -261,9 +261,37 @@ def main():
         if abs(tb.volume_analytic - 49067.95) > 0.01:
             fails.append("复合件 volume_ref 变了（客户 STEP 可能被换）")
         nops = sum(len(j.ops) for j in tb.jobs)
-        if nops != 17 or len(tb.jobs) != 2:
+        if nops != 13 or len(tb.jobs) != 2:
             fails.append("复合件工序表结构变了：%d 支程序 / %d 工步" % (len(tb.jobs), nops))
         tnc = mk_nc.gen_table(tb)
+        # 2026-12-16 用户按真实加工单重排 OP10 为 9 工步：
+        # ①面铣 ②中心钻 ③Φ5.5钻 ④Φ10平刀插孔 ⑤Φ12粗铣孔/断差 ⑥Φ12精铣孔/断差
+        # ⑦所有倒角 ⑧Φ12粗外形 ⑨Φ12精外形（外形放最后，T5/T6 粗/精刀各跨两段）
+        _keys = [op.key for j in tb.jobs for op in j.ops]
+        if "mill_step11" in _keys or "cham45" in _keys:
+            fails.append("0E26604217 已删的错工序又回来了（mill_step11/cham45）")
+        _want10 = ["face_a", "spot_a", "drill55", "cbore10", "mill12_rough",
+                   "mill12_finish", "cham_a", "outline_rough", "outline_finish"]
+        _got10 = [op.key for op in tb.jobs[0].ops]
+        if _got10 != _want10:
+            fails.append("0E26604217 OP10 工步顺序/内容不符：%s" % _got10)
+        _o10 = tb.jobs[0].ops
+        if _o10[4].tool != 5 or _o10[7].tool != 5:
+            fails.append("OP10 粗铣孔(⑤)与粗铣外形(⑧)须共用 T5，工步分开")
+        if _o10[5].tool != 6 or _o10[8].tool != 6:
+            fails.append("OP10 精铣孔(⑥)与精铣外形(⑨)须共用 T6，工步分开")
+        _nc10 = tnc["O0010.nc"]
+        for _bad in ("G76", "G41 D14", "D27.5", "D20 KUO", "D14 ZUAN"):
+            if _bad in _nc10:
+                fails.append("0E26604217 OP10 还残留旧工艺 %s（应为 Φ12 铣刀粗+精）" % _bad)
+        if "G1 Z-5.7 F80." not in _nc10 or "G41 D6" not in _nc10:
+            fails.append("OP10 又缺 Φ10 平刀插孔或 D28 G41 D6 带补正精铣")
+        if "G41 D5" not in _nc10 or "G1 Z-23.5 F300." not in _nc10 or "G1 Z-23.8 F300." not in _nc10:
+            fails.append("OP10 又缺 Φ12 粗外形(D5=6.3 到 Z-23.5)或精外形(D6 到 Z-23.8，粘胶装夹)")
+        if "G1 Z-13. F200." not in _nc10 or "G1 Y29.500 F400." not in _nc10:
+            fails.append("OP10 又缺 13mm 断差 Z-13 精清")
+        if "G41 D12" not in tnc["O0020.nc"] or "G1 Z-11.2 F250." not in tnc["O0020.nc"]:
+            fails.append("0E26604217 OP20 U 形开口又没刀补或没贯通 Z-11.2")
         if sorted(tnc) != ["O0010.nc", "O0020.nc"]:
             fails.append("复合件程序号不对：%s" % sorted(tnc))
         tail5 = ["G0 Z50.", "M05", "M09", "G80", "M00"]
@@ -288,16 +316,16 @@ def main():
                           ("人工终检", chk_nc.audit_manual(tb, tnc, verbose=False)[0])):
             if audit:
                 fails.append("复合件 %s 审计失败：%s" % (fn, audit[0]))
-        # 反例：把 Φ14 贯通改人工，程序必须整段裁掉并留痕，不许只加粗工单
-        tb.manual = ("drill14",)
+        # 反例：把倒角改人工（T7 独用刀），程序必须整段裁掉并留痕，不许只加粗工单
+        tb.manual = ("cham_a",)
         mnc = mk_nc.gen_table(tb)
         o10 = mnc["O0010.nc"]
-        if "REN GONG: DRILL14" not in o10 or "M06 T6" in o10:
-            fails.append("复合件人工裁段没生效（留痕缺失或 T6 还在）")
+        if "REN GONG: CHAM_A" not in o10 or "M06 T7" in o10:
+            fails.append("复合件人工裁段没生效（留痕缺失或 T7 还在）")
         if chk_nc.audit_frame(tb, mnc, verbose=False):
             fails.append("复合件人工裁段后刀段框架不自洽")
         me, mh = chk_nc.audit_manual(tb, mnc, verbose=False)
-        if me or mh != ["drill14"]:
+        if me or mh != ["cham_a"]:
             fails.append("复合件人工终检不对：err=%s hit=%s" % (me, mh))
         tb.manual = ()
         # 孔位图（复合件走 draw_table，自带文字越界/尺寸重叠断言）
