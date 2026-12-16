@@ -108,14 +108,14 @@ manual=("tap_m5", "edge_cham")      # 空 () = 全部机加工
 
 | 写法 | 命中范围 |
 |---|---|
-| `tap_m5` | 只 M5 顶面攻丝 |
-| `tap` | `tap_m5` + `tap_m4`（前缀匹配） |
+| `tap_m5` | 只 M5 顶面攻丝（任意规格写 `tap_mN`，如 `tap_m3`/`tap_m6`，不查丝锥刀库） |
+| `tap` | 全部顶面攻丝（前缀匹配） |
 | `side_tap` | 所有端面攻丝 |
 | `side_L_tap` | 只 L 面攻丝（面级写法） |
 | `spot` / `drill` / `cham` | 顶面与端面同类段一起 |
 | `*` | 全部工步（等于不出程序，只留留痕） |
 
-常用：`tap_m5` `tap_m4` `side_tap` `edge_cham` `seat_cham` `ream` `mill_rough` `mill_finish` `face` `face_back`。
+常用：`tap_mN`（任意螺纹规格，如 `tap_m3`/`tap_m5`/`tap_m6`）`side_tap` `edge_cham` `seat_cham` `ream` `mill_rough` `mill_finish` `face` `face_back`。
 
 **终检四条**（任一不过就 `exit 1`，不许交付）：
 

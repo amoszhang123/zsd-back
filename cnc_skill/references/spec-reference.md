@@ -131,6 +131,8 @@ SideHole(face, y, z, r, depth, tip_deg=59.0,
 
 `face_back`、`face`、`spot`、`drill_h7`、`ream`、`cham_h7`、`drill_mN`、`cham_mN`、`tap_mN`、`drill_plain`、`cham_plain`、`seat`、`seat_drill`、`slot`、`seat_cham`、`mill_rough`、`mill_finish`、`edge_cham`、`side_spot`、`side_drill`、`side_cham`、`side_tap`。
 
+其中 `tap_mN`/`drill_mN`/`cham_mN` 支持任意螺纹规格（N 按图纸，如 M3 写 `tap_m3`、M6 写 `tap_m6`）；人工攻丝不查丝锥刀库，程序只钻底孔、整段攻丝裁成 `REN GONG` 留痕。
+
 上下游依赖（`MANUAL_DEPS`）：攻丝改人工时底孔仍在机加工是正常的；底孔也人工会提示先钻后攻。
 
 ## NCJob / Op（table 模式，2026-12-15 新增）

@@ -105,6 +105,47 @@ def main():
             fails.append("终检没抓到未申报的人工留痕")
         print("人工工步   裁段/留痕/终检 通过")
 
+        # 任意螺纹规格人工攻丝（v0.3.9，2026-12-16 用户要求）：
+        # M3/M6 等不在丝锥表里的螺纹也能写进 manual，程序只钻底孔、攻丝裁段留痕。
+        from spec import Board, Hole, SideHole
+        ab = Board(
+            name="TEST_M3_M6", title="TEST", L=80.0, W=50.0, T=10.0, corner=0.0,
+            holes=[Hole(20.0, 25.0, 1.25, thread=3.0),
+                   Hole(50.0, 25.0, 2.5, thread=6.0)],
+            side_holes=[SideHole("L", y=25.0, z=5.0, r=1.25, depth=15.0,
+                                 thread_depth=10.0, thread=3.0)],
+            blank=(90.0, 60.0, 12.0), offset_via="g52",
+            manual=("tap_m3", "tap_m6", "side_tap"),
+        )
+        if ab.check():
+            fails.append("M3/M6 人工攻丝 spec 自检报错：%s" % ab.check()[0])
+        anc = mk_nc.gen(ab)
+        aerrs, ahits = chk_nc.audit_manual(ab, anc, verbose=False)
+        if aerrs:
+            fails.append("M3/M6 人工攻丝终检失败：%s" % aerrs[0])
+        if ahits != ["tap_m3", "tap_m6", "side_tap"]:
+            fails.append("M3/M6 人工命中不对：%r" % (ahits,))
+        _all_anc = "\n".join(anc.values())
+        for _need in ("REN GONG: TAP_M3", "REN GONG: TAP_M6", "REN GONG: SIDE_TAP"):
+            if _need not in _all_anc:
+                fails.append("M3/M6 人工攻丝缺留痕 %s" % _need)
+        if "G84" in _all_anc or "M29" in _all_anc:
+            fails.append("M3/M6 人工攻丝程序里仍有 G84/M29（没裁干净）")
+        am = os.path.join(d, "m3m6")
+        os.makedirs(am, exist_ok=True)
+        for k, v in anc.items():
+            with open(os.path.join(am, k), "w", encoding="ascii") as fh:
+                fh.write(v)
+        _alim = chk_nc._lim(ab)
+        for _fn in sorted(anc):
+            _rr = chk_nc.check_file(os.path.join(am, _fn), _alim,
+                                    want_prog=os.path.splitext(_fn)[0][1:])
+            if _rr["err"]:
+                fails.append("M3/M6 %s NC 检查不通过：%s" % (_fn, _rr["err"][0]))
+        if chk_nc.audit_frame(ab, anc, verbose=False):
+            fails.append("M3/M6 刀段框架/坐标系审计不通过")
+        print("任意螺纹人工攻丝 M3/M6 底孔+裁段留痕 通过")
+
         # 阶梯件台阶深度回归（2026-12-14 对标准加工单抓到 1mm 硬错）：
         # spec.step_z=8 是底板厚（距底面），顶面 Z0 以下的台阶面深度必须是 T-step_z=7。
         sb = load_spec(os.path.join(HERE, "specs", "tmc2400_006.py"))
@@ -347,7 +388,7 @@ def main():
         for f in fails:
             print("  !", f)
         sys.exit(1)
-    print("自检全部通过（%d 项基线）" % 14)
+    print("自检全部通过（%d 项基线）" % 15)
 
 
 if __name__ == "__main__":

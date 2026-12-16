@@ -53,4 +53,5 @@ SPEC = Board(
     material="6061",
     deburr=0.3,                 # 注 2「所有棱边倒角倒钝去毛刺」
     same_tool=True,
+    manual=("tap_m5",),         # 攻丝默认人工：5 处 M5 底孔 Φ4.20 机钻、手攻
 )

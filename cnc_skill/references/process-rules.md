@@ -44,7 +44,7 @@ manual=("tap_m8", "side_tap")
 
 程序整段裁掉、留 `(=== REN GONG: KEY ... ===)`；加工单加粗+淡橙底+`【人工】`；终检复核。
 
-代号：`tap_mN`、`side_tap`、`side_L_tap`、`edge_cham`、`seat_cham`、`ream`、`mill_rough`、`mill_finish`、`face`、`face_back`；前缀 `tap` 命中所有攻丝；`*` 全部人工。
+代号：`tap_mN`（任意螺纹规格，如 `tap_m3`/`tap_m6`）、`side_tap`、`side_L_tap`、`edge_cham`、`seat_cham`、`ream`、`mill_rough`、`mill_finish`、`face`、`face_back`；前缀 `tap` 命中所有攻丝；`*` 全部人工。人工攻丝不查丝锥刀库，程序只钻底孔（底孔直径仍须在钻头表里）。
 
 **默认规则：攻丝人工。** 新件除非当次明确要机加工，`manual` 里都要有 `tap_*` / `side_tap`。标准加工单里经常根本没有攻丝工序，这是厂里常规做法。
 

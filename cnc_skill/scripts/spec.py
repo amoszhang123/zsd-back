@@ -4,6 +4,7 @@
 单位 mm。坐标系：原点在零件左下角，X 向右、Y 向上、Z 向上，顶面 Z=T。
 （客户 SolidWorks 件常把原点放左上角、Y 向下，属于镜像/平移，比对脚本会自动判定。）
 """
+import re
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
@@ -19,8 +20,9 @@ from typing import List, Optional, Tuple
 #   4. `chk_nc.audit_manual()` 逐条复核：该段确实没执行、没漏标、上下游不打架
 #
 # 匹配规则（`Board.manual_hit`）：
-#   "tap_m5"     精确命中 M5 攻丝
-#   "tap"        前缀命中 tap_m5 / tap_m4（以 `tap_` 开头）
+#   "tap_m5"     精确命中 M5 攻丝（M3/M6/任意规格同理，写 `tap_mN` 即可，
+#                无需丝锥刀库：人工攻丝时程序只钻底孔、整段攻丝裁掉）
+#   "tap"        前缀命中全部顶面攻丝（以 `tap_` 开头）
 #   "side_tap"   命中所有端面攻丝；"side_R_tap" 只命中 R 面
 #   "spot"/"drill"/"chamfer" 这类动作名同时命中顶面与端面同类段
 #   "*"          全部工步人工（等于不出程序）
@@ -73,6 +75,40 @@ MANUAL_DEPS = {
     "cham_plain": ("drill_plain",),
     "slot":       ("seat_drill",),
 }
+
+# 任意螺纹规格的人工工步代号：tap_m3 / drill_m6 / cham_m10 ...
+# M4/M5/M8 之外（如 M3/M6）不再受丝锥刀库限制：写进 manual 后程序只钻底孔，
+# 攻丝整段裁成 REN GONG 留痕，交给人工。底孔直径仍需在钻头表里。
+_THREAD_MANUAL_RE = re.compile(r"^(tap|drill|cham)_m(\d+(?:\.\d+)?)$")
+
+
+def manual_label(key: str) -> str:
+    """人工工步代号 → 加工单/审计显示用中文名（任意螺纹规格动态生成）。"""
+    key = (key or "").strip()
+    if key in MANUAL_LABEL:
+        return MANUAL_LABEL[key]
+    m = _THREAD_MANUAL_RE.match(key)
+    if m:
+        act, num = m.group(1), m.group(2)
+        if num.endswith(".0"):
+            num = num[:-2]
+        if act == "tap":
+            return f"M{num} 攻丝（顶面）"
+        if act == "drill":
+            return f"M{num} 底孔（顶面）"
+        return f"M{num} 孔口倒角"
+    return key
+
+
+def manual_deps(key: str) -> Tuple[str, ...]:
+    """人工工步上下游依赖（任意 tap_mN / cham_mN 都依赖 drill_mN）。"""
+    key = (key or "").strip()
+    if key in MANUAL_DEPS:
+        return MANUAL_DEPS[key]
+    m = _THREAD_MANUAL_RE.match(key)
+    if m and m.group(1) in ("tap", "cham"):
+        return (f"drill_m{m.group(2)}",)
+    return ()
 
 
 # ======================================================================
@@ -519,6 +555,8 @@ class Board:
                 ok = any(m == k or k.startswith(m + "_") for k in keys)
                 if not ok and m.startswith("side_") and len(m) > 8 and m[6] == "_":
                     ok = m[5] in "LRFB" and m[7:] in acts      # side_L_tap 这类面级写法
+                if not ok and _THREAD_MANUAL_RE.match(m):
+                    ok = True      # 任意螺纹规格：M3/M6/... 写 tap_mN 即人工攻丝
                 if not ok:
                     err.append("manual 里的「%s」不是有效工步代号（可用：%s）"
                                % (m, " / ".join(sorted(keys))))

@@ -143,7 +143,7 @@ def audit_manual(board, src, verbose=True):
     src 可以是输出目录，也可以是 {文件名: 内容}（selftest 用）。
     返回 (错误列表, 实际人工工步代号列表)。有错误就该停下，不许交付。
     """
-    from spec import MANUAL_LABEL, MANUAL_DEPS
+    from spec import manual_label, manual_deps
     if isinstance(src, dict):
         files = dict(src)
     else:
@@ -175,13 +175,13 @@ def audit_manual(board, src, verbose=True):
         if f and f not in files:
             continue                      # 整支程序没生成 = 已经改人工
         errs.append("[%s] 标为人工，但程序里找不到 REN GONG 留痕 —— 该段可能仍在执行"
-                    % MANUAL_LABEL.get(k, k))
+                    % manual_label(k))
 
     # ② 不该裁的：程序里出现留痕但 spec 没写（防误裁，那是软件 bug）
     for k in marks:
         if k not in hits:
             errs.append("[%s] 程序里被裁成人工（见 %s），但 spec.manual 没写这一项"
-                        % (MANUAL_LABEL.get(k, k), "/".join(marks[k])))
+                        % (manual_label(k), "/".join(marks[k])))
 
     # ③ 唯一指令：裁了就必须彻底没有
     for k, (pat, human) in _UNIQUE.items():
@@ -192,24 +192,22 @@ def audit_manual(board, src, verbose=True):
         for fn in scope:
             if fn in files and re.search(pat, files[fn]):
                 errs.append("[%s] 已改人工，但 %s 里仍有 %s —— 没裁干净"
-                            % (MANUAL_LABEL.get(k, k), fn, human))
+                            % (manual_label(k), fn, human))
 
     # ④ 上下游都人工：只是提示（机钻+手攻 是常规做法，不拦），但必须交代顺序
-    for k, ups in MANUAL_DEPS.items():
-        if k not in hits:
-            continue
-        for u in ups:
+    for k in hits:
+        for u in manual_deps(k):
             if u in hits:
                 tips.append("%s → %s 两道都人工，注意人工顺序（先 %s，再 %s）"
-                            % (MANUAL_LABEL.get(u, u), MANUAL_LABEL.get(k, k),
-                               MANUAL_LABEL.get(u, u), MANUAL_LABEL.get(k, k)))
+                            % (manual_label(u), manual_label(k),
+                               manual_label(u), manual_label(k)))
 
     if verbose:
         if hits:
             print("  人工工步 %d 项：" % len(hits))
             for k in hits:
                 print("    - %-12s %s（程序 %s）"
-                      % (k, MANUAL_LABEL.get(k, "?"), "/".join(marks.get(k, ["—"]))))
+                      % (k, manual_label(k), "/".join(marks.get(k, ["—"]))))
         else:
             print("  本件全部机加工（spec.manual 为空）")
         for t in tips:
