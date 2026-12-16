@@ -18,7 +18,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
 from app.config import settings
-from app import audit
+from app import audit, production_board
 from app.database import get_db, scoped
 from app.models.contract import blocked_orders
 from app.models.cash import CashVoucher
@@ -151,6 +151,7 @@ from app.routers.quotes import (
     quote_history,
     update_quote_item,
 )
+from app.schemas.production_board import BoardContractDetailOut, BoardOverviewOut
 from app.schemas.contract import (
     ContractDetail,
     ContractImport,
@@ -3321,3 +3322,30 @@ def mp_attendance_create_leave(
         raise HTTPException(403, "只能给自己提交请假")
     req.employee_id = emp.id
     return create_leave(req, backfilled=False, created_by=emp.id, db=db)
+
+# ------------------------------------------------- 生产大盘（仅管理员/超级管理员，只读）
+
+@router.get("/production-board", response_model=BoardOverviewOut)
+def mp_production_board(
+    user=Depends(_get_mp_user), db: Session = Depends(get_db)
+):
+    """正常合同及合同内工单的生产进度总览（仅管理员/超级管理员）。"""
+    _require_admin(user, db, "生产大盘")
+    return production_board.get_board_overview(db)
+
+
+@router.get(
+    "/production-board/contracts/{contract_id}",
+    response_model=BoardContractDetailOut,
+)
+def mp_production_board_contract(
+    contract_id: str,
+    user=Depends(_get_mp_user),
+    db: Session = Depends(get_db),
+):
+    """单个正常合同的进度与订单明细（仅管理员/超级管理员）。"""
+    _require_admin(user, db, "生产大盘")
+    detail = production_board.get_contract_detail(db, contract_id)
+    if detail is None:
+        raise HTTPException(404, "合同不存在或不是正常状态")
+    return detail
