@@ -164,6 +164,9 @@ def render_label(data: LabelData, qr: Image.Image, transparent: bool = False,
     图纸是随单长期流转的，印上「12月24日」以后容易被误当成图上的日期。
 
     deadline_slot=True：图纸版用「交期：____」占位，右侧留白给现场手写日期。
+
+    字号不再写死：每行按「行高 + 可用宽度」自适应取能放下的最大字号，
+    小号图纸标签上也能尽量把字印大（2026-12-16）。
     """
     import io
 
@@ -181,13 +184,13 @@ def render_label(data: LabelData, qr: Image.Image, transparent: bool = False,
     for f in fr:
         ys.append(ys[-1] + round(f * ih))
     ys[-1] = y1
+    row_h = [ys[i + 1] - ys[i] for i in range(6)]
+    caps = [_size_cap(h) for h in row_h]
 
     logo_w = round(iw * 0.24)
     logo_x = x0 + logo_w
 
     pad = _px(12)
-    val = _px(46)
-    gap = _px(30)
 
     # 二维码跨「物料编码 / 物料名称」两行贴右侧，**尽量吃满这两行的高度**：
     # 只留 2px 的线距，不再用 pad（原来四边各留 12，实际只剩 164px，扫码很吃力）。
@@ -215,60 +218,82 @@ def render_label(data: LabelData, qr: Image.Image, transparent: bool = False,
     draw.line([(x0, ys[4]), (val_right, ys[4])], fill=BORDER, width=LINE_W)
     draw.line([(logo_x, y0), (logo_x, ys[2])], fill=BORDER, width=LINE_W)
 
-    # logo 合并单元格：ZSD / 展晟达 在整格里上下居中
+    # logo 合并单元格：ZSD / 展晟达 在整格里上下居中，字号按格宽取最大值
     cx = x0 + logo_w // 2
     mid_logo = (y0 + ys[2]) // 2
-    _text(draw, (cx, mid_logo - _px(42)), "ZSD", _px(54), BLACK, anchor="mm")
-    _text(draw, (cx, mid_logo + _px(46)), "展晟达", _px(50), BLACK, anchor="mm")
+    logo_cell_h = ys[2] - y0
+    logo_cap = min(_size_cap(logo_cell_h // 2), _px(108))
+    logo_size = min(
+        _fit_text_size(draw, "ZSD", logo_w - 2 * pad, logo_cap),
+        _fit_text_size(draw, "展晟达", logo_w - 2 * pad, logo_cap),
+    )
+    logo_off = round(logo_size * 0.72)
+    _text(draw, (cx, mid_logo - logo_off), "ZSD", logo_size, BLACK, anchor="mm")
+    _text(draw, (cx, mid_logo + logo_off), "展晟达", logo_size, BLACK, anchor="mm")
 
-    # 右上角序号 / 右下角交期先量宽度，左边的值才知道要让到哪里。
-    # 缺数据时留空而不是画「—」：92px 的破折号加描边看着像一根实心条，
-    # 「没填交期 / 无合同序号」的提示改由前端预览弹窗负责。
-    seq_w = _bold_width(draw, data.seq, _px(92))
-    dl_w = _bold_width(draw, data.deadline, _px(76))
+    # 右上角序号：同样取「行高 + 宽度（约 1/5 标签宽）」允许的最大字号
+    seq_cap = min(caps[0], _px(110))
+    seq_size = (
+        _fit_text_size(draw, data.seq, round(iw * 0.20), seq_cap, bold=True)
+        if data.seq else seq_cap
+    )
+    seq_w = _text_w(draw, data.seq, seq_size, bold=True)
     if data.seq:
-        _text(draw, (x1 - pad, (ys[0] + ys[1]) // 2), data.seq, _px(92), PURPLE,
-              bold=True, anchor="rm")
-
-    # 图纸版：右下角不印日期，改成「交期：______」——后面留出手写位置。
-    # slot_w 按「12月24日」那种 5 个字的手写宽度留（约标签宽度的 1/4），
-    # 留窄了现场写不下，等于没写。
-    slot_w = _px(360) if deadline_slot else 0
-    slot_label_w = _px(44) * 3 if deadline_slot else 0  # 「交期：」约三个字宽
-    if deadline_slot:
-        base_y = ys[6] - _px(22)
-        # 加粗会把中文描成一团、打印发糊，这里只用纯黑（不加粗）
-        _text(draw, (x1 - pad - slot_w, (ys[5] + ys[6]) // 2), "交期：",
-              _px(48), (0, 0, 0), bold=False, anchor="rm")
-        # 手写基线：透明底上只画这一条细线，方便对齐
-        draw.line([(x1 - pad - slot_w, base_y), (x1 - pad, base_y)],
-                  fill=(0, 0, 0), width=3)
-        dl_w = slot_w + slot_label_w
-    elif data.deadline:
-        _text(draw, (x1 - pad, (ys[5] + ys[6]) // 2), data.deadline, _px(76), PURPLE,
+        _text(draw, (x1 - pad, (ys[0] + ys[1]) // 2), data.seq, seq_size, PURPLE,
               bold=True, anchor="rm")
 
     # 行 A：订单号（logo 右侧起），值不得压到右上角序号
     _lv(draw, logo_x + pad, (ys[0] + ys[1]) // 2, "订单号：", data.order_no or "—",
-        val + _px(4), PURPLE, True, gap, x1 - pad - seq_w - _px(24))
+        caps[0], x1 - pad - seq_w - _gap(seq_size), PURPLE, True)
 
     # 行 B：项目号
     _lv(draw, logo_x + pad, (ys[1] + ys[2]) // 2, "项目号：", data.project_no or "—",
-        val, TEAL, True, gap, x1 - pad)
+        caps[1], x1 - pad, TEAL, True)
 
     # 行 C：型号
     _lv(draw, x0 + pad, (ys[2] + ys[3]) // 2, "型    号：", data.model or "—",
-        val, BLACK, False, gap, x1 - pad)
+        caps[2], x1 - pad, BLACK, False)
 
     # 行 D / E：物料编码、物料名称（值宽度让位给二维码）
     _lv(draw, x0 + pad, (ys[3] + ys[4]) // 2, "物料编码：", data.material_no or "—",
-        val, BLACK, False, gap, val_right)
+        caps[3], val_right, BLACK, False)
     _lv(draw, x0 + pad, (ys[4] + ys[5]) // 2, "物料名称：", data.product or "—",
-        val, BLACK, False, gap, val_right)
+        caps[4], val_right, BLACK, False)
 
-    # 行 F：数量，值不得压到右下角交期
-    _lv(draw, x0 + pad, (ys[5] + ys[6]) // 2, "数量：", f"{data.quantity} pcs",
-        val, TEAL, True, gap, x1 - pad - dl_w - _px(24))
+    # 行 F：数量 + 右下角交期（或图纸版手写槽）。整行共用同一个自适应字号。
+    slot_w = _px(360) if deadline_slot else 0
+    qty_label = "数量："
+    qty_val = f"{data.quantity} pcs"
+    usable_f = (x1 - pad) - (x0 + pad)
+
+    def _rowf_need(size: int) -> float:
+        f = _font(size)
+        g = _gap(size)
+        need = (draw.textlength(qty_label, font=f) + g
+                + draw.textlength(qty_val, font=f) + 8)
+        if deadline_slot:
+            return need + g + draw.textlength("交期：", font=f) + slot_w
+        if data.deadline:
+            return need + g + draw.textlength(data.deadline, font=f) + 8
+        return need
+
+    f_size = _fit_size(_rowf_need, MIN_FONT_SIZE, caps[5], usable_f)
+    ymid_f = (ys[5] + ys[6]) // 2
+    if deadline_slot:
+        slot_start = x1 - pad - slot_w
+        _text(draw, (slot_start, ymid_f), "交期：", f_size, BLACK, anchor="rm")
+        base_y = ys[6] - _px(22)
+        # 手写基线：透明底上只画这一条细线，方便对齐
+        draw.line([(slot_start, base_y), (x1 - pad, base_y)], fill=BLACK, width=3)
+        dl_w = slot_w + draw.textlength("交期：", font=_font(f_size)) + _gap(f_size)
+    elif data.deadline:
+        _text(draw, (x1 - pad, ymid_f), data.deadline, f_size, PURPLE,
+              bold=True, anchor="rm")
+        dl_w = _text_w(draw, data.deadline, f_size, bold=True) + _gap(f_size)
+    else:
+        dl_w = 0
+    _draw_lv(draw, x0 + pad, ymid_f, qty_label, qty_val, f_size, TEAL, True,
+             x1 - pad - dl_w)
 
     # 二维码必须保持白底：透明底上直接印黑白模块，扫不出来。
     # 所以二维码区域是整张标签里唯一不透明的一块，其余全部透出原图。
@@ -289,31 +314,87 @@ def render_label(data: LabelData, qr: Image.Image, transparent: bool = False,
     return buf.getvalue()
 
 
-def _bold_width(draw, s, size):
-    """带描边粗体的实际占宽。描边每侧约 2px，留 8px 余量；空串返回 0。"""
-    return draw.textlength(s, font=_font(size)) + 8 if s else 0
+# 字号上限：80×60mm 标签上再大就会显得压格线。
+# 下限 = 原来的标签字号（设计 44px→35px）：文字再长也不缩到看不清，
+# 宁可在下限字号上省略号截断（_draw_fit 负责截断）。
+MAX_FONT_SIZE = _px(108)
+MIN_FONT_SIZE = _px(44)
 
 
-def _lv(draw, x, ymid, label, value, vsize, vcolor, vbold, gap, right_limit=None):
-    """画「标签：值」一行，值紧跟标签宽度排布；right_limit 给定时超宽自动缩字号。"""
-    _text(draw, (x, ymid), label, _px(44), BLACK, anchor="lm")
-    vx = x + draw.textlength(label, font=_font(_px(44))) + gap
-    if right_limit is not None:
-        _draw_fit(draw, (vx, ymid), value, vsize, vcolor, right_limit, bold=vbold)
-    else:
-        _text(draw, (vx, ymid), value, vsize, vcolor, bold=vbold, anchor="lm")
+def _size_cap(row_h: int) -> int:
+    """按可用行高给出的字号上限（字实际高约 0.94×字号，上下各留白）。"""
+    usable = row_h - _px(14)
+    return max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, int(usable / 0.94)))
 
 
-def _draw_fit(draw, xy, s, size, color, right_limit, bold=False):
+def _gap(size: int) -> int:
+    """标签与值之间的间距：字号越大间距略放大，但小字号时保持原 24px。"""
+    return max(_px(30), round(size * 0.5))
+
+
+def _text_w(draw, s: str, size: int, bold: bool = False) -> float:
+    """文本实际占宽（粗体描边每侧多 ~4px）。空串返回 0。"""
+    if not s:
+        return 0.0
+    return draw.textlength(s, font=_font(size)) + (8 if bold else 0)
+
+
+def _fit_size(measure, lo: int, hi: int, avail: float) -> int:
+    """在 [lo, hi] 里二分找满足 measure(size) <= avail 的最大字号。"""
+    if hi < lo:
+        hi = lo
+    if measure(lo) > avail:
+        return lo
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if measure(mid) <= avail:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _fit_text_size(draw, s: str, max_width: float, cap: int,
+                   bold: bool = False, min_size: int | None = None) -> int:
+    """单段文本在 max_width 内的最大字号。"""
+    if not s:
+        return cap
+    lo = min_size if min_size is not None else MIN_FONT_SIZE
+    return _fit_size(lambda size: _text_w(draw, s, size, bold), lo, cap, max_width)
+
+
+def _lv(draw, x, ymid, label, value, cap, right_limit, color, bold=False):
+    """画「标签：值」一行，标签和值一起取能放下的最大字号（受行高和宽度双限制）。"""
+    avail = right_limit - x
+
+    def measure(size: int) -> float:
+        f = _font(size)
+        return (draw.textlength(label, font=f) + _gap(size)
+                + _text_w(draw, value, size, bold))
+
+    size = _fit_size(measure, MIN_FONT_SIZE, cap, avail)
+    _draw_lv(draw, x, ymid, label, value, size, color, bold, right_limit)
+
+
+def _draw_lv(draw, x, ymid, label, value, size, color, bold, right_limit):
+    """按已算好的字号画「标签：值」，值仍超宽时走 _draw_fit 截断保护。"""
+    _text(draw, (x, ymid), label, size, BLACK, anchor="lm")
+    vx = x + draw.textlength(label, font=_font(size)) + _gap(size)
+    _draw_fit(draw, (vx, ymid), value, size, color, right_limit, bold=bold,
+              min_size=size)
+
+
+def _draw_fit(draw, xy, s, size, color, right_limit, bold=False, min_size=None):
     """值太长先缩字号；缩到下限仍放不下就截断加省略号，宁可少字也不能画出标签外。"""
     x, y = xy
     avail = right_limit - x
+    floor = min_size if min_size is not None else MIN_FONT_SIZE
     font = _font(size)
-    while size > _px(24) and draw.textlength(s, font=font) > avail:
-        size -= 2
+    while size > floor and _text_w(draw, s, size, bold) > avail:
+        size -= 1
         font = _font(size)
-    if draw.textlength(s, font=font) > avail:
-        while len(s) > 1 and draw.textlength(s + "…", font=font) > avail:
+    if _text_w(draw, s, size, bold) > avail:
+        while len(s) > 1 and _text_w(draw, s + "…", size, bold) > avail:
             s = s[:-1]
         s += "…"
     draw.text((x, y), s, font=font, fill=color, anchor="lm",
