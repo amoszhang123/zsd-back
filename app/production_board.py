@@ -2,12 +2,11 @@
 
 口径（2026-12-16 确认）：
   * 只统计状态为「正常」的合同；结案/暂停/取消不进大盘，查详情返回 404；
-  * 订单按原状态展示，但「齐备（程序阶段）」归并显示为「待生产」（计数与权重
-    一并按待生产 45% 算）；「出货阶段」只有实际出满（累计出货量 ≥ 工单数量，
-    或 fulfilled_at 且有足额出货）才显示「已完结」，否则展示「待出货」/
-    「待出货（已出 x/y）」；
-  * 合同完成度 = 合同下所有订单的阶段折算百分比算术平均（按订单数，不按数量），
-    四舍五入取整数；状态权重见 STATUS_WEIGHT；
+  * 订单按原状态展示，但「齐备（程序阶段）」归并显示为「待生产」；
+    「出货阶段」只有实际出满（累计出货量 ≥ 工单数量，或 fulfilled_at 且有
+    足额出货）才显示「已完结」，否则展示「待出货」/「待出货（已出 x/y）」；
+  * 合同完成度 = 实际完成度：已完成（已完结）订单数 ÷ 合同订单总数 × 100，
+    四舍五入取整数；没有完成订单的合同就是 0%，不再按阶段权重折算；
   * 订单自身进度只在「生产中」展示：按已完成件数 / 总数算百分比（取整），
     其它状态不下发进度值（前端只显示状态）；
   * 排序：未完结合同按最早未完结订单交期升序（无交期排后），已完结沉底并按
@@ -42,18 +41,6 @@ STATUS_ORDER = (
     "待确认", "备料中", "待生产", "生产中",
     "质检中", "表处中", "终检中", "待出货", "已完结",
 )
-# 阶段折算完成度（%）。「齐备」归并到待生产（45）；已完结只认完成出货。
-STATUS_WEIGHT = {
-    "待确认": 0,
-    "备料中": 15,
-    "待生产": 45,
-    "生产中": 45,
-    "质检中": 60,
-    "表处中": 75,
-    "终检中": 90,
-    "待出货": 95,
-    "已完结": 100,
-}
 # 原状态 → 大盘展示状态（齐备归并到待生产；其它保持原样）
 _STATUS_ALIAS = {"齐备": "待生产"}
 
@@ -88,8 +75,8 @@ def _resolve_status_detail(
     producing_ids: set[str],
     shipped: dict[str, int],
     completed_qty: int = 0,
-) -> tuple[str, str, int, int | None, int]:
-    """返回 (展示原状态, 标准状态键, 合同阶段权重, 订单自身进度%, 已完成件数)。
+) -> tuple[str, str, int | None, int]:
+    """返回 (展示原状态, 标准状态键, 订单自身进度%, 已完成件数)。
 
     * 与 web 订单列表同口径：出货阶段部分出货显示「待出货（已出 done/qty）」；
       完成出货（累计出货量 ≥ 工单数量）才显示「已完结」，否则仍是待出货。
@@ -102,16 +89,14 @@ def _resolve_status_detail(
     # 只有 fulfilled_at 但出货量不足（脏数据/未出完）不算完结，仍按待出货展示。
     fully_shipped = qty > 0 and done >= qty
     if fully_shipped or (order.fulfilled_at and qty <= 0):
-        return "已完结", "已完结", STATUS_WEIGHT["已完结"], None, 0
+        return "已完结", "已完结", None, 0
     if order.current_step == SHIPPING_STEP:
-        weight = STATUS_WEIGHT["待出货"]
         if done > 0:
-            return f"待出货（已出 {done}/{qty}）", "待出货", weight, None, 0
-        return "待出货", "待出货", weight, None, 0
+            return f"待出货（已出 {done}/{qty}）", "待出货", None, 0
+        return "待出货", "待出货", None, 0
     status = resolve_order_status(order, producing_ids)
     status = _STATUS_ALIAS.get(status, status)
-    key = status if status in STATUS_WEIGHT else "待确认"
-    weight = STATUS_WEIGHT[key]
+    key = status if status in STATUS_ORDER else "待确认"
     order_progress: int | None = None
     completed = 0
     if key == "生产中":
@@ -121,7 +106,7 @@ def _resolve_status_detail(
             order_progress = max(0, min(100, int(ratio.quantize(Decimal("1"), rounding=ROUND_HALF_UP))))
         else:
             order_progress = 0
-    return status, key, weight, order_progress, completed
+    return status, key, order_progress, completed
 
 
 def _contract_base(contract: Contract) -> dict[str, Any]:
@@ -194,19 +179,17 @@ def _compute_contract(
     producing_ids: set[str],
     shipped: dict[str, int],
     completed_map: dict[str, int] | None = None,
-) -> tuple[BoardContractOut, list[BoardOrderOut], list[int], datetime | None]:
+) -> tuple[BoardContractOut, list[BoardOrderOut], datetime | None]:
     counts: dict[str, int] = {}
-    weights: list[int] = []
     order_rows: list[BoardOrderOut] = []
     earliest: date | None = None
     latest_fulfilled: datetime | None = None
     completed_map = completed_map or {}
     for o in orders:
-        status, key, weight, order_progress, completed = _resolve_status_detail(
+        status, key, order_progress, completed = _resolve_status_detail(
             o, producing_ids, shipped, completed_map.get(o.id, 0)
         )
         counts[key] = counts.get(key, 0) + 1
-        weights.append(weight)
         if key == "已完结":
             done = int(shipped.get(o.id, 0) or 0)
             qty = int(o.quantity or 0)
@@ -246,12 +229,13 @@ def _compute_contract(
         **_contract_base(contract),
         order_count=len(orders),
         completed_count=completed,
-        progress=_round_pct(sum(weights), len(weights)),
+        # 实际完成度：已完成订单数 / 订单总数（没完成订单就是 0%）
+        progress=_round_pct(completed * 100, len(orders)),
         earliest_deadline=earliest,
         status_counts=status_counts,
         products=products,
     )
-    return card, order_rows, weights, latest_fulfilled
+    return card, order_rows, latest_fulfilled
 
 
 def _contract_sort_key(
@@ -298,23 +282,21 @@ def get_board_overview(db: Session) -> BoardOverviewOut:
     rows: list[tuple[tuple, BoardContractOut]] = []
     total_orders = 0
     total_completed = 0
-    all_weights: list[int] = []
     for c in contracts:
         orders = grouped.get(c.id, [])
-        card, _orders, weights, latest_fulfilled = _compute_contract(
+        card, _orders, latest_fulfilled = _compute_contract(
             c, orders, seq_map, producing_ids, shipped, completed_map
         )
         rows.append((_contract_sort_key(c, card, latest_fulfilled), card))
         total_orders += card.order_count
         total_completed += card.completed_count
-        all_weights.extend(weights)
     rows.sort(key=lambda item: item[0])
     return BoardOverviewOut(
         summary=BoardSummaryOut(
             contract_count=len(contracts),
             order_count=total_orders,
             completed_count=total_completed,
-            progress=_round_pct(sum(all_weights), len(all_weights)),
+            progress=_round_pct(total_completed * 100, total_orders),
         ),
         contracts=[card for _, card in rows],
     )
@@ -336,7 +318,7 @@ def get_contract_detail(db: Session, contract_id: str) -> BoardContractDetailOut
     producing_ids = in_production_order_ids(db, order_ids)
     shipped = shipped_qty_map(db, order_ids)
     completed_map = _completed_qty_map(db, order_ids)
-    card, order_rows, _weights, _latest = _compute_contract(
+    card, order_rows, _latest = _compute_contract(
         contract, orders, seq_map, producing_ids, shipped, completed_map
     )
     order_rows.sort(key=_order_sort_key)

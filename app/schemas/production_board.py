@@ -19,6 +19,7 @@ class BoardContractOut(BaseModel):
     signed_at: date | None = None
     order_count: int = 0
     completed_count: int = 0
+    # 实际完成度 = 已完成（已完结）订单数 / 订单总数 * 100（四舍五入取整）
     progress: int = 0
     # 未完结订单里最早的交期（用于卡片展示与排序；没有未完结单或都没填交期时为 null）
     earliest_deadline: date | None = None
