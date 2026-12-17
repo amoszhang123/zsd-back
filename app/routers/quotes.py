@@ -8,6 +8,7 @@ from app.database import get_db
 from app.models.contract import ContractItem
 from app.models.order import STEP_KEYS, Order, OrderStep
 from app.models.quote import Quote, QuoteItem
+from app.quote_delivery import normalize_delivery
 from app.schemas.quote import (
     QuoteDetail,
     QuoteHistoryRow,
@@ -56,7 +57,7 @@ def _item_out(item: QuoteItem) -> QuoteItemOut:
         price_source=item.price_source or "",
         # 总价 = 报价 × 用量，实时算不落库，避免与手填的报价对不上
         total_price=round(item.price * item.quantity, 2) if item.price is not None else None,
-        delivery=item.delivery,
+        delivery=normalize_delivery(item.delivery),
     )
 
 
@@ -99,7 +100,8 @@ def import_quote(payload: QuoteImport, db: Session = Depends(get_db)):
                 brand=item.brand.strip(),
                 price=item.price,
                 price_source="human" if item.price is not None else "",
-                delivery=item.delivery.strip(),
+                # 兼容旧客户端/直接调用接口传 46380 这类序列号的情况
+                delivery=normalize_delivery(item.delivery),
             )
         )
 
@@ -147,7 +149,7 @@ def update_quote_item(
         # 人工改过/清空后不再是 AI 产出（前端「AI」徽标随之消失）
         item.price_source = "human" if req.price is not None else ""
     if "delivery" in req.model_fields_set:
-        item.delivery = (req.delivery or "").strip()
+        item.delivery = normalize_delivery(req.delivery or "")
 
     db.commit()
     db.refresh(item)

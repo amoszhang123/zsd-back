@@ -245,6 +245,17 @@ def _init_db_locked():
             logging.getLogger(__name__).info("出货日期回填：%s 张送货单", filled)
     except Exception:
         log.exception("出货日期回填失败，不影响启动")
+
+    # 采购单交期列是 Excel 日期单元格时，旧数据被导成了 46380 这类序列号；
+    # 启动时批量转成 YYYY-MM-DD（幂等），旧报价重新打开也能看到日期。
+    try:
+        from app.quote_delivery import backfill_quote_deliveries
+
+        fixed = backfill_quote_deliveries()
+        if fixed:
+            log.info("报价交期回填：%s 条", fixed)
+    except Exception:
+        log.exception("报价交期回填失败，不影响启动")
     log.info("init_db: 初始化完成")
 
 
