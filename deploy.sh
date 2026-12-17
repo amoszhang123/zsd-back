@@ -140,8 +140,10 @@ fi
 
 # 部署失败留下的 0 字节 dump 立即清掉；各保留最近 3 份控制磁盘占用
 find "$BACKUP_DIR" -maxdepth 1 -name 'db_*.sql' -size 0 -delete 2>/dev/null || true
-ls -t "$BACKUP_DIR"/db_*.sql 2>/dev/null | tail -n +4 | xargs -r rm -f
-ls -t "$BACKUP_DIR"/uploads_*.tar.gz 2>/dev/null | tail -n +4 | xargs -r rm -f
+# 注意 set -o pipefail：没有匹配文件时 ls 退出码 2 会经管道让整个脚本触发 ERR
+# 回滚（之前 0 字节 dump 被清掉后没有 db_*.sql，部署直接在这里失败）。必须 || true。
+ls -t "$BACKUP_DIR"/db_*.sql 2>/dev/null | tail -n +4 | xargs -r rm -f || true
+ls -t "$BACKUP_DIR"/uploads_*.tar.gz 2>/dev/null | tail -n +4 | xargs -r rm -f || true
 
 #----------- 3. 构建镜像 -----------#
 info "3/6 构建镜像..."
