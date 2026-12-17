@@ -90,18 +90,24 @@ info "2/6 备份数据库与上传文件..."
 BACKUP_DIR="$APP_DIR/backups"
 mkdir -p "$BACKUP_DIR"
 BACKUP_FILE="$BACKUP_DIR/db_$(date +%Y%m%d_%H%M%S).sql"
+# 只备份应用库（不再 --all-databases 把 mysql 系统库也导进来）
+DB_NAME=$(grep -E '^DB_NAME=' "$APP_DIR/.env" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"' | tr -d "'" | tr -d '\r')
+DB_NAME=${DB_NAME:-factory_erp}
 if $COMPOSE ps db 2>/dev/null | grep -q "Up"; then
-    # --single-transaction/--skip-lock-tables：不锁表做一致性快照。默认的
-    # LOCK TABLES 遇到任何长事务/未提交连接就会一直等，部署像卡死在 2/6；
-    # timeout 兜底保证备份再慢也不会把整个部署无限拦住。
-    # -k 10：docker compose exec 对 SIGTERM 不一定会退，单用 timeout 会一直卡在
-    # 2/6（曾出现 0 字节 dump 挂 4 分钟）。超过时限后 SIGKILL 兜底。
-    if timeout -k 10 "$BACKUP_TIMEOUT" $COMPOSE exec -T db sh -c 'exec mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --single-transaction --skip-lock-tables --quick --all-databases' > "$BACKUP_FILE" 2>/dev/null; then
+    # 先导到容器内 /tmp，再 docker cp 出来：不把几 MB 的 dump 通过 docker exec 的
+    # stdout 实时转发（曾出现连接 Sleep、0 字节 dump 挂死 4 分钟）。
+    # timeout -k 10：docker compose exec 对 SIGTERM 不一定退，超时后 SIGKILL 兜底。
+    TMP_DUMP="/tmp/zsd_db_backup.sql"
+    $COMPOSE exec -T db rm -f "$TMP_DUMP" >/dev/null 2>&1 || true
+    if timeout -k 10 "$BACKUP_TIMEOUT" $COMPOSE exec -T db sh -c 'exec mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --single-transaction --skip-lock-tables --quick --no-tablespaces --routines --triggers --events "$1" > /tmp/zsd_db_backup.sql' _ "$DB_NAME" 2>/dev/null \
+       && $COMPOSE cp "db:$TMP_DUMP" "$BACKUP_FILE" >/dev/null 2>&1; then
+        $COMPOSE exec -T db rm -f "$TMP_DUMP" >/dev/null 2>&1 || true
         ok "数据库已备份: $(basename "$BACKUP_FILE") ($(du -h "$BACKUP_FILE" | cut -f1))"
     else
         RC=$?
+        $COMPOSE exec -T db rm -f "$TMP_DUMP" >/dev/null 2>&1 || true
         rm -f "$BACKUP_FILE"
-        if [ "$RC" = "124" ]; then
+        if [ "$RC" = "124" ] || [ "$RC" = "137" ]; then
             warn "数据库备份超时（${BACKUP_TIMEOUT}s），已跳过并继续部署"
         else
             warn "数据库备份失败（可能首次部署无数据），继续..."
