@@ -25,7 +25,10 @@ class QuickEntryDraftOut(BaseModel):
     invoice_kind: str = ""            # special / general / ''
     invoice_no: str = ""
     supplier: str = ""
+    # 交易/消费日期（记账归属日期，月度统计与对账用）；票面无交易时间时回退为开票日期
     purchase_date: str = ""
+    # 票面开票日期（单独记录，用于发票台账核对，不决定成本归属月份）
+    invoice_date: str = ""
     invoice_amount: float = 0.0
     items: list[QuickEntryItemOut] = []
     duplicate_invoice: bool = False

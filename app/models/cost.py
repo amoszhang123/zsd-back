@@ -140,6 +140,10 @@ class CostInvoice(TenantScoped, Base):
     invoice_no: Mapped[str] = mapped_column(
         String(40), default="", server_default=text("''")
     )
+    # 开票日期（票面「开票日期」）。与 cost_records.purchase_date（业务/交易日期，
+    # 月度成本归集口径）分开：跨月开票时成本按交易日期归属，发票按开票日期核对。
+    # 老票没有这个信息，保持 NULL。
+    invoice_date: Mapped[date | None] = mapped_column(Date, nullable=True)
 
     # 谁传的：小程序记工号（可追责），web 端没有登录态只能记 "web"
     source: Mapped[str] = mapped_column(String(10), default="web")

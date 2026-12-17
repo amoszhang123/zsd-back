@@ -94,6 +94,7 @@ _USER_PROMPT = """请识别这张图片里的单据，严格返回如下结构�
   "doc_type": "vat_special | vat_general | tax_certificate | order | receipt | payroll | other | unknown",
   "confidence": 0.0,
   "invoice_no": "",
+  "invoice_date": "",
   "date": "",
   "counterparty": "",
   "invoice_amount": null,
@@ -116,7 +117,10 @@ _USER_PROMPT = """请识别这张图片里的单据，严格返回如下结构�
 
 二、成本支出类（doc_type 为 vat_special 或 vat_general，填发票字段）：
 - invoice_no：填发票号码（右上角「发票号码」，不含「发票号码：」字样），纯数字/字母。
-- date：填开票日期。
+- invoice_date：填票面「开票日期」（发票上印制的日期）。
+- date：填实际交易/消费日期。优先从票面备注/订单信息里读取明确的交易、下单或支付时间
+  （例如备注「…: 2026-11-16 08:09:16」→ "2026-11-16"）；票面没有明确交易日期就留空字符串，
+  不要拿开票日期代替。这个日期用作成本归属月份，开票日期只做发票台账核对。
 - counterparty：填销售方名称（「销售方信息」里的名称；不要填购买方）。
 - invoice_amount：填「价税合计（小写）」金额（含税总额）。
 - items：按票面「货物或应税劳务、服务名称」逐行提取，最多 50 行：
@@ -180,7 +184,8 @@ def _to_num(value) -> float:
         return 0.0
 
 
-def _to_date_str(value) -> str:
+def _parse_date_str(value) -> str:
+    """从识别结果里取 YYYY-MM-DD；没有可识别日期返回空串（不拿今天兜底）。"""
     s = str(value or "").strip()
     m = re.search(r"(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})", s)
     if not m:
@@ -192,7 +197,11 @@ def _to_date_str(value) -> str:
                 return date(y, mo, d).isoformat()
         except ValueError:
             pass
-    return date.today().isoformat()
+    return ""
+
+
+def _to_date_str(value) -> str:
+    return _parse_date_str(value) or date.today().isoformat()
 
 
 def _pick_category(value, allowed: list[str], default: str = "其他") -> str:
@@ -285,6 +294,12 @@ def _build_draft(db: Session, obj: dict, doc_type: str) -> QuickEntryDraftOut:
     if doc_type in ("vat_special", "vat_general"):
         invoice_kind = "special" if doc_type == "vat_special" else "general"
         invoice_no = _clean_invoice_no(obj.get("invoice_no"))
+        # 交易/消费日期（记账归属）与开票日期分开：备注/订单里有实际交易时间时
+        # 成本计到交易月份，避免 11 月消费 12 月开票的票全部挤进 12 月。
+        invoice_date_str = _parse_date_str(obj.get("invoice_date"))
+        trans_date_str = _parse_date_str(obj.get("date"))
+        purchase_date_str = trans_date_str or invoice_date_str or date.today().isoformat()
+        invoice_date_str = invoice_date_str or purchase_date_str
         items_out: list[QuickEntryItemOut] = []
         for raw in (obj.get("items") or [])[:MAX_ITEMS]:
             if not isinstance(raw, dict):
@@ -337,7 +352,8 @@ def _build_draft(db: Session, obj: dict, doc_type: str) -> QuickEntryDraftOut:
             invoice_kind=invoice_kind,
             invoice_no=invoice_no,
             supplier=counterparty,
-            purchase_date=date_str,
+            purchase_date=purchase_date_str,
+            invoice_date=invoice_date_str,
             invoice_amount=round(invoice_amount, 2),
             items=items_out,
             duplicate_invoice=duplicate,

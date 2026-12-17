@@ -80,6 +80,8 @@ class CostInvoiceOut(BaseModel):
     # 票种：'' 未标注 / special 专票 / general 普票；invoice_no 发票号码
     invoice_kind: str = ""
     invoice_no: str = ""
+    # 开票日期（票面日期）；老票或未填为空。与 purchase_date（业务/交易日期）分开
+    invoice_date: date | None = None
     created_at: datetime
 
 

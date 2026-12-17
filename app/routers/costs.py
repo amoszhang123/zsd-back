@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from sqlalchemy import func
@@ -54,6 +54,21 @@ def _clean_invoice_meta(invoice_kind: str = "", invoice_no: str = "") -> tuple[s
     return kind, no
 
 
+def _clean_invoice_date(value) -> date | None:
+    """发票开票日期：只认合法的 YYYY-MM-DD（或 date 对象），其余当没填。"""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    s = str(value or "").strip()
+    if not s:
+        return None
+    try:
+        return date.fromisoformat(s[:10])
+    except ValueError:
+        return None
+
+
 def _invoice_out(inv: CostInvoice) -> CostInvoiceOut:
     return CostInvoiceOut(
         id=inv.id,
@@ -66,6 +81,7 @@ def _invoice_out(inv: CostInvoice) -> CostInvoiceOut:
         is_formal=bool(inv.is_formal),
         invoice_kind=inv.invoice_kind or "",
         invoice_no=inv.invoice_no or "",
+        invoice_date=inv.invoice_date,
         created_at=inv.created_at,
     )
 
@@ -186,6 +202,7 @@ def attach_invoice(
     is_formal: bool = False,
     invoice_kind: str = "",
     invoice_no: str = "",
+    invoice_date: str = "",
 ) -> CostInvoice:
     """校验、落盘、建行。两个端（web / 小程序）共用这一条路径。
 
@@ -220,6 +237,7 @@ def attach_invoice(
         is_formal=is_formal,
         invoice_kind=_clean_invoice_meta(invoice_kind, invoice_no)[0],
         invoice_no=_clean_invoice_meta(invoice_kind, invoice_no)[1],
+        invoice_date=_clean_invoice_date(invoice_date),
     )
     db.add(invoice)
     record.invoiced = True
@@ -439,6 +457,7 @@ async def upload_batch_invoice(
     is_formal: bool = Form(False),
     invoice_kind: str = Form(""),
     invoice_no: str = Form(""),
+    invoice_date: str = Form(""),
     source: str = "web",
     db: Session = Depends(get_db),
 ):
@@ -472,6 +491,7 @@ async def upload_batch_invoice(
         is_formal=is_formal,
         invoice_kind=_clean_invoice_meta(invoice_kind, invoice_no)[0],
         invoice_no=_clean_invoice_meta(invoice_kind, invoice_no)[1],
+        invoice_date=_clean_invoice_date(invoice_date),
     )
     db.add(invoice)
     # 票到手就标记已开票，否则「只看缺票」永远捞不到它
@@ -717,6 +737,7 @@ async def upload_invoice(
     is_formal: bool = Form(False),
     invoice_kind: str = Form(""),
     invoice_no: str = Form(""),
+    invoice_date: str = Form(""),
     db: Session = Depends(get_db),
 ):
     """上传一张发票图（web 端）。小程序走 /api/mp/costs/{id}/invoices，逻辑同一条。"""
@@ -731,6 +752,7 @@ async def upload_invoice(
         is_formal=is_formal,
         invoice_kind=invoice_kind,
         invoice_no=invoice_no,
+        invoice_date=invoice_date,
     )
     return record_out(db, record)
 
