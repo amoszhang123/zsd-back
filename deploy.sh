@@ -94,7 +94,9 @@ if $COMPOSE ps db 2>/dev/null | grep -q "Up"; then
     # --single-transaction/--skip-lock-tables：不锁表做一致性快照。默认的
     # LOCK TABLES 遇到任何长事务/未提交连接就会一直等，部署像卡死在 2/6；
     # timeout 兜底保证备份再慢也不会把整个部署无限拦住。
-    if timeout "$BACKUP_TIMEOUT" $COMPOSE exec -T db sh -c 'exec mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --single-transaction --skip-lock-tables --quick --all-databases' > "$BACKUP_FILE" 2>/dev/null; then
+    # -k 10：docker compose exec 对 SIGTERM 不一定会退，单用 timeout 会一直卡在
+    # 2/6（曾出现 0 字节 dump 挂 4 分钟）。超过时限后 SIGKILL 兜底。
+    if timeout -k 10 "$BACKUP_TIMEOUT" $COMPOSE exec -T db sh -c 'exec mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --single-transaction --skip-lock-tables --quick --all-databases' > "$BACKUP_FILE" 2>/dev/null; then
         ok "数据库已备份: $(basename "$BACKUP_FILE") ($(du -h "$BACKUP_FILE" | cut -f1))"
     else
         RC=$?
@@ -114,7 +116,7 @@ fi
 UPLOAD_SRC="$APP_DIR/uploads"
 if [ -d "$UPLOAD_SRC" ] && [ -n "$(ls -A "$UPLOAD_SRC" 2>/dev/null)" ]; then
     UPLOAD_FILE="$BACKUP_DIR/uploads_$(date +%Y%m%d_%H%M%S).tar.gz"
-    if timeout "$BACKUP_TIMEOUT" tar czf "$UPLOAD_FILE" -C "$APP_DIR" uploads 2>/dev/null; then
+    if timeout -k 10 "$BACKUP_TIMEOUT" tar czf "$UPLOAD_FILE" -C "$APP_DIR" uploads 2>/dev/null; then
         ok "上传文件已备份: $(basename "$UPLOAD_FILE") ($(du -h "$UPLOAD_FILE" | cut -f1))"
     else
         UPLOAD_RC=$?
