@@ -484,6 +484,40 @@ def list_shipments(contract_id: str | None = None, db: Session = Depends(get_db)
 _STATEMENT_MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
 
 
+def _parse_statement_month(month: str) -> tuple[date, date]:
+    """把 YYYY-MM 解析成 [当月第一天, 下月第一天)，格式不合法直接 400。"""
+    m = _STATEMENT_MONTH_RE.match((month or "").strip())
+    if not m:
+        raise HTTPException(400, "月份格式应为 YYYY-MM")
+    year, mon = int(m.group(1)), int(m.group(2))
+    if not 1 <= mon <= 12:
+        raise HTTPException(400, "月份格式应为 YYYY-MM")
+    first_day = date(year, mon, 1)
+    next_month = (first_day + timedelta(days=32)).replace(day=1)
+    return first_day, next_month
+
+
+def _month_shipments(
+    db: Session, party: str, first_day: date, next_month: date
+) -> list[Shipment]:
+    """该甲方在 [first_day, next_month) 的送货单，按出货日期 + 单号排序。
+
+    月份按 ship_date 归月，空值回退 created_at 的日期；Excel 导出与打印共用，
+    避免两端口径漂移。
+    """
+    ship_day = func.coalesce(Shipment.ship_date, func.date(Shipment.created_at))
+    return (
+        db.query(Shipment)
+        .filter(
+            Shipment.party_a == party,
+            ship_day >= first_day,
+            ship_day < next_month,
+        )
+        .order_by(ship_day, Shipment.doc_no)
+        .all()
+    )
+
+
 @router.get("/statement/export")
 def export_statement_excel(
     party_a: str = Query("", description="甲方（客户全称）"),
@@ -500,27 +534,10 @@ def export_statement_excel(
     party = (party_a or "").strip()
     if not party:
         raise HTTPException(400, "请选择甲方")
-    m = _STATEMENT_MONTH_RE.match((month or "").strip())
-    if not m:
-        raise HTTPException(400, "月份格式应为 YYYY-MM")
-    year, mon = int(m.group(1)), int(m.group(2))
-    if not 1 <= mon <= 12:
-        raise HTTPException(400, "月份格式应为 YYYY-MM")
-    first_day = date(year, mon, 1)
-    next_month = (first_day + timedelta(days=32)).replace(day=1)
+    first_day, next_month = _parse_statement_month(month)
+    year, mon = first_day.year, first_day.month
     last_day = next_month - timedelta(days=1)
-
-    ship_day = func.coalesce(Shipment.ship_date, func.date(Shipment.created_at))
-    picked = (
-        db.query(Shipment)
-        .filter(
-            Shipment.party_a == party,
-            ship_day >= first_day,
-            ship_day < next_month,
-        )
-        .order_by(ship_day, Shipment.doc_no)
-        .all()
-    )
+    picked = _month_shipments(db, party, first_day, next_month)
     if not picked:
         raise HTTPException(404, f"{party} {year}年{mon}月没有出货记录，无法生成对账单")
     rows = _statement_rows(db, picked)
@@ -806,6 +823,66 @@ def _statement_rows(db: Session, shipments: list[Shipment]) -> list[dict]:
                 }
             )
     return rows
+
+
+@public_router.get("/statement/month/print", response_class=HTMLResponse)
+def print_statement_month(
+    party_a: str = Query("", description="甲方（客户全称）"),
+    month: str = Query("", description="月份 YYYY-MM"),
+    title: str | None = None,
+    token: str = Query(default=""),
+    authorization: str = Header(default=""),
+    db: Session = Depends(get_db),
+):
+    """按甲方 + 月份打印对账单（与 Excel 导出同一套聚合口径）。
+
+    路径故意用 /statement/month/print 三层：两层 /statement/print 会撞上
+    shipments.router 的 /{shipment_id}/print（shipment_id="statement"），
+    先匹配到带 AUTH 的旧路由，新标签页带不了 header 直接 401。
+
+    从出货管理「月度对账单」条上的「打印对账单」按钮打开，新标签页直达 URL 带
+    ?token=，所以和单张对账单一样走 public_router + _require_print_token。
+    页面工具条只保留改文件名/打印；没有单张送货单锚点，不需要范围切换。
+    """
+    _require_print_token(token or authorization)
+    party = (party_a or "").strip()
+    if not party:
+        raise HTTPException(400, "请选择甲方")
+    first_day, next_month = _parse_statement_month(month)
+    year, mon = first_day.year, first_day.month
+    picked = _month_shipments(db, party, first_day, next_month)
+    rows = _statement_rows(db, picked) if picked else []
+    total = round(sum(float(r.get("amount") or 0) for r in rows), 2)
+
+    # 供应商抬头：去重后取出现次数最多；全部为空则留空
+    ship_from_counter = Counter(
+        (s.ship_from or "").strip() for s in picked if (s.ship_from or "").strip()
+    )
+    supplier = ship_from_counter.most_common(1)[0][0] if ship_from_counter else ""
+
+    period = f"{year}年{mon}月"
+    short = _short_customer(party)
+    default_title = f"{short}-{period}对账单"
+    if not picked:
+        empty_hint = f"{period}没有 {party} 的出货记录"
+    elif not rows:
+        empty_hint = f"{party} {period}没有出货明细"
+    else:
+        empty_hint = ""
+    return HTMLResponse(
+        content=render_statement(
+            customer=party,
+            supplier=supplier,
+            period=period,
+            rows=rows,
+            total=total,
+            title=(title or "").strip() or default_title,
+            scope="month",
+            month_label=f"{party} · {period}（共 {len(picked)} 张送货单）",
+            single_label="",
+            empty_hint=empty_hint,
+        )
+    )
 
 
 @public_router.get("/{shipment_id}/statement", response_class=HTMLResponse)

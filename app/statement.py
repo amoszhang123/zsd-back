@@ -245,18 +245,22 @@ def _bar(scope: str, month_label: str, single_label: str, title: str) -> str:
     改文件名只动 <title>（决定打印预览标题和「另存为 PDF」的默认名），纸上抬头
     固定是三行，不受影响 —— 所以输入框旁边要写明，否则会以为改的是纸上文字。
     """
-    month_sel = " selected" if scope != "single" else ""
-    single_sel = " selected" if scope == "single" else ""
+    # 月度入口（甲方 + 月份直接打开）没有「单张送货单」可切，就只展示当前范围；
+    # 从送货单列表点进来的页面仍保留整月/仅本单切换。
+    if single_label:
+        scope_block = f"""  <label>对账范围
+    <select onchange="switchScope(this.value)">
+      <option value="month"{" selected" if scope != "single" else ""}>{escape(month_label)}</option>
+      <option value="single"{" selected" if scope == "single" else ""}>{escape(single_label)}</option>
+    </select>
+  </label>
+"""
+    else:
+        scope_block = f'  <span class="tip">{escape(month_label)}</span>\n'
     # </script> 会把内联脚本提前闭合：文件名是 URL 参数，必须转义掉
     title_js = json.dumps(title, ensure_ascii=False).replace("</", "<\\/")
     return f"""<div class="bar">
-  <label>对账范围
-    <select onchange="switchScope(this.value)">
-      <option value="month"{month_sel}>{escape(month_label)}</option>
-      <option value="single"{single_sel}>{escape(single_label)}</option>
-    </select>
-  </label>
-  <label>文件名
+{scope_block}  <label>文件名
     <input id="fn" value="{escape(title)}"
            oninput="renameStatement(this.value)"
            title="只影响打印预览标题和另存 PDF 的默认文件名，纸上的抬头不跟着变">
