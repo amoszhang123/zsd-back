@@ -13,7 +13,7 @@ from app.routers import (
     health, dashboard, orders, contracts, quotes, shipments, production,
     employees, auth, mp, quality, costs, materials, machines, bank, permissions,
     mp_materials, cash, revenue, overview, attendance, audit, drawings, ai,
-    quick_entry, finance,
+    quick_entry, finance, quote_material,
 )
 from app.routers.auth import (
     PLAINTEXT_USERS,
@@ -133,6 +133,8 @@ app.include_router(dashboard.router, dependencies=AUTH)
 app.include_router(orders.router, dependencies=AUTH)
 app.include_router(contracts.router, dependencies=AUTH)
 app.include_router(quotes.router, dependencies=AUTH)
+# 报价图纸材料估价 + 材质价格表（材质价格是共享配置，其余为报价业务数据）
+app.include_router(quote_material.router, dependencies=AUTH)
 app.include_router(shipments.router, dependencies=AUTH)
 # 对账单打印页：浏览器直接打开 URL，带不了 header，改用自己的 ?token= 校验
 app.include_router(shipments.public_router)

@@ -21,6 +21,84 @@ class QuoteImport(BaseModel):
     items: list[QuoteItemIn] = Field(min_length=1)
 
 
+class MaterialPriceIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    aliases: str = ""
+    density: float = Field(default=0, ge=0)
+    price_per_ton: float = Field(default=0, ge=0)
+    remark: str = ""
+    active: bool = True
+
+
+class MaterialPriceUpdate(BaseModel):
+    name: str | None = Field(default=None, max_length=100)
+    aliases: str | None = None
+    density: float | None = Field(default=None, ge=0)
+    price_per_ton: float | None = Field(default=None, ge=0)
+    remark: str | None = None
+    active: bool | None = None
+
+
+class MaterialPriceOut(BaseModel):
+    id: int
+    name: str = ""
+    aliases: str = ""
+    density: float = 0.0
+    price_per_ton: float = 0.0
+    remark: str = ""
+    active: bool = True
+    updated_at: datetime | None = None
+
+
+class QuoteDrawingOut(BaseModel):
+    id: int
+    quote_id: str = ""
+    item_id: int | None = None
+    original_name: str = ""
+    url: str = ""
+    size: int = 0
+    drawing_no: str = ""
+    part_name: str = ""
+    material: str = ""
+    weight_value: float | None = None
+    weight_unit: str = "g"
+    match_by: str = ""
+    note: str = ""
+    created_at: datetime | None = None
+    # 按当前材质价格表 + 报价单上浮比例实时算出的展示值
+    material_price_id: int | None = None
+    material_name: str = ""
+    density: float | None = None
+    price_per_ton: float | None = None
+    weight_kg: float | None = None
+    material_cost: float | None = None
+    estimated_price: float | None = None
+    block_reason: str = ""
+    can_apply: bool = False
+
+
+class QuoteDrawingUpdate(BaseModel):
+    item_id: int | None = None
+    material: str | None = None
+    weight_value: float | None = None
+    weight_unit: str | None = None
+    drawing_no: str | None = None
+    part_name: str | None = None
+
+
+class QuoteApplyIn(BaseModel):
+    markup_percent: float = Field(default=5.0, ge=0, le=1000)
+    drawing_ids: list[int] | None = None
+
+
+class QuoteApplyOut(BaseModel):
+    applied: int = 0
+    total: int = 0
+    markup_percent: float = 5.0
+    skipped: list[dict] = []
+    applied_items: list[int] = []
+
+
 class QuoteItemUpdate(BaseModel):
     """手填字段：报价单价与交期。传 null 表示清空报价。"""
 
@@ -55,6 +133,7 @@ class QuoteSummary(BaseModel):
 
 
 class QuoteDetail(QuoteSummary):
+    material_markup: float = 5.0
     items: list[QuoteItemOut] = []
 
 

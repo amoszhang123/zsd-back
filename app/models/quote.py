@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, Double, ForeignKey, Integer, String
+from sqlalchemy import DateTime, Double, ForeignKey, Integer, String, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base, TenantScoped
@@ -17,6 +17,10 @@ class Quote(TenantScoped, Base):
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     source_file: Mapped[str] = mapped_column(String(200), default="")
+    # 按图纸材料重量估价时的上浮比例（%），默认 5；每次「按图纸计算并写入单价」写入
+    material_markup: Mapped[float] = mapped_column(
+        Double, default=5.0, server_default=text("5")
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
 
     items: Mapped[list["QuoteItem"]] = relationship(
@@ -40,8 +44,9 @@ class QuoteItem(TenantScoped, Base):
     unit: Mapped[str] = mapped_column(String(20), default="")
     brand: Mapped[str] = mapped_column(String(100), default="")
     price: Mapped[float | None] = mapped_column(Double, nullable=True)
-    # 单价来源："" 未标注（历史数据/未填）、"ai" AI 估价写入、"human" 人工填写或改过。
-    # 人工改价（PATCH）会把 "ai" 覆盖成 "human"，前端徽标随之消失。
+    # 单价来源："" 未标注（历史数据/未填）、"ai" AI 估价写入、"material"
+    # 按图纸材料重量算价写入、"human" 人工填写或改过。
+    # 人工改价（PATCH）会把 "ai"/"material" 覆盖成 "human"，前端徽标随之消失。
     price_source: Mapped[str] = mapped_column(String(10), default="")
     delivery: Mapped[str] = mapped_column(String(50), default="")
 

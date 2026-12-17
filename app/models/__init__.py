@@ -17,6 +17,7 @@ from app.models.quality import (
 from app.models.contract_template import ContractTemplate
 from app.models.contract import Contract, ContractItem
 from app.models.quote import Quote, QuoteItem
+from app.models.quote_material import MaterialPrice, QuoteDrawing
 from app.models.shipment import Shipment, ShipmentItem
 from app.models.cost import CostRecord
 from app.models.inventory import (
@@ -48,7 +49,7 @@ __all__ = [
     "OrderContribution",
     "ReworkOrder", "ScrapOrder", "RepairOrder", "QcInspection", "DispositionOwner",
     "Contract", "ContractItem", "ContractTemplate",
-    "Quote", "QuoteItem",
+    "Quote", "QuoteItem", "MaterialPrice", "QuoteDrawing",
     "Shipment", "ShipmentItem",
     "CostRecord",
     "Material", "MaterialMovement", "IssueOrder", "IssueItem",

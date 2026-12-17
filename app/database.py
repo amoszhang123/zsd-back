@@ -256,6 +256,21 @@ def _init_db_locked():
             log.info("报价交期回填：%s 条", fixed)
     except Exception:
         log.exception("报价交期回填失败，不影响启动")
+
+    # 材质价格表首次启动灌入常见牌号密度默认值（单价留 0 待人工维护）
+    try:
+        from app.models.quote_material import MaterialPrice
+        from app.quote_material import seed_material_prices
+
+        session = SessionLocal()
+        try:
+            seeded = seed_material_prices(session)
+            if seeded:
+                log.info("材质价格表初始化：%s 条常见材质（材料单价待维护）", seeded)
+        finally:
+            session.close()
+    except Exception:
+        log.exception("材质价格表初始化失败，不影响启动")
     log.info("init_db: 初始化完成")
 
 

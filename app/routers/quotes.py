@@ -76,6 +76,9 @@ def _summary(quote: Quote) -> QuoteSummary:
 def _detail(quote: Quote) -> QuoteDetail:
     return QuoteDetail(
         **_summary(quote).model_dump(),
+        material_markup=float(
+            quote.material_markup if quote.material_markup is not None else 5.0
+        ),
         items=[_item_out(i) for i in _sorted_items(quote.items)],
     )
 

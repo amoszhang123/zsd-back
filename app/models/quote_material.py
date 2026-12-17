@@ -1,0 +1,59 @@
+"""报价材料成本：材质价格表 + 报价关联的图纸 PDF。"""
+
+from datetime import datetime
+
+from sqlalchemy import Boolean, DateTime, Double, Integer, String
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.database import Base, TenantScoped
+
+
+class MaterialPrice(Base):
+    """材质价格表：牌号 → 密度(g/cm³) + 材料单价(元/吨)。
+
+    报价按图纸标题栏重量算材料成本时查这张表：
+      预估单价 = 重量(吨) × 材料单价(元/吨) × (1 + 上浮%)
+    密度保留用于核对/展示（有重量时不再反推体积）。
+    """
+
+    __tablename__ = "material_prices"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False, default="", index=True)
+    # 别名：逗号/分号分隔，图纸里可能写 6061T6 / AL6061 / SUS304 等
+    aliases: Mapped[str] = mapped_column(String(500), default="")
+    # g/cm³
+    density: Mapped[float] = mapped_column(Double, default=0.0)
+    # 元/吨
+    price_per_ton: Mapped[float] = mapped_column(Double, default=0.0)
+    remark: Mapped[str] = mapped_column(String(300), default="")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.now, onupdate=datetime.now
+    )
+
+
+class QuoteDrawing(TenantScoped, Base):
+    """报价记录单关联的图纸 PDF 及解析结果。
+
+    一个文件一条；item_id 可空（未自动匹配上时人工选）；删除记录同时删本地文件。
+    """
+
+    __tablename__ = "quote_drawings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    quote_id: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    item_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    original_name: Mapped[str] = mapped_column(String(512), default="")
+    # uploads 根目录下的相对路径 quotes/<quote_id>/<uuid>.pdf
+    local_path: Mapped[str] = mapped_column(String(512), default="")
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    drawing_no: Mapped[str] = mapped_column(String(128), default="")
+    part_name: Mapped[str] = mapped_column(String(200), default="")
+    material: Mapped[str] = mapped_column(String(100), default="")
+    # 标题栏重量；unit 为 "g" 或 "kg"，未标单位默认 g（界面可改）
+    weight_value: Mapped[float | None] = mapped_column(Double, nullable=True)
+    weight_unit: Mapped[str] = mapped_column(String(8), default="g")
+    match_by: Mapped[str] = mapped_column(String(16), default="")
+    note: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
