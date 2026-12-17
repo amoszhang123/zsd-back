@@ -1,7 +1,11 @@
+import io
+import re
+from collections import Counter
 from datetime import date, datetime, timedelta
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 
@@ -28,6 +32,7 @@ from app.schemas.shipment import (
     ShipmentOut,
 )
 from app.statement import render_statement
+from app.statement_excel import XLSX_MIME, build_statement_xlsx, statement_filename
 
 router = APIRouter(prefix="/api/shipments", tags=["shipments"])
 
@@ -472,6 +477,80 @@ def list_shipments(contract_id: str | None = None, db: Session = Depends(get_db)
     shipments = query.order_by(Shipment.created_at.desc(), Shipment.id.desc()).all()
     prices = _unit_price_map(db, shipments)
     return [_to_out(s, prices) for s in shipments]
+
+
+_STATEMENT_MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
+
+
+@router.get("/statement/export")
+def export_statement_excel(
+    party_a: str = Query("", description="甲方（客户全称）"),
+    month: str = Query("", description="月份 YYYY-MM"),
+    db: Session = Depends(get_db),
+):
+    """按甲方 + 月份聚合导出对账单 Excel。
+
+    口径与 HTML 对账单（/{id}/statement?scope=month）完全一致：
+      * 月份按送货单的出货日期 ship_date 归月（空值回退 created_at 日期）
+      * 取该甲方当月全部送货单，明细逐单摊平（不合并工单多次出货）
+      * 列、合计、大写金额与打印版一致，直接用于客户对账/财务归档
+    """
+    party = (party_a or "").strip()
+    if not party:
+        raise HTTPException(400, "请选择甲方")
+    m = _STATEMENT_MONTH_RE.match((month or "").strip())
+    if not m:
+        raise HTTPException(400, "月份格式应为 YYYY-MM")
+    year, mon = int(m.group(1)), int(m.group(2))
+    if not 1 <= mon <= 12:
+        raise HTTPException(400, "月份格式应为 YYYY-MM")
+    first_day = date(year, mon, 1)
+    next_month = (first_day + timedelta(days=32)).replace(day=1)
+    last_day = next_month - timedelta(days=1)
+
+    ship_day = func.coalesce(Shipment.ship_date, func.date(Shipment.created_at))
+    picked = (
+        db.query(Shipment)
+        .filter(
+            Shipment.party_a == party,
+            ship_day >= first_day,
+            ship_day < next_month,
+        )
+        .order_by(ship_day, Shipment.doc_no)
+        .all()
+    )
+    if not picked:
+        raise HTTPException(404, f"{party} {year}年{mon}月没有出货记录，无法生成对账单")
+    rows = _statement_rows(db, picked)
+    if not rows:
+        raise HTTPException(404, f"{party} {year}年{mon}月没有出货明细，无法生成对账单")
+    total = round(sum(float(r.get("amount") or 0) for r in rows), 2)
+
+    # 供应商抬头：取这批单上出现次数最多的发货方（正常情况下所有单一致）
+    ship_from_counter = Counter(
+        (s.ship_from or "").strip() for s in picked if (s.ship_from or "").strip()
+    )
+    supplier = ship_from_counter.most_common(1)[0][0] if ship_from_counter else ""
+
+    short = _short_customer(party)
+    period = f"{year}年{mon}月"
+    data = build_statement_xlsx(
+        customer=party,
+        supplier=supplier,
+        period=period,
+        rows=rows,
+        total=total,
+        ship_from=supplier,
+        start_date=first_day.isoformat(),
+        end_date=last_day.isoformat(),
+        doc_count=len(picked),
+    )
+    filename = statement_filename(short, period)
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type=XLSX_MIME,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+    )
 
 
 @router.get("/{shipment_id}", response_model=ShipmentOut)
