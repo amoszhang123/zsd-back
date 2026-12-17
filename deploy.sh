@@ -54,6 +54,16 @@ cd "$APP_DIR"
 [ -f docker-compose.yml ] || { error "找不到 docker-compose.yml"; exit 1; }
 command -v docker >/dev/null || { error "Docker 未安装"; exit 1; }
 
+# 磁盘水位前置检查：部署流程要备份、构建镜像。磁盘写满后 MySQL 连 redo log
+# 都写不进去会直接启动失败（Error 28 No space left on device），比部署失败严重得多。
+# 这里留 1GB 余量；低于该值直接停止，不触发回滚（此时 PREV_COMMIT 还未赋值）。
+AVAIL_KB=$(df -Pk "$APP_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+if [ -n "${AVAIL_KB:-}" ] && [ "$AVAIL_KB" -lt 1048576 ]; then
+    error "磁盘剩余空间不足 1GB（可用 $(df -h "$APP_DIR" | awk 'NR==2 {print $4}')），停止部署"
+    error "请先清理旧备份（backups/ 目录）与悬空镜像（docker system df），再重新执行 ./deploy.sh"
+    exit 1
+fi
+
 # 记录当前版本（用于回滚）
 PREV_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo "")
 
@@ -119,9 +129,10 @@ else
     info "还没有上传文件，跳过"
 fi
 
-# 各保留最近 10 份
-ls -t "$BACKUP_DIR"/db_*.sql 2>/dev/null | tail -n +11 | xargs -r rm -f
-ls -t "$BACKUP_DIR"/uploads_*.tar.gz 2>/dev/null | tail -n +11 | xargs -r rm -f
+# 部署失败留下的 0 字节 dump 立即清掉；各保留最近 3 份控制磁盘占用
+find "$BACKUP_DIR" -maxdepth 1 -name 'db_*.sql' -size 0 -delete 2>/dev/null || true
+ls -t "$BACKUP_DIR"/db_*.sql 2>/dev/null | tail -n +4 | xargs -r rm -f
+ls -t "$BACKUP_DIR"/uploads_*.tar.gz 2>/dev/null | tail -n +4 | xargs -r rm -f
 
 #----------- 3. 构建镜像 -----------#
 info "3/6 构建镜像..."
