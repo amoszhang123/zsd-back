@@ -119,7 +119,7 @@ def build_statement_xlsx(
             c.border = _BORDER
             if col == 6:
                 c.alignment = _CENTER
-                c.number_format = "0.##"
+                c.number_format = "0"
             elif col in (7, 8):
                 c.alignment = _RIGHT
                 c.number_format = "0.00" if col == 7 else "#,##0.00"
@@ -127,47 +127,37 @@ def build_statement_xlsx(
                 c.alignment = _CENTER
         row_no += 1
 
-    # 合计两行
-    total_font = Font(name="宋体", size=10, bold=True)
-    ws.merge_cells(start_row=row_no, start_column=1, end_row=row_no, end_column=5)
-    c = ws.cell(row=row_no, column=1, value="合计（小写）")
-    c.font = total_font
-    c.alignment = Alignment(horizontal="right", vertical="center")
-    c.border = _BORDER
-    ws.merge_cells(start_row=row_no, start_column=6, end_row=row_no, end_column=span)
-    c = ws.cell(row=row_no, column=6, value=round(float(total or 0), 2))
-    c.font = total_font
-    c.alignment = Alignment(horizontal="right", vertical="center")
-    c.number_format = '¥#,##0.00'
-    c.border = _BORDER
+    # 合计两行：整行每一格都描边框（合并单元格只给左上角设边框的话，
+    # Excel 里只显示一个小方框，看起来像少了边框）
+    def _bordered_merge(row: int, c1: int, c2: int, value, *,
+                        align: str = "center", bold: bool = True,
+                        number_format: str = "") -> None:
+        if c2 > c1:
+            ws.merge_cells(start_row=row, start_column=c1, end_row=row, end_column=c2)
+        cell = ws.cell(row=row, column=c1, value=value)
+        cell.font = Font(name="宋体", size=10, bold=bold) if value is not None else Font(name="宋体", size=10)
+        cell.alignment = Alignment(horizontal=align, vertical="center")
+        if number_format:
+            cell.number_format = number_format
+        for cc in range(c1, c2 + 1):
+            ws.cell(row=row, column=cc).border = _BORDER
+
+    # 第 1 行：前 5 列留空（有边框）；「总金额（小写）」占「数量 + 含税单价」两列；
+    # 总金额数值落在「含税总价」列；最后两列留空
+    _bordered_merge(row_no, 1, 5, None)
+    _bordered_merge(row_no, 6, 7, "总金额（小写）", align="right")
+    _bordered_merge(row_no, 8, 8, round(float(total or 0), 2),
+                    align="right", number_format="¥#,##0.00")
+    _bordered_merge(row_no, 9, 10, None)
     row_no += 1
 
-    ws.merge_cells(start_row=row_no, start_column=1, end_row=row_no, end_column=5)
-    c = ws.cell(row=row_no, column=1, value="大写：")
-    c.font = total_font
-    c.alignment = Alignment(horizontal="right", vertical="center")
-    c.border = _BORDER
-    ws.merge_cells(start_row=row_no, start_column=6, end_row=row_no, end_column=span)
-    c = ws.cell(row=row_no, column=6, value=cn_amount(total))
-    c.font = total_font
-    c.alignment = Alignment(horizontal="left", vertical="center")
-    c.border = _BORDER
-    row_no += 2
+    # 第 2 行：同样整行完整边框；大写金额从含税总价列起占 3 列
+    _bordered_merge(row_no, 1, 5, None)
+    _bordered_merge(row_no, 6, 7, "大写：", align="right")
+    _bordered_merge(row_no, 8, 10, cn_amount(total), align="left")
+    row_no += 1
 
-    # 说明行（对账期间 / 张数）
-    note_parts = []
-    if start_date and end_date:
-        note_parts.append(f"对账期间：{start_date} 至 {end_date}")
-    if doc_count:
-        note_parts.append(f"共 {doc_count} 张送货单")
-    if note_parts:
-        ws.merge_cells(start_row=row_no, start_column=1, end_row=row_no, end_column=span)
-        c = ws.cell(row=row_no, column=1, value=" · ".join(note_parts))
-        c.font = Font(name="宋体", size=9, color="666666")
-        c.alignment = Alignment(horizontal="left", vertical="center")
-        row_no += 1
-
-    # 签字行
+    # 签字行（合计后空一行）
     row_no += 1
     ws.merge_cells(start_row=row_no, start_column=1, end_row=row_no, end_column=5)
     c = ws.cell(row=row_no, column=1, value="供应商签字盖章：")
