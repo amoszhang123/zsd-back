@@ -329,7 +329,9 @@ def create_shipment(req: ShipmentCreate, db: Session = Depends(get_db)):
         contract_item = items_by_order.get(entry.order_id)
         if not contract_item:
             raise HTTPException(400, f"工单 {entry.order_id} 不属于合同 {contract.id}")
-        project_key = contract_item.project_no or "未指定项目号"
+        # 没有项目号就留空：之前用「未指定项目号」当分组键，会把这个占位词
+        # 写进送货单/对账单的项目号列；空串同样能分组，不该造一个假项目号。
+        project_key = (contract_item.project_no or "").strip()
         groups.setdefault(project_key, []).append((entry, contract_item))
 
     # 分批出货：出过一部分的单还能接着出，但出满了就不能再出 —— 否则累计数量会
@@ -778,6 +780,10 @@ def _statement_rows(db: Session, shipments: list[Shipment]) -> list[dict]:
 
     rows: list[dict] = []
     for sh in shipments:
+        # 历史送货单里可能已经存了旧的占位词「未指定项目号」：导出对账时按空处理，
+        # 没项目号就不填，不能把占位文字打在客户对账单上。
+        raw_project = (sh.project_no or "").strip()
+        project_no = "" if raw_project == "未指定项目号" else raw_project
         for item in sorted(grouped.get(sh.id, []), key=lambda i: i.seq):
             brand, price = by_project.get(
                 (item.order_id or "", sh.project_no or ""),
@@ -796,7 +802,7 @@ def _statement_rows(db: Session, shipments: list[Shipment]) -> list[dict]:
                     # 备注（订单号）印客户的采购单号：同一客户的采购单号不会重复，
                     # 所以不需要模板里那种 -1 后缀来区分
                     "purchase_no": sh.purchase_no,
-                    "project_no": sh.project_no,
+                    "project_no": project_no,
                 }
             )
     return rows
