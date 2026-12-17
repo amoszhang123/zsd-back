@@ -81,11 +81,11 @@ def _process(db: Session, job: AiJob) -> None:
     job_id = job.id
     db.info["is_test"] = bool(job.is_test)
     try:
-        if job.kind not in ("quote", "program"):
+        if job.kind not in ("quote", "quote_item", "program"):
             raise ai_quote.AiJobError(f"未知的任务类型: {job.kind}")
         if not settings.ai_enabled:
             raise ai_quote.AiJobError("AI 功能未启用（服务器 .env 的 AI_ENABLED=false）")
-        if job.kind == "quote" and not settings.ai_quote_enabled:
+        if job.kind in ("quote", "quote_item") and not settings.ai_quote_enabled:
             raise ai_quote.AiJobError("AI 报价未启用（AI_QUOTE_ENABLED=false）")
         if job.kind == "program" and not settings.ai_program_enabled:
             raise ai_quote.AiJobError("AI 出程序未启用（AI_PROGRAM_ENABLED=true 后生效）")
@@ -103,6 +103,8 @@ def _process(db: Session, job: AiJob) -> None:
         job.step = (
             "正在读取明细并请求模型估价…"
             if job.kind == "quote"
+            else "正在读取该条明细并请求模型估价…"
+            if job.kind == "quote_item"
             else "正在读取图纸与 STEP，准备 AI 编程…"
         )
         db.commit()
@@ -110,6 +112,11 @@ def _process(db: Session, job: AiJob) -> None:
         audit_changes = None
         if job.kind == "quote":
             out = ai_quote.estimate_quote(db, job)
+            result = out["result"]
+            usage = out["usage"]
+            audit_changes = out.get("audit_changes") or []
+        elif job.kind == "quote_item":
+            out = ai_quote.estimate_quote_item(db, job)
             result = out["result"]
             usage = out["usage"]
             audit_changes = out.get("audit_changes") or []
@@ -127,7 +134,7 @@ def _process(db: Session, job: AiJob) -> None:
         job.error = ""
         job.finished_at = _now()
 
-        if job.kind == "quote":
+        if job.kind in ("quote", "quote_item"):
             applied = result.get("applied_count", 0)
             total = result.get("total_count", 0)
             actor = {
@@ -136,16 +143,33 @@ def _process(db: Session, job: AiJob) -> None:
                 "user_kind": job.created_by_kind or "web",
                 "ip": "",
             }
+            if job.kind == "quote_item":
+                quote_id = result.get("quote_id") or (job.target_id or "").split("#", 1)[0]
+                seq = result.get("seq")
+                target_id = quote_id
+                target_label = (
+                    f"报价记录单 {quote_id} 明细 #{seq}"
+                    if seq is not None
+                    else f"报价记录单 {quote_id}"
+                )
+                summary = (
+                    f"AI 单条估价完成：写入 {applied}/{total} 条明细单价"
+                    f"（模型 {job.model}，token {job.prompt_tokens + job.completion_tokens}）"
+                )
+            else:
+                target_id = job.target_id or ""
+                target_label = f"报价记录单 {job.target_id or ''}"
+                summary = (
+                    f"AI 估价完成：写入 {applied}/{total} 条明细单价"
+                    f"（模型 {job.model}，token {job.prompt_tokens + job.completion_tokens}）"
+                )
             audit.record(
                 db,
                 action="ai_estimate",
                 module="quotes",
-                target_id=job.target_id or "",
-                target_label=f"报价记录单 {job.target_id or ''}",
-                summary=(
-                    f"AI 估价完成：写入 {applied}/{total} 条明细单价"
-                    f"（模型 {job.model}，token {job.prompt_tokens + job.completion_tokens}）"
-                ),
+                target_id=target_id,
+                target_label=target_label,
+                summary=summary,
                 changes=audit_changes or [],
                 actor=actor,
             )

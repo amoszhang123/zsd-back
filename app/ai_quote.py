@@ -156,24 +156,13 @@ def _to_price(raw) -> float | None:
     return round(value, 2)
 
 
-def estimate_quote(db: Session, job) -> dict:
-    """执行一次报价估单。不提交事务：由 worker 统一提交。
+def _run_estimate_items(
+    db: Session, job, items: list[QuoteItem]
+) -> tuple[dict, dict, list[dict]]:
+    """对给定明细列表跑一次模型估价并写回单价。不提交事务，由 worker 统一提交。
 
-    返回 {"result": dict, "usage": dict, "audit_changes": list}。
-    抛 AiJobError / LlmError 时调用方负责回滚并标 failed。
+    返回 (result, usage, audit_changes)；整单与单条共用，保证提示词和历史参考口径一致。
     """
-    quote = (
-        db.query(Quote)
-        .options(joinedload(Quote.items))
-        .filter(Quote.id == job.target_id)
-        .first()
-    )
-    if not quote:
-        raise AiJobError(f"报价记录单不存在: {job.target_id}")
-    items = sorted(quote.items, key=lambda i: (i.seq, i.id))
-    if not items:
-        raise AiJobError("报价记录单没有明细")
-
     job.step = "正在整理报价明细与历史合同参考价…"
     db.flush()
 
@@ -249,4 +238,59 @@ def estimate_quote(db: Session, job) -> dict:
         "applied_count": applied,
         "total_count": len(items),
     }
+    return result, usage, audit_changes
+
+
+def estimate_quote(db: Session, job) -> dict:
+    """执行一次整单估价。"""
+    quote = (
+        db.query(Quote)
+        .options(joinedload(Quote.items))
+        .filter(Quote.id == job.target_id)
+        .first()
+    )
+    if not quote:
+        raise AiJobError(f"报价记录单不存在: {job.target_id}")
+    items = sorted(quote.items, key=lambda i: (i.seq, i.id))
+    if not items:
+        raise AiJobError("报价记录单没有明细")
+
+    result, usage, audit_changes = _run_estimate_items(db, job, items)
+    result["quote_id"] = quote.id
+    return {"result": result, "usage": usage, "audit_changes": audit_changes}
+
+
+# 单条明细任务的 target_id 形如 "<quote_id>#<item_id>"
+ITEM_TARGET_SEP = "#"
+
+
+def split_item_target(target_id: str) -> tuple[str, int]:
+    quote_id, sep, raw = (target_id or "").rpartition(ITEM_TARGET_SEP)
+    if not sep or not quote_id:
+        raise AiJobError(f"单条估价任务目标格式错误: {target_id}")
+    try:
+        return quote_id, int(raw)
+    except ValueError:
+        raise AiJobError(f"单条估价任务目标格式错误: {target_id}")
+
+
+def estimate_quote_item(db: Session, job) -> dict:
+    """只给一条明细估价（与整单同口径：材料/数量 + 历史合同参考价）。"""
+    quote_id, item_id = split_item_target(job.target_id or "")
+    quote = (
+        db.query(Quote)
+        .options(joinedload(Quote.items))
+        .filter(Quote.id == quote_id)
+        .first()
+    )
+    if not quote:
+        raise AiJobError(f"报价记录单不存在: {quote_id}")
+    item = next((i for i in quote.items if i.id == item_id), None)
+    if item is None:
+        raise AiJobError(f"报价明细不存在: {item_id}")
+
+    result, usage, audit_changes = _run_estimate_items(db, job, [item])
+    result["quote_id"] = quote_id
+    result["item_id"] = item.id
+    result["seq"] = item.seq
     return {"result": result, "usage": usage, "audit_changes": audit_changes}

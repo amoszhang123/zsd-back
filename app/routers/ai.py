@@ -18,7 +18,7 @@ from app.database import get_db
 from app.models.ai import AiJob
 from app.models.drawing import MATCH_NONE, DrawingFile
 from app.models.order import Order
-from app.models.quote import Quote
+from app.models.quote import Quote, QuoteItem
 from app.routers.auth import get_current_user
 from app.schemas.ai import AiJobOut, AiStatusOut
 
@@ -65,13 +65,8 @@ def ai_status(db: Session = Depends(get_db)) -> AiStatusOut:
     )
 
 
-@router.post("/quotes/{quote_id}/estimate", response_model=AiJobOut)
-def estimate_quote_ai(
-    quote_id: str,
-    user: dict = Depends(_require_quote_module),
-    db: Session = Depends(get_db),
-) -> AiJobOut:
-    """把一张报价记录单加入 AI 估价队列（幂等：已有进行中任务则返回它）。"""
+def _ensure_quote_ai_ready(db: Session) -> None:
+    """报价 AI 的统一前置校验（开关、key、当日额度）。"""
     if not settings.ai_enabled:
         raise HTTPException(400, "AI 功能未启用（服务器 .env 设置 AI_ENABLED=true 并重建容器）")
     if not settings.ai_quote_enabled:
@@ -83,16 +78,69 @@ def estimate_quote_ai(
     if limit > 0 and used >= limit:
         raise HTTPException(429, f"今日 AI token 额度已用完（{used}/{limit}）")
 
+
+def _actor(user: dict) -> tuple[str, str]:
+    actor_id = str(user.get("employee_id") or user.get("username") or user.get("name") or "")
+    actor_name = str(user.get("name") or user.get("username") or "")
+    return actor_id, actor_name
+
+
+@router.post("/quotes/{quote_id}/estimate", response_model=AiJobOut)
+def estimate_quote_ai(
+    quote_id: str,
+    user: dict = Depends(_require_quote_module),
+    db: Session = Depends(get_db),
+) -> AiJobOut:
+    """把一张报价记录单加入 AI 估价队列（幂等：已有进行中任务则返回它）。"""
+    _ensure_quote_ai_ready(db)
     quote = db.query(Quote).filter(Quote.id == quote_id).first()
     if not quote:
         raise HTTPException(404, f"报价记录单不存在: {quote_id}")
 
-    actor_id = str(user.get("employee_id") or user.get("username") or user.get("name") or "")
-    actor_name = str(user.get("name") or user.get("username") or "")
+    actor_id, actor_name = _actor(user)
     job, _created = ai_jobs.enqueue_quote_job(
         db, quote_id, user_id=actor_id, user_name=actor_name, user_kind="web"
     )
     return ai_jobs.job_out(job)
+
+
+@router.post("/quotes/{quote_id}/items/{item_id}/estimate", response_model=AiJobOut)
+def estimate_quote_item_ai(
+    quote_id: str,
+    item_id: int,
+    user: dict = Depends(_require_quote_module),
+    db: Session = Depends(get_db),
+) -> AiJobOut:
+    """只给一条报价明细入队 AI 估价（与整单同一套历史参考/写回口径）。"""
+    _ensure_quote_ai_ready(db)
+    quote = db.query(Quote).filter(Quote.id == quote_id).first()
+    if not quote:
+        raise HTTPException(404, f"报价记录单不存在: {quote_id}")
+    item = (
+        db.query(QuoteItem)
+        .filter(QuoteItem.id == item_id, QuoteItem.quote_id == quote_id)
+        .first()
+    )
+    if not item:
+        raise HTTPException(404, f"报价明细不存在: {item_id}")
+
+    actor_id, actor_name = _actor(user)
+    job, _created = ai_jobs.enqueue_quote_item_job(
+        db, quote_id, item_id, user_id=actor_id, user_name=actor_name, user_kind="web"
+    )
+    return ai_jobs.job_out(job)
+
+
+@router.get("/quotes/{quote_id}/item-jobs/active", response_model=list[AiJobOut])
+def active_quote_item_jobs(
+    quote_id: str,
+    user: dict = Depends(_require_quote_module),
+    db: Session = Depends(get_db),
+) -> list[AiJobOut]:
+    """该报价单还在排队/执行中的单条明细估价任务（刷新或重开抽屉时恢复轮询）。"""
+    return [
+        ai_jobs.job_out(j) for j in ai_jobs.active_item_jobs_for_quote(db, quote_id)
+    ]
 
 
 @router.get("/quotes/{quote_id}/latest-job", response_model=AiJobOut | None)

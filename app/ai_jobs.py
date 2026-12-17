@@ -65,6 +65,53 @@ def enqueue_quote_job(
     return job, True
 
 
+def enqueue_quote_item_job(
+    db: Session,
+    quote_id: str,
+    item_id: int,
+    *,
+    user_id: str,
+    user_name: str,
+    user_kind: str = "web",
+) -> tuple[AiJob, bool]:
+    """单条明细估价入队。整单估价正在跑时直接返回整单任务（它本来就会算这条）。"""
+    existing = active_job_for(db, "quote", quote_id)
+    if existing:
+        return existing, False
+    target = f"{quote_id}#{item_id}"
+    existing = active_job_for(db, "quote_item", target)
+    if existing:
+        return existing, False
+    job = AiJob(
+        kind="quote_item",
+        target_id=target,
+        status="queued",
+        step="排队中，等待 AI worker 领取…",
+        created_by=user_name,
+        created_by_id=user_id,
+        created_by_kind=user_kind,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return job, True
+
+
+def active_item_jobs_for_quote(db: Session, quote_id: str) -> list[AiJob]:
+    """该报价单下还在排队/执行中的单条估价任务（页面重新打开时恢复轮询用）。"""
+    prefix = f"{quote_id}#"
+    return (
+        db.query(AiJob)
+        .filter(
+            AiJob.kind == "quote_item",
+            AiJob.target_id.like(prefix + "%"),
+            AiJob.status.in_(ACTIVE_STATUSES),
+        )
+        .order_by(AiJob.id)
+        .all()
+    )
+
+
 def enqueue_program_job(
     db: Session,
     order_id: str,
