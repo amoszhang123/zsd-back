@@ -42,6 +42,18 @@ LOCKED_WHEN_STOCKED = ("quantity", "category", "spec")
 LOCKED_LABELS = {"quantity": "数量", "category": "类别", "spec": "规格"}
 
 
+def _clean_invoice_meta(invoice_kind: str = "", invoice_no: str = "") -> tuple[str, str]:
+    """票据元数据归一：票种只认 special/general，其余归空；发票号只留字母数字和连字符。"""
+    import re
+
+    kind = (invoice_kind or "").strip().lower()
+    if kind not in ("special", "general"):
+        kind = ""
+    no = re.sub(r"\s+", "", str(invoice_no or ""))
+    no = re.sub(r"[^0-9A-Za-z-]", "", no)[:40]
+    return kind, no
+
+
 def _invoice_out(inv: CostInvoice) -> CostInvoiceOut:
     return CostInvoiceOut(
         id=inv.id,
@@ -52,6 +64,8 @@ def _invoice_out(inv: CostInvoice) -> CostInvoiceOut:
         source=inv.source,
         uploaded_by=inv.uploaded_by,
         is_formal=bool(inv.is_formal),
+        invoice_kind=inv.invoice_kind or "",
+        invoice_no=inv.invoice_no or "",
         created_at=inv.created_at,
     )
 
@@ -170,6 +184,8 @@ def attach_invoice(
     source: str,
     uploaded_by: str,
     is_formal: bool = False,
+    invoice_kind: str = "",
+    invoice_no: str = "",
 ) -> CostInvoice:
     """校验、落盘、建行。两个端（web / 小程序）共用这一条路径。
 
@@ -202,6 +218,8 @@ def attach_invoice(
         source=source,
         uploaded_by=uploaded_by,
         is_formal=is_formal,
+        invoice_kind=_clean_invoice_meta(invoice_kind, invoice_no)[0],
+        invoice_no=_clean_invoice_meta(invoice_kind, invoice_no)[1],
     )
     db.add(invoice)
     record.invoiced = True
@@ -419,6 +437,8 @@ async def upload_batch_invoice(
     batch_id: int,
     file: UploadFile = File(...),
     is_formal: bool = Form(False),
+    invoice_kind: str = Form(""),
+    invoice_no: str = Form(""),
     source: str = "web",
     db: Session = Depends(get_db),
 ):
@@ -450,6 +470,8 @@ async def upload_batch_invoice(
         source=source,
         uploaded_by=audit.current_actor(db).get("user_name", "")[:50],
         is_formal=is_formal,
+        invoice_kind=_clean_invoice_meta(invoice_kind, invoice_no)[0],
+        invoice_no=_clean_invoice_meta(invoice_kind, invoice_no)[1],
     )
     db.add(invoice)
     # 票到手就标记已开票，否则「只看缺票」永远捞不到它
@@ -693,6 +715,8 @@ async def upload_invoice(
     record_id: int,
     file: UploadFile = File(...),
     is_formal: bool = Form(False),
+    invoice_kind: str = Form(""),
+    invoice_no: str = Form(""),
     db: Session = Depends(get_db),
 ):
     """上传一张发票图（web 端）。小程序走 /api/mp/costs/{id}/invoices，逻辑同一条。"""
@@ -705,6 +729,8 @@ async def upload_invoice(
         source="web",
         uploaded_by="web",
         is_formal=is_formal,
+        invoice_kind=invoice_kind,
+        invoice_no=invoice_no,
     )
     return record_out(db, record)
 

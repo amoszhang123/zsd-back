@@ -77,6 +77,9 @@ class CostInvoiceOut(BaseModel):
     # 正式发票（增值税专票/普票）。false = 收据/送货单/小票，财务不认账的那种。
     # 「无正式票」筛选现在是「没有任何一张正式发票」。
     is_formal: bool = False
+    # 票种：'' 未标注 / special 专票 / general 普票；invoice_no 发票号码
+    invoice_kind: str = ""
+    invoice_no: str = ""
     created_at: datetime
 
 

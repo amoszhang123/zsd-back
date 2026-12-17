@@ -2779,15 +2779,23 @@ async def mp_upload_batch_invoice(
     batch_id: int,
     file: UploadFile = File(...),
     is_formal: bool = Form(False),
+    invoice_kind: str = Form(""),
+    invoice_no: str = Form(""),
     user=Depends(_get_mp_user),
     db: Session = Depends(get_db),
 ):
-    """给采购单传发票（手机拍照/相册）。校验与落盘走 web 同一个实现。"""
+    """给采购单传发票（手机拍照/相册/拍照识别入账）。校验与落盘走 web 同一个实现。"""
     _require_admin(user, db, "成本管理")
     # is_formal 必须显式传：直接调路由函数时它的默认值是 Form 对象而不是 bool，
-    # 交给 SQLAlchemy 写 Boolean 列会炸。
+    # 交给 SQLAlchemy 写 Boolean 列会炸。invoice_kind/invoice_no 同理显式透传。
     return await upload_batch_invoice(
-        batch_id, file, is_formal=is_formal, source="mp", db=db
+        batch_id,
+        file,
+        is_formal=is_formal,
+        invoice_kind=invoice_kind,
+        invoice_no=invoice_no,
+        source="mp",
+        db=db,
     )
 
 
@@ -2825,6 +2833,8 @@ async def mp_upload_cost_invoice(
     cost_id: int,
     file: UploadFile = File(...),
     is_formal: bool = Form(False),
+    invoice_kind: str = Form(""),
+    invoice_no: str = Form(""),
     user=Depends(_get_mp_user),
     db: Session = Depends(get_db),
 ):
@@ -2839,6 +2849,8 @@ async def mp_upload_cost_invoice(
         source="mp",
         uploaded_by=f"{emp.id} {emp.name}".strip(),
         is_formal=is_formal,
+        invoice_kind=invoice_kind,
+        invoice_no=invoice_no,
     )
     return record_out(db, record)
 

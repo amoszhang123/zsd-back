@@ -153,6 +153,46 @@ def chat_raw(
     return message, _usage_of(data)
 
 
+def chat_image_json(
+    image_b64: str,
+    media_type: str,
+    *,
+    prompt: str,
+    system: str = "",
+    model: str | None = None,
+    temperature: float = 0.0,
+    max_tokens: int = 4096,
+    timeout: float | None = None,
+) -> tuple[dict, dict]:
+    """多模态图片输入 → JSON 对象（DeepSeek deepseek-flash 等 OpenAI 兼容视觉模型）。
+
+    图片以 data URL 内联发送（不传外部 URL，不依赖对方抓取）。
+    返回值与 chat_json 相同：(解析后的对象, usage)。
+    """
+    messages: list[dict] = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append(
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{media_type};base64,{image_b64}"},
+                },
+            ],
+        }
+    )
+    return chat_json(
+        messages,
+        model=model or settings.vision_model or "deepseek-flash",
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout=timeout,
+    )
+
+
 def chat_json(
     messages: list[dict],
     *,

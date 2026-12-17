@@ -131,6 +131,16 @@ class CostInvoice(TenantScoped, Base):
         Boolean, default=False, server_default=text("0"), index=True
     )
 
+    # 票种：'' 未标注 / 'special' 增值税专用发票 / 'general' 增值税普通发票。
+    # 旧版只有 is_formal 布尔；新版保留 is_formal 兼容旧筛选，另记票种供展示与识别。
+    invoice_kind: Mapped[str] = mapped_column(
+        String(12), default="", server_default=text("''")
+    )
+    # 发票号码（数电票 20 位等）。只用于展示与重复票提示，不设唯一约束。
+    invoice_no: Mapped[str] = mapped_column(
+        String(40), default="", server_default=text("''")
+    )
+
     # 谁传的：小程序记工号（可追责），web 端没有登录态只能记 "web"
     source: Mapped[str] = mapped_column(String(10), default="web")
     uploaded_by: Mapped[str] = mapped_column(String(50), default="")

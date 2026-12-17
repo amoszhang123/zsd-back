@@ -79,6 +79,50 @@ def _safe_filename(name: str) -> str:
     return cleaned[:200] or "未命名图片"
 
 
+def probe_image(data: bytes) -> tuple[str, str]:
+    """校验一张图片但不落盘，返回 (扩展名, MIME)。
+
+    口径与 save_image 完全一致（空/2MB/文件头/Pillow 结构/像素上限），
+    供 AI 拍照识别接口复用：识别阶段不存文件，只在确认入账后才走 save_image。
+    """
+    if not data:
+        raise HTTPException(400, "上传的文件是空的，请重新选择图片")
+
+    if len(data) > MAX_INVOICE_BYTES:
+        mb = len(data) / 1024 / 1024
+        raise HTTPException(
+            413,
+            f"这张图 {mb:.1f}MB，超过单张 2MB 的上限。"
+            "请在手机上重新拍一张（相机会自动压缩），或先截屏再上传。",
+        )
+
+    kind = _sniff(data)
+    if kind is None:
+        raise HTTPException(
+            400,
+            "只支持 JPG / PNG / WebP 图片。"
+            "如果这是电子发票（PDF），请先截屏保存成图片再上传。",
+        )
+    ext, content_type = kind
+
+    try:
+        with Image.open(io.BytesIO(data)) as probe:
+            width, height = probe.size
+            probe.verify()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            400, "这张图打不开（文件可能已损坏或不是真正的图片），请重新拍照或截图上传"
+        ) from exc
+
+    if width * height > MAX_INVOICE_PIXELS:
+        raise HTTPException(
+            400,
+            f"图片分辨率 {width}×{height} 太大了，请用手机直接拍摄原图"
+            "（不要上传扫描件原图或从相册二次导出的大图）",
+        )
+    return ext, content_type
+
+
 def save_image(data: bytes, original_name: str = "", subdir: str = INVOICE_DIR) -> dict:
     """校验并保存一张图片，返回可直接写进 *_invoices / *_vouchers 的字段。
 

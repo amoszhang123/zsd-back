@@ -53,6 +53,11 @@ class Settings(BaseSettings):
     # docker compose up -d 才生效（restart 不会重读 env_file）。
     # 关掉时所有 AI 接口返回「未启用」、worker 把已排队任务标 failed，其它功能不受影响。
     ai_enabled: bool = False
+    # ---- AI 拍照记账（小程序经营管理：发票/小票/工资单照片 → 自动填单） ----
+    # 独立开关，默认关；需同时 AI_ENABLED=true 且已配 LLM_API_KEY。
+    # 模型用 DeepSeek 多模态视觉模型（与文本模型 llm_model 分开配置）。
+    ai_ocr_enabled: bool = False
+    vision_model: str = "deepseek-flash"
     # 分项开关：总开关打开后才看这两个
     ai_quote_enabled: bool = True
     ai_program_enabled: bool = False
