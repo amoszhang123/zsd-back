@@ -4,7 +4,14 @@ from sqlalchemy.orm import Session, sessionmaker, DeclarativeBase, Mapped, mappe
 
 from app.config import settings
 
-engine = create_engine(settings.database_url, pool_pre_ping=True, pool_recycle=3600)
+# connect_timeout 防止数据库抖动时启动阶段无限卡在 TCP/握手（默认无超时，
+# 健康检查只会看到一直 Waiting for application startup）。
+engine = create_engine(
+    settings.database_url,
+    pool_pre_ping=True,
+    pool_recycle=3600,
+    connect_args={"connect_timeout": 10},
+)
 SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 
 
@@ -94,6 +101,36 @@ def get_db(authorization: str = Header("")):
 
 
 def init_db():
+    """服务启动初始化。
+
+    gunicorn 多 worker 同时启动时，每个 worker 都会进 lifespan 跑一遍 init_db。
+    建表/补列/历史回填同时并发会在表上抢锁（此前 4 个 worker 一起卡在
+    Waiting for application startup 的典型原因）。这里用容器内文件锁串行化：
+    第一个 worker 完整跑完，后面的拿到锁时库已经是最新，秒过。
+    """
+    import fcntl
+    import os
+    import tempfile
+
+    lock_file = None
+    try:
+        lock_file = open(os.path.join(tempfile.gettempdir(), "zsd_init_db.lock"), "w")
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        _init_db_locked()
+    finally:
+        if lock_file is not None:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            lock_file.close()
+
+
+def _init_db_locked():
+    import logging
+
+    log = logging.getLogger("uvicorn.error")
+    log.info("init_db: 连接数据库并建库...")
     import pymysql
     conn = pymysql.connect(
         host=settings.db_host,
@@ -101,6 +138,7 @@ def init_db():
         user=settings.db_user,
         password=settings.db_password,
         charset="utf8mb4",
+        connect_timeout=10,
     )
     try:
         with conn.cursor() as cur:
@@ -132,14 +170,16 @@ def init_db():
         conn.close()
 
     # 建表：多 worker 并发时会撞 "Table already exists"，忽略即可
+    log.info("init_db: create_all 建表...")
     try:
         from app.models import order, production
         Base.metadata.create_all(bind=engine)
     except Exception as e:
-        import logging
-        logging.warning("create_all 并发冲突，已忽略: %s", e)
+        log.warning("create_all 并发冲突，已忽略: %s", e)
 
+    log.info("init_db: ensure_schema 补列检查...")
     ensure_schema()
+    log.info("init_db: 历史回填开始...")
 
     # 工单号（work_orders.code，14 位开单时间戳）是后加的列：ensure_schema 只能把它
     # 补成空串，历史单还得在这里补齐，否则旧单在界面上会显示成空工单号。
@@ -191,9 +231,8 @@ def init_db():
 
             logging.getLogger(__name__).info("出货日期回填：%s 张送货单", filled)
     except Exception:
-        import logging
-
-        logging.getLogger(__name__).exception("出货日期回填失败，不影响启动")
+        log.exception("出货日期回填失败，不影响启动")
+    log.info("init_db: 初始化完成")
 
 
 def _column_ddl(table: str, col) -> str:

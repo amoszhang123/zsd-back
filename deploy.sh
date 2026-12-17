@@ -10,8 +10,9 @@ APP_DIR="/opt/zsd-back"
 BRANCH="${1:-main}"
 COMPOSE="docker compose"
 HEALTH_URL="http://127.0.0.1:8000/health"
-HEALTH_RETRY=12          # 健康检查重试次数
+HEALTH_RETRY=24          # 健康检查重试次数（4 worker 冷启动可能较慢，给到 2 分钟）
 HEALTH_INTERVAL=5        # 每次间隔秒数
+BACKUP_TIMEOUT=120       # mysqldump / 上传文件打包超时秒数，避免部署卡死在备份环节
 LOG_KEEP_DAYS=7          # 部署日志保留天数
 
 #----------- 颜色 -----------#
@@ -80,11 +81,19 @@ BACKUP_DIR="$APP_DIR/backups"
 mkdir -p "$BACKUP_DIR"
 BACKUP_FILE="$BACKUP_DIR/db_$(date +%Y%m%d_%H%M%S).sql"
 if $COMPOSE ps db 2>/dev/null | grep -q "Up"; then
-    if $COMPOSE exec -T db sh -c 'exec mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --all-databases' > "$BACKUP_FILE" 2>/dev/null; then
+    # --single-transaction/--skip-lock-tables：不锁表做一致性快照。默认的
+    # LOCK TABLES 遇到任何长事务/未提交连接就会一直等，部署像卡死在 2/6；
+    # timeout 兜底保证备份再慢也不会把整个部署无限拦住。
+    if timeout "$BACKUP_TIMEOUT" $COMPOSE exec -T db sh -c 'exec mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --single-transaction --skip-lock-tables --quick --all-databases' > "$BACKUP_FILE" 2>/dev/null; then
         ok "数据库已备份: $(basename "$BACKUP_FILE") ($(du -h "$BACKUP_FILE" | cut -f1))"
     else
-        warn "数据库备份失败（可能首次部署无数据），继续..."
+        RC=$?
         rm -f "$BACKUP_FILE"
+        if [ "$RC" = "124" ]; then
+            warn "数据库备份超时（${BACKUP_TIMEOUT}s），已跳过并继续部署"
+        else
+            warn "数据库备份失败（可能首次部署无数据），继续..."
+        fi
     fi
 else
     warn "数据库容器未运行，跳过备份"
@@ -95,11 +104,16 @@ fi
 UPLOAD_SRC="$APP_DIR/uploads"
 if [ -d "$UPLOAD_SRC" ] && [ -n "$(ls -A "$UPLOAD_SRC" 2>/dev/null)" ]; then
     UPLOAD_FILE="$BACKUP_DIR/uploads_$(date +%Y%m%d_%H%M%S).tar.gz"
-    if tar czf "$UPLOAD_FILE" -C "$APP_DIR" uploads 2>/dev/null; then
+    if timeout "$BACKUP_TIMEOUT" tar czf "$UPLOAD_FILE" -C "$APP_DIR" uploads 2>/dev/null; then
         ok "上传文件已备份: $(basename "$UPLOAD_FILE") ($(du -h "$UPLOAD_FILE" | cut -f1))"
     else
-        warn "上传文件备份失败，继续..."
+        UPLOAD_RC=$?
         rm -f "$UPLOAD_FILE"
+        if [ "$UPLOAD_RC" = "124" ]; then
+            warn "上传文件备份超时（${BACKUP_TIMEOUT}s），已跳过并继续部署"
+        else
+            warn "上传文件备份失败，继续..."
+        fi
     fi
 else
     info "还没有上传文件，跳过"
@@ -158,8 +172,10 @@ echo ""
 if [ "$HEALTHY" = true ]; then
     ok "健康检查通过: $HEALTH_URL"
 else
-    error "健康检查失败！最近日志："
-    $COMPOSE logs --tail=30 web
+    error "健康检查失败！容器状态与最近日志："
+    $COMPOSE ps || true
+    echo "-----"
+    $COMPOSE logs --tail=80 web || true
     exit 1        # 触发 trap 回滚
 fi
 
