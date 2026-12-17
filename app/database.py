@@ -130,44 +130,57 @@ def _init_db_locked():
     import logging
 
     log = logging.getLogger("uvicorn.error")
-    log.info("init_db: 连接数据库并建库...")
+    log.info("init_db: 连接数据库...")
     import pymysql
-    conn = pymysql.connect(
-        host=settings.db_host,
-        port=settings.db_port,
-        user=settings.db_user,
-        password=settings.db_password,
-        charset="utf8mb4",
-        connect_timeout=10,
-    )
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"CREATE DATABASE IF NOT EXISTS `{settings.db_name}` "
-                "DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-            )
-        conn.commit()
-    except pymysql.err.OperationalError as exc:
-        # 1044/1045 = 当前账号没有建库权限。
-        #
-        # 这是**正常配置**，不是故障：生产用的是最小权限账号（只授权到
-        # factory_erp.*），库由运维在部署时建好，应用只需要能读写这个库。
-        # 以前用 root 所以从未触发；换成专用账号后，如果这里抛出去，
-        # lifespan 失败会让整个服务起不来 —— 一个「没权限建库」把服务搞挂，
-        # 排查方向还容易跑偏到连接串和密码上。
-        #
-        # 库真的不存在时，后面的 create_all 会报错，那时错误信息更具体。
-        if exc.args and exc.args[0] in (1044, 1045):
-            import logging
 
-            logging.getLogger("uvicorn.error").info(
-                "当前账号无建库权限（属最小权限配置），跳过 CREATE DATABASE；"
-                "如首次部署请先用 root 建好库 %s", settings.db_name
-            )
-        else:
+    # 先直接用目标库连一次：库存在时完全不做 DDL。
+    # 以前每次启动都执行 CREATE DATABASE IF NOT EXISTS，4 个 gunicorn worker
+    # 同时跑会在 MySQL 里互相卡 schema metadata lock（曾有 4 条 CREATE DATABASE
+    # 卡 1000+ 秒，导致全部 worker 停在 Waiting for application startup）。
+    try:
+        probe = pymysql.connect(
+            host=settings.db_host,
+            port=settings.db_port,
+            user=settings.db_user,
+            password=settings.db_password,
+            database=settings.db_name,
+            charset="utf8mb4",
+            connect_timeout=10,
+        )
+        probe.close()
+        log.info("init_db: 数据库已存在，跳过 CREATE DATABASE")
+    except pymysql.err.OperationalError as exc:
+        code = exc.args[0] if exc.args else None
+        if code not in (1049, 1044, 1045):
             raise
-    finally:
-        conn.close()
+        # 1049 库不存在 → 尝试建库；1044/1045 无权限 → 沿用原逻辑记录提示，
+        # 让后面的 create_all 报出更具体的错误（生产用最小权限账号是正常配置）。
+        conn = pymysql.connect(
+            host=settings.db_host,
+            port=settings.db_port,
+            user=settings.db_user,
+            password=settings.db_password,
+            charset="utf8mb4",
+            connect_timeout=10,
+        )
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"CREATE DATABASE IF NOT EXISTS `{settings.db_name}` "
+                    "DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+                )
+            conn.commit()
+            log.info("init_db: 已创建数据库 %s", settings.db_name)
+        except pymysql.err.OperationalError as create_exc:
+            if create_exc.args and create_exc.args[0] in (1044, 1045):
+                log.info(
+                    "当前账号无建库权限（属最小权限配置），跳过 CREATE DATABASE；"
+                    "如首次部署请先用 root 建好库 %s", settings.db_name
+                )
+            else:
+                raise
+        finally:
+            conn.close()
 
     # 建表：多 worker 并发时会撞 "Table already exists"，忽略即可
     log.info("init_db: create_all 建表...")
