@@ -1,4 +1,7 @@
-FROM docker.1ms.run/library/python:3.12-slim
+# 基础镜像源：原来用 docker.1ms.run，服务器上拉取 30MB 层长时间 0B/超时（部署卡在
+# build 第一步）。换成和 mysql 同源的 daocloud 镜像；仍可用 build-arg PYTHON_IMAGE 覆盖。
+ARG PYTHON_IMAGE=docker.m.daocloud.io/library/python:3.12-slim
+FROM ${PYTHON_IMAGE}
 
 WORKDIR /app
 
