@@ -13,7 +13,7 @@ from app.routers import (
     health, dashboard, orders, contracts, quotes, shipments, production,
     employees, auth, mp, quality, costs, materials, machines, bank, permissions,
     mp_materials, cash, revenue, overview, attendance, audit, drawings, ai,
-    quick_entry,
+    quick_entry, finance,
 )
 from app.routers.auth import (
     PLAINTEXT_USERS,
@@ -165,6 +165,8 @@ app.include_router(ai.router, dependencies=AUTH)
 # 小程序经营管理：拍照识别记账（用 mp token，管理员门禁在路由内部 _require_admin；
 # 不能套 AUTH，那是 web 端登录态检查，会把小程序 token 判成未登录）
 app.include_router(quick_entry.router)
+# 财务管理（小程序独立页）：管理身份可看总览/票据/待报销，批量报销仅超管
+app.include_router(finance.router)
 
 # 发票图片：直接按 /api/uploads/invoices/2026/11/<uuid>.jpg 直出。
 # 挂在 /api 前缀下是为了复用现有反代（线上 /api 已经指向本服务），
