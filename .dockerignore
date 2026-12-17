@@ -8,5 +8,12 @@ __pycache__/
 *.md
 *.sqlite
 *.db
+*.sql
+*.tar.gz
 .DS_Store
 tests/
+# 运行时挂载目录，不进镜像：uploads 57M、backups 每次部署的 3 份备份曾把
+# 构建上下文撑到 310MB，拖慢每次 build 且把发票图/数据库备份打进镜像层。
+backups/
+uploads/
+deploy.log

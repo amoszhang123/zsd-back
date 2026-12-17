@@ -12,7 +12,8 @@ COMPOSE="docker compose"
 HEALTH_URL="http://127.0.0.1:8000/health"
 HEALTH_RETRY=24          # 健康检查重试次数（4 worker 冷启动可能较慢，给到 2 分钟）
 HEALTH_INTERVAL=5        # 每次间隔秒数
-BACKUP_TIMEOUT=120       # mysqldump / 上传文件打包超时秒数，避免部署卡死在备份环节
+DB_BACKUP_TIMEOUT=30     # mysqldump 超时秒数：正常 5M 库几秒导完，30s 还不出说明卡住了
+UPLOAD_BACKUP_TIMEOUT=120  # uploads 打包超时（随图片量增长，留宽裕）
 LOG_KEEP_DAYS=7          # 部署日志保留天数
 
 #----------- 颜色 -----------#
@@ -99,7 +100,7 @@ if $COMPOSE ps db 2>/dev/null | grep -q "Up"; then
     # timeout -k 10：docker compose exec 对 SIGTERM 不一定退，超时后 SIGKILL 兜底。
     TMP_DUMP="/tmp/zsd_db_backup.sql"
     $COMPOSE exec -T db rm -f "$TMP_DUMP" >/dev/null 2>&1 || true
-    if timeout -k 10 "$BACKUP_TIMEOUT" $COMPOSE exec -T db sh -c 'exec mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --single-transaction --skip-lock-tables --quick --no-tablespaces --routines --triggers --events "$1" > /tmp/zsd_db_backup.sql' _ "$DB_NAME" 2>/dev/null \
+    if timeout -k 10 "$DB_BACKUP_TIMEOUT" $COMPOSE exec -T db sh -c 'exec mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --single-transaction --skip-lock-tables --quick --no-tablespaces --routines --triggers --events "$1" > /tmp/zsd_db_backup.sql' _ "$DB_NAME" 2>/dev/null \
        && $COMPOSE cp "db:$TMP_DUMP" "$BACKUP_FILE" >/dev/null 2>&1; then
         $COMPOSE exec -T db rm -f "$TMP_DUMP" >/dev/null 2>&1 || true
         ok "数据库已备份: $(basename "$BACKUP_FILE") ($(du -h "$BACKUP_FILE" | cut -f1))"
@@ -108,7 +109,7 @@ if $COMPOSE ps db 2>/dev/null | grep -q "Up"; then
         $COMPOSE exec -T db rm -f "$TMP_DUMP" >/dev/null 2>&1 || true
         rm -f "$BACKUP_FILE"
         if [ "$RC" = "124" ] || [ "$RC" = "137" ]; then
-            warn "数据库备份超时（${BACKUP_TIMEOUT}s），已跳过并继续部署"
+            warn "数据库备份超时（${DB_BACKUP_TIMEOUT}s），已跳过并继续部署"
         else
             warn "数据库备份失败（可能首次部署无数据），继续..."
         fi
@@ -122,13 +123,13 @@ fi
 UPLOAD_SRC="$APP_DIR/uploads"
 if [ -d "$UPLOAD_SRC" ] && [ -n "$(ls -A "$UPLOAD_SRC" 2>/dev/null)" ]; then
     UPLOAD_FILE="$BACKUP_DIR/uploads_$(date +%Y%m%d_%H%M%S).tar.gz"
-    if timeout -k 10 "$BACKUP_TIMEOUT" tar czf "$UPLOAD_FILE" -C "$APP_DIR" uploads 2>/dev/null; then
+    if timeout -k 10 "$UPLOAD_BACKUP_TIMEOUT" tar czf "$UPLOAD_FILE" -C "$APP_DIR" uploads 2>/dev/null; then
         ok "上传文件已备份: $(basename "$UPLOAD_FILE") ($(du -h "$UPLOAD_FILE" | cut -f1))"
     else
         UPLOAD_RC=$?
         rm -f "$UPLOAD_FILE"
         if [ "$UPLOAD_RC" = "124" ]; then
-            warn "上传文件备份超时（${BACKUP_TIMEOUT}s），已跳过并继续部署"
+            warn "上传文件备份超时（${UPLOAD_BACKUP_TIMEOUT}s），已跳过并继续部署"
         else
             warn "上传文件备份失败，继续..."
         fi
