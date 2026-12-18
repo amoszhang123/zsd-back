@@ -233,7 +233,7 @@ def refresh_material_prices_ai(
         tokens = int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
         audit.record(
             db,
-            action="material_price_ai",
+            action="material_ai",
             module="quotes",
             target_id="material_prices",
             target_label="材质价格表",
