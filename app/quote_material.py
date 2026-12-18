@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import logging
 import math
 import re
@@ -338,6 +339,102 @@ def parse_drawing_pdf(data: bytes, prices: list[MaterialPrice], filename: str = 
         log.warning("解析报价图纸 PDF 失败 %s: %s", filename, exc)
         base["note"] = f"PDF 解析失败：{str(exc)[:200]}"
         return base
+
+
+# ---------------------------------------------------------------- 材质市场价（AI 行情）
+_MARKET_PRICE_SYSTEM_PROMPT = (
+    "你是大宗金属与工程塑料的采购行情分析助手。根据你掌握的最新市场行情，"
+    "为给定材质牌号给出当前中国市场的参考采购价（含税，元/吨）。"
+    "只输出严格 JSON，不要 Markdown 或解释文字，不要编造离谱价格；"
+    "无法确定时给保守中间值并降低置信度。"
+)
+
+
+def _market_price_prompt(today: str, materials: list[dict]) -> str:
+    payload = json.dumps(materials, ensure_ascii=False)
+    return f"""今天是 {today}。请给出下列材质当前中国市场的最新参考采购价（元/吨，含税，普通批量采购价），返回 JSON：
+{{
+  "prices": [
+    {{"id": 1, "name": "材质牌号", "price_per_ton": 0, "range_low": 0, "range_high": 0,
+      "confidence": 0.0, "basis": "依据说明"}}
+  ],
+  "summary": "一句话行情摘要",
+  "market_date": "YYYY-MM-DD"
+}}
+
+材质列表（id/name/别名/密度 g/cm³/当前维护单价元/吨）：
+{payload}
+
+要求：
+1. prices 必须与输入材质一一对应，id 原样返回，name 原样返回，不要漏不要多。
+2. price_per_ton 为含税市场参考价（元/吨，数字，保留 2 位小数）；range_low/range_high 为合理价格区间。
+3. confidence 取 0~1；对牌号明确的大宗金属可 0.5~0.8，对工程塑料/特殊牌号不确定时降低到 0.2~0.5。
+4. 只按材质牌号判断市场价，不要因为某张报价单当前单价而改变判断（current 只作参考）。
+5. basis 控制 60 字内，写清行情依据（如「铝锭价 + 加工费」），读不到实时行情时在 basis 注明「模型行情估算，仅供参考」。"""
+
+
+def _to_market_price(raw) -> float | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        value = float(str(raw).strip().replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value <= 0 or value > 2_000_000:
+        return None
+    return round(value, 2)
+
+
+def _to_confidence(raw) -> float:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value):
+        return 0.0
+    return round(max(0.0, min(1.0, value)), 2)
+
+
+def estimate_market_prices(
+    materials: list[dict], *, today: str
+) -> tuple[list[dict], str, str, dict]:
+    """调用文本模型获取材质市场参考价。
+
+    返回 (prices 列表, summary, market_date, usage)。模型调用失败抛 ai_client.LlmError。
+    """
+    prompt = _market_price_prompt(today, materials)
+    obj, usage = ai_client.chat_json(
+        [
+            {"role": "system", "content": _MARKET_PRICE_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+        model=settings.llm_model or "deepseek-chat",
+        temperature=0.2,
+        max_tokens=4096,
+    )
+    rows = obj.get("prices")
+    if not isinstance(rows, list):
+        raise ai_client.LlmError("模型返回结构异常：缺少 prices 数组", usage=usage)
+    out: list[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            row_id = int(row.get("id"))
+        except (TypeError, ValueError):
+            row_id = None
+        out.append({
+            "id": row_id,
+            "name": _clean_text(row.get("name"))[:100],
+            "price_per_ton": _to_market_price(row.get("price_per_ton")),
+            "range_low": _to_market_price(row.get("range_low")),
+            "range_high": _to_market_price(row.get("range_high")),
+            "confidence": _to_confidence(row.get("confidence")),
+            "basis": _clean_text(row.get("basis"))[:200],
+        })
+    summary = _clean_text(obj.get("summary"))[:300]
+    market_date = _clean_text(obj.get("market_date"))[:20]
+    return out, summary, market_date, usage
 
 
 # ---------------------------------------------------------------- 图纸外形尺寸（AI 读图）

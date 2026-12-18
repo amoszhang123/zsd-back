@@ -50,6 +50,34 @@ class MaterialPriceOut(BaseModel):
     updated_at: datetime | None = None
 
 
+class MaterialPriceAiIn(BaseModel):
+    """AI 询价范围：ids 为空表示所有启用中的材质。"""
+
+    ids: list[int] | None = None
+
+
+class MaterialPriceAiItem(BaseModel):
+    id: int
+    name: str = ""
+    before: float | None = None
+    after: float | None = None
+    range_low: float | None = None
+    range_high: float | None = None
+    confidence: float = 0.0
+    basis: str = ""
+    applied: bool = False
+    reason: str = ""
+
+
+class MaterialPriceAiOut(BaseModel):
+    total: int = 0
+    updated: int = 0
+    model: str = ""
+    market_date: str = ""
+    summary: str = ""
+    items: list[MaterialPriceAiItem] = []
+
+
 class QuoteDrawingOut(BaseModel):
     id: int
     quote_id: str = ""

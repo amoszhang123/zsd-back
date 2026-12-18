@@ -5,26 +5,33 @@ from __future__ import annotations
 import re
 import uuid
 from collections import Counter
+from datetime import date
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app import audit
+from app import ai_client, audit
+from app.config import settings
 from app.database import get_db, scoped
 from app.invoice_storage import ensure_root
 from app.models.quote import Quote, QuoteItem
 from app.models.quote_material import MaterialPrice, QuoteDrawing
+from app.routers.ai import _require_quote_module
 from app.quote_material import (
     canonical_material,
     compute_drawing_row,
+    estimate_market_prices,
     match_material_price,
     match_quote_item,
     parse_drawing_pdf,
     recognize_drawing_dimensions,
 )
 from app.schemas.quote import (
+    MaterialPriceAiIn,
+    MaterialPriceAiItem,
+    MaterialPriceAiOut,
     MaterialPriceIn,
     MaterialPriceOut,
     MaterialPriceUpdate,
@@ -132,6 +139,119 @@ def create_material_price(req: MaterialPriceIn, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(p)
     return _mp_out(p)
+
+
+def _compact_name(value: str) -> str:
+    return re.sub(r"\s+", "", str(value or "")).upper()
+
+
+@router.post("/material-prices/ai-refresh", response_model=MaterialPriceAiOut)
+def refresh_material_prices_ai(
+    req: MaterialPriceAiIn,
+    user: dict = Depends(_require_quote_module),
+    db: Session = Depends(get_db),
+):
+    """手动触发：调用 AI 获取材质最新市场参考价，并写入材料单价（元/吨）。
+
+    不传 ids 时刷新所有启用中的材质；返回每条的前后价格与 AI 依据，记一条审计。
+    AI 结果为行情估算，界面会提示人工核对后再用于报价。
+    """
+    if not settings.ai_enabled:
+        raise HTTPException(400, "AI 功能未启用（服务器 .env 设置 AI_ENABLED=true 并重建容器）")
+    if not ai_client.configured():
+        raise HTTPException(503, "未配置 LLM_API_KEY，无法使用 AI 询价")
+
+    query = db.query(MaterialPrice)
+    if req.ids:
+        query = query.filter(MaterialPrice.id.in_([int(i) for i in req.ids]))
+    else:
+        query = query.filter(MaterialPrice.active == True)  # noqa: E712
+    targets = query.order_by(MaterialPrice.id).all()
+    if not targets:
+        raise HTTPException(400, "没有可询价的材质（请先启用材质或传入 ids）")
+
+    materials = [
+        {
+            "id": p.id,
+            "name": p.name or "",
+            "aliases": p.aliases or "",
+            "density_g_cm3": float(p.density or 0),
+            "current_price_per_ton": float(p.price_per_ton or 0),
+        }
+        for p in targets
+    ]
+    try:
+        suggestions, summary, market_date, usage = estimate_market_prices(
+            materials, today=date.today().isoformat()
+        )
+    except ai_client.LlmError as exc:
+        raise HTTPException(503, f"AI 询价失败：{exc}")
+
+    by_id: dict[int, dict] = {}
+    by_name: dict[str, dict] = {}
+    for row in suggestions:
+        if row.get("id") is not None:
+            by_id[row["id"]] = row
+        if row.get("name"):
+            by_name[_compact_name(row["name"])] = row
+
+    model = settings.llm_model or "deepseek-chat"
+    items: list[MaterialPriceAiItem] = []
+    changes: list[dict] = []
+    updated = 0
+    for p in targets:
+        s = by_id.get(p.id) or by_name.get(_compact_name(p.name))
+        before = round(float(p.price_per_ton or 0), 2)
+        price = (s or {}).get("price_per_ton")
+        if price is None:
+            items.append(MaterialPriceAiItem(
+                id=p.id, name=p.name or "", before=before, after=before,
+                range_low=(s or {}).get("range_low"), range_high=(s or {}).get("range_high"),
+                confidence=float((s or {}).get("confidence") or 0),
+                basis=str((s or {}).get("basis") or ""),
+                applied=False,
+                reason="模型未返回有效价格" if s else "模型未返回该材质",
+            ))
+            continue
+        p.price_per_ton = price
+        updated += 1
+        items.append(MaterialPriceAiItem(
+            id=p.id, name=p.name or "", before=before, after=price,
+            range_low=(s or {}).get("range_low"), range_high=(s or {}).get("range_high"),
+            confidence=float((s or {}).get("confidence") or 0),
+            basis=str((s or {}).get("basis") or ""),
+            applied=True,
+        ))
+        changes.append({
+            "field": f"{p.name} 材料单价"[:40],
+            "label": f"{p.name} 元/吨"[:60],
+            "before": f"{before:g}",
+            "after": f"{price:g}",
+        })
+
+    if updated:
+        tokens = int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
+        audit.record(
+            db,
+            action="material_price_ai",
+            module="quotes",
+            target_id="material_prices",
+            target_label="材质价格表",
+            summary=(
+                f"AI 获取材质市场价：更新 {updated}/{len(targets)} 条"
+                f"（行情日期 {market_date or '未返回'}，模型 {model}，token {tokens}）"
+            ),
+            changes=changes,
+        )
+    db.commit()
+    return MaterialPriceAiOut(
+        total=len(targets),
+        updated=updated,
+        model=model,
+        market_date=market_date,
+        summary=summary,
+        items=items,
+    )
 
 
 @router.patch("/material-prices/{price_id}", response_model=MaterialPriceOut)
