@@ -158,9 +158,13 @@ class QuoteItemOut(BaseModel):
     unit: str = ""
     brand: str = ""
     price: float | None = None
-    # "" / "ai" / "human"：前端据此显示「AI」来源标记
+    # "" / "ai" / "human" / "material"：前端据此显示来源标记
     price_source: str = ""
     total_price: float | None = None
+    # 原料单价/原料总价：按该明细关联图纸的原料尺寸×密度×吨价算出的原料成本
+    # （不含上浮，展示用实时计算，不落库）；原料总价 = 原料单价 × 件数
+    raw_material_price: float | None = None
+    raw_material_total_price: float | None = None
     delivery: str = ""
 
 

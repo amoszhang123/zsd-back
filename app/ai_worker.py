@@ -101,9 +101,9 @@ def _process(db: Session, job: AiJob) -> None:
         job.model = settings.llm_model or "deepseek-chat"
         job.is_peak = is_peak()
         job.step = (
-            "正在读取明细并请求模型估价…"
+            "正在按图纸原料尺寸计算建议单价…"
             if job.kind == "quote"
-            else "正在读取该条明细并请求模型估价…"
+            else "正在按图纸原料尺寸计算该条明细的建议单价…"
             if job.kind == "quote_item"
             else "正在读取图纸与 STEP，准备 AI 编程…"
         )

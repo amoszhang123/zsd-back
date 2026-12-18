@@ -779,3 +779,37 @@ def compute_drawing_row(
         "can_apply": not reason,
     }
     return row
+
+
+def item_raw_material_costs(
+    db: Session, quote_id: str, items: list[QuoteItem]
+) -> dict[int, float]:
+    """按明细关联的图纸算原料成本（未上浮，元/件），供报价记录单「原料单价」列展示。
+
+    同一明细有多张图纸时取最早关联且能算出的一面向（与 apply 的第一张口径一致）。
+    缺少图纸/尺寸/材质吨价时不返回该明细，前端显示「—」并可看图纸估价面板原因。
+    """
+    if not items:
+        return {}
+    items_by_id = {it.id: it for it in items}
+    drawings = (
+        db.query(QuoteDrawing)
+        .filter(
+            QuoteDrawing.quote_id == quote_id,
+            QuoteDrawing.item_id.isnot(None),
+        )
+        .order_by(QuoteDrawing.id)
+        .all()
+    )
+    if not drawings:
+        return {}
+    prices = db.query(MaterialPrice).order_by(MaterialPrice.id).all()
+    out: dict[int, float] = {}
+    for d in drawings:
+        item_id = int(d.item_id)
+        if item_id not in items_by_id or item_id in out:
+            continue
+        calc = compute_drawing_row(d, items_by_id, prices, 0)
+        if calc["material_cost"] is not None:
+            out[item_id] = round(float(calc["material_cost"]), 4)
+    return out

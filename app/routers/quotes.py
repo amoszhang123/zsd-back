@@ -9,6 +9,7 @@ from app.models.contract import ContractItem
 from app.models.order import STEP_KEYS, Order, OrderStep
 from app.models.quote import Quote, QuoteItem
 from app.quote_delivery import normalize_delivery
+from app.quote_material import item_raw_material_costs
 from app.schemas.quote import (
     QuoteDetail,
     QuoteHistoryRow,
@@ -42,7 +43,12 @@ def _new_quote_id(db: Session) -> str:
     return candidate
 
 
-def _item_out(item: QuoteItem) -> QuoteItemOut:
+def _item_out(item: QuoteItem, raw_material_price: float | None = None) -> QuoteItemOut:
+    raw_total = (
+        round(float(raw_material_price) * item.quantity, 2)
+        if raw_material_price is not None
+        else None
+    )
     return QuoteItemOut(
         id=item.id,
         seq=item.seq,
@@ -57,6 +63,8 @@ def _item_out(item: QuoteItem) -> QuoteItemOut:
         price_source=item.price_source or "",
         # 总价 = 报价 × 用量，实时算不落库，避免与手填的报价对不上
         total_price=round(item.price * item.quantity, 2) if item.price is not None else None,
+        raw_material_price=raw_material_price,
+        raw_material_total_price=raw_total,
         delivery=normalize_delivery(item.delivery),
     )
 
@@ -73,13 +81,15 @@ def _summary(quote: Quote) -> QuoteSummary:
     )
 
 
-def _detail(quote: Quote) -> QuoteDetail:
+def _detail(quote: Quote, db: Session) -> QuoteDetail:
+    items = _sorted_items(quote.items)
+    raw_costs = item_raw_material_costs(db, quote.id, items)
     return QuoteDetail(
         **_summary(quote).model_dump(),
         material_markup=float(
             quote.material_markup if quote.material_markup is not None else 5.0
         ),
-        items=[_item_out(i) for i in _sorted_items(quote.items)],
+        items=[_item_out(i, raw_costs.get(i.id)) for i in items],
     )
 
 
@@ -110,7 +120,7 @@ def import_quote(payload: QuoteImport, db: Session = Depends(get_db)):
 
     db.commit()
     db.refresh(quote)
-    return _detail(quote)
+    return _detail(quote, db)
 
 
 @router.get("", response_model=list[QuoteSummary])
@@ -131,7 +141,7 @@ def get_quote(quote_id: str, db: Session = Depends(get_db)):
     )
     if not quote:
         raise HTTPException(404, f"报价记录单不存在: {quote_id}")
-    return _detail(quote)
+    return _detail(quote, db)
 
 
 @router.patch("/{quote_id}/items/{item_id}", response_model=QuoteItemOut)
@@ -156,7 +166,8 @@ def update_quote_item(
 
     db.commit()
     db.refresh(item)
-    return _item_out(item)
+    raw_costs = item_raw_material_costs(db, quote_id, [item])
+    return _item_out(item, raw_costs.get(item.id))
 
 
 @router.get("/{quote_id}/history", response_model=list[QuoteItemHistory])
