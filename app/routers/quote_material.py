@@ -22,6 +22,7 @@ from app.quote_material import (
     match_material_price,
     match_quote_item,
     parse_drawing_pdf,
+    recognize_drawing_dimensions,
 )
 from app.schemas.quote import (
     MaterialPriceIn,
@@ -82,6 +83,9 @@ def _drawing_out(
         material=d.material or "",
         weight_value=d.weight_value,
         weight_unit=d.weight_unit or "g",
+        part_length=d.part_length,
+        part_width=d.part_width,
+        part_thickness=d.part_thickness,
         match_by=d.match_by or "",
         note=d.note or "",
         created_at=d.created_at,
@@ -229,19 +233,40 @@ async def upload_quote_drawings(
             raise HTTPException(400, f"「{name}」不是有效的 PDF 文件")
 
         parsed = parse_drawing_pdf(data, prices, name)
+        # 图纸外形尺寸（长/宽/厚）：视觉模型读图 + 标题栏文本互补；失败不阻断上传
+        vision, vision_note = recognize_drawing_dimensions(data)
+        part_length = vision.get("part_length")
+        part_width = vision.get("part_width")
+        part_thickness = vision.get("part_thickness")
+
+        drawing_no = parsed["drawing_no"] or vision.get("drawing_no") or ""
+        part_name = parsed["part_name"] or vision.get("part_name") or ""
+        material = parsed["material"]
+        if not material and vision.get("material"):
+            raw_vis_material = vision["material"]
+            material = canonical_material(raw_vis_material, prices) or raw_vis_material
+
         item_id, match_by, match_note = match_quote_item(
             filename=name,
-            drawing_no=parsed["drawing_no"],
-            part_name=parsed["part_name"],
+            drawing_no=drawing_no,
+            part_name=part_name,
             items=items,
             existing_counts=counts,
         )
-        material = parsed["material"]
         if not material and item_id is not None:
             item = next((i for i in items if i.id == item_id), None)
             if item is not None and (item.brand or "").strip():
                 material = canonical_material(item.brand.strip(), prices)
-        notes = [x for x in (parsed.get("note") or "", match_note) if x]
+        notes = [
+            x
+            for x in (
+                parsed.get("note") or "",
+                vision_note,
+                vision.get("hint") or "",
+                match_note,
+            )
+            if x
+        ]
         rel = f"{QUOTE_DIR}/{_safe_seg(quote_id)}/{uuid.uuid4().hex}.pdf"
         (ensure_root() / rel).write_bytes(data)
         row = QuoteDrawing(
@@ -250,11 +275,14 @@ async def upload_quote_drawings(
             original_name=name[:512],
             local_path=rel,
             size=len(data),
-            drawing_no=parsed["drawing_no"][:128],
-            part_name=parsed["part_name"][:200],
+            drawing_no=drawing_no[:128],
+            part_name=part_name[:200],
             material=material[:100],
             weight_value=parsed["weight_value"],
             weight_unit=parsed["weight_unit"] or "g",
+            part_length=part_length,
+            part_width=part_width,
+            part_thickness=part_thickness,
             match_by=match_by,
             note="；".join(notes)[:500],
         )
@@ -319,6 +347,24 @@ def update_quote_drawing(
         d.drawing_no = (req.drawing_no or "").strip()[:128]
     if "part_name" in fields:
         d.part_name = (req.part_name or "").strip()[:200]
+    # 零件外包络尺寸（mm）：清空传 null；填写必须 >0 且不超过 20000mm
+    for key, label in (
+        ("part_length", "长"),
+        ("part_width", "宽"),
+        ("part_thickness", "厚"),
+    ):
+        if key in fields:
+            val = getattr(req, key)
+            if val is None:
+                setattr(d, key, None)
+            else:
+                try:
+                    num = float(val)
+                except (TypeError, ValueError):
+                    raise HTTPException(400, f"零件{label}必须是数字（mm）")
+                if not (0 < num <= 20000):
+                    raise HTTPException(400, f"零件{label}必须大于 0 且不超过 20000 mm")
+                setattr(d, key, round(num, 2))
     db.commit()
     db.refresh(d)
     markup = float(quote.material_markup if quote.material_markup is not None else 5.0)
@@ -409,7 +455,7 @@ def apply_quote_material(
             target_id=quote_id,
             target_label=f"报价记录单 {quote_id}",
             summary=(
-                f"按图纸材料重量写入 {applied}/{len(drawings)} 条明细单价"
+                f"按图纸原料尺寸材料成本写入 {applied}/{len(drawings)} 条明细单价"
                 f"（上浮 {markup:g}%）"
             ),
             changes=changes,

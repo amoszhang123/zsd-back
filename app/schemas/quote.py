@@ -62,6 +62,10 @@ class QuoteDrawingOut(BaseModel):
     material: str = ""
     weight_value: float | None = None
     weight_unit: str = "g"
+    # 零件成品尺寸（mm）
+    part_length: float | None = None
+    part_width: float | None = None
+    part_thickness: float | None = None
     match_by: str = ""
     note: str = ""
     created_at: datetime | None = None
@@ -71,6 +75,11 @@ class QuoteDrawingOut(BaseModel):
     density: float | None = None
     price_per_ton: float | None = None
     weight_kg: float | None = None
+    # 原料尺寸（长宽=零件+5；厚度按板厚标准规格向上取最接近档）
+    stock_length: float | None = None
+    stock_width: float | None = None
+    stock_thickness: float | None = None
+    stock_weight_kg: float | None = None
     material_cost: float | None = None
     estimated_price: float | None = None
     block_reason: str = ""
@@ -84,6 +93,10 @@ class QuoteDrawingUpdate(BaseModel):
     weight_unit: str | None = None
     drawing_no: str | None = None
     part_name: str | None = None
+    # 零件外包络尺寸（mm）；null 表示清空
+    part_length: float | None = None
+    part_width: float | None = None
+    part_thickness: float | None = None
 
 
 class QuoteApplyIn(BaseModel):

@@ -51,9 +51,14 @@ class QuoteDrawing(TenantScoped, Base):
     drawing_no: Mapped[str] = mapped_column(String(128), default="")
     part_name: Mapped[str] = mapped_column(String(200), default="")
     material: Mapped[str] = mapped_column(String(100), default="")
-    # 标题栏重量；unit 为 "g" 或 "kg"，未标单位默认 g（界面可改）
+    # 标题栏重量；unit 为 "g" 或 "kg"，未标单位默认 g（保留旧字段，不再参与算价）
     weight_value: Mapped[float | None] = mapped_column(Double, nullable=True)
     weight_unit: Mapped[str] = mapped_column(String(8), default="g")
+    # 零件成品外包络尺寸（mm）：长/宽/厚。算原料尺寸用（原料长宽 = 零件 +5，
+    # 厚度按标准板厚规格向上取最接近规格），AI 读图识别后可在界面手工改。
+    part_length: Mapped[float | None] = mapped_column(Double, nullable=True)
+    part_width: Mapped[float | None] = mapped_column(Double, nullable=True)
+    part_thickness: Mapped[float | None] = mapped_column(Double, nullable=True)
     match_by: Mapped[str] = mapped_column(String(16), default="")
     note: Mapped[str] = mapped_column(String(500), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)

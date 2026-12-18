@@ -1,24 +1,33 @@
-"""报价材料成本：图纸 PDF 标题栏解析、材质价格匹配、按重量算价。
+"""报价材料成本：图纸 PDF 解析（标题栏 + AI 读图外形尺寸）、材质价格匹配、按原料规格算价。
 
-计算口径（2026-12-17 与用户确认）：
-  * 图纸标题栏能直接读到「材质 + 重量」时，不再按图形估体积；
-    材料成本(元) = 重量(吨) × 材料单价(元/吨)
-    报价单价 = 材料成本 × (1 + 上浮%)（默认上浮 5%，每张报价单可调）
-  * 密度仍维护在材质价格表里（用于展示/核对，也方便以后按体积算）；
-  * 材质或重量缺失时不瞎猜：文件照样挂上，界面标红让人补；
-  * PDF 没有文字层（扫描件/文字转曲）时给提示，允许手工填重量和材质。
+计算口径（2026-12-18 与用户确认）：
+  * 从图纸取零件成品外包络尺寸：长、宽、厚度（mm）；AI 读图识别，可人工改；
+  * 原料长 = 零件长 + 5mm，原料宽 = 零件宽 + 5mm；
+  * 原料厚度按常用板厚规格「向上取最接近规格」：
+      - 10 以内：每个整数都有（1..10）
+      - 10~20：每个偶数都有（12,14,16,18,20）
+      - 20~30：20、22、25、28、30
+      - 30 以上：每 +5 一个规格（35、40、45…）
+  * 原料重量(kg) = 原料长×宽×厚(mm³) × 密度(g/cm³) / 1e6；
+  * 材料成本(元) = 原料重量(kg) / 1000 × 材料单价(元/吨)；
+  * 报价单价 = 材料成本 × (1 + 上浮%)（默认上浮 5%，每张报价单可调）。
+  * 尺寸/材质缺失时不瞎猜：文件照样挂上，界面标红让人补。
 """
 
 from __future__ import annotations
 
+import base64
 import io
 import logging
+import math
 import re
 from datetime import datetime
 
 import pdfplumber
 from sqlalchemy.orm import Session
 
+from app import ai_client
+from app.config import settings
 from app.drawing_match import hint_seq, norm, strip_version
 from app.models.quote import Quote, QuoteItem
 from app.models.quote_material import MaterialPrice, QuoteDrawing
@@ -210,7 +219,9 @@ def _extract_from_words(
 ) -> dict:
     res = {
         "drawing_no": "", "part_name": "", "material": "",
-        "weight_value": None, "weight_unit": "g", "note": "",
+        "weight_value": None, "weight_unit": "g",
+        "part_length": None, "part_width": None, "part_thickness": None,
+        "note": "",
     }
     notes: list[str] = []
 
@@ -227,9 +238,6 @@ def _extract_from_words(
         if m:
             res["weight_value"] = float(m.group(2))
             res["weight_unit"] = _unit(m.group(1)) or _unit(m.group(3)) or "g"
-    if res["weight_value"] is None:
-        notes.append("未识别重量")
-
     # 图号 / 名称
     for val, _m in _label_values(words, _DRAWING_LABEL_RE):
         cleaned = re.sub(r"[:：\s]+", "", val)
@@ -297,7 +305,9 @@ def parse_drawing_pdf(data: bytes, prices: list[MaterialPrice], filename: str = 
     """解析图纸 PDF 标题栏：材质、重量、图号、名称。失败不抛异常，返回 note。"""
     base = {
         "drawing_no": "", "part_name": "", "material": "",
-        "weight_value": None, "weight_unit": "g", "note": "",
+        "weight_value": None, "weight_unit": "g",
+        "part_length": None, "part_width": None, "part_thickness": None,
+        "note": "",
     }
     try:
         with pdfplumber.open(io.BytesIO(data)) as pdf:
@@ -328,6 +338,179 @@ def parse_drawing_pdf(data: bytes, prices: list[MaterialPrice], filename: str = 
         log.warning("解析报价图纸 PDF 失败 %s: %s", filename, exc)
         base["note"] = f"PDF 解析失败：{str(exc)[:200]}"
         return base
+
+
+# ---------------------------------------------------------------- 图纸外形尺寸（AI 读图）
+_VISION_SYSTEM_PROMPT = (
+    "你是机械加工零件图纸的报价助手。你只负责从工程图纸中读取零件的外形尺寸，"
+    "输出严格 JSON；不要输出 Markdown 或解释文字。只填图纸上能确定的值，读不到就填 null。"
+)
+
+_VISION_USER_PROMPT = """这是一张零件工程图纸（可能是三视图/剖视图，带尺寸标注和标题栏）。
+请读取零件「成品」的对外包络尺寸（不要自己加加工余量），严格输出如下 JSON：
+{
+  "part_length_mm": null,
+  "part_width_mm": null,
+  "part_thickness_mm": null,
+  "drawing_no": "",
+  "part_name": "",
+  "material": "",
+  "confidence": 0.0,
+  "note": ""
+}
+
+读取规则：
+1. 单位按图纸标题栏（一般「單位 mm」），数值只填数字，单位 mm。
+2. part_length_mm：零件最大外形尺寸（主视图/俯视图里最长的外形尺寸）。
+3. part_width_mm：与长度垂直方向的最大外形尺寸（同一视图里的第二外形尺寸）。
+4. part_thickness_mm：板厚/最薄方向的外形尺寸（从侧视图、剖视图或板厚标注读取）；
+   轴类/圆柱类零件取外径，长度取轴向长度。
+5. 只取「外形轮廓」尺寸，不要把孔径、孔距、倒角、螺纹、公差带、表面粗糙度当成外形尺寸。
+6. 不要自己加 5mm 余量，不要估算原料尺寸；读不到对应尺寸就填 null，不要编造。
+7. note 用一句话说明尺寸取自哪些标注/视图（30 字内）；confidence 取 0~1。"""
+
+
+def _positive_mm(value, *, lo: float = 0.1, hi: float = 20000.0) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(str(value).strip().lower().rstrip("mm").strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num < lo or num > hi:
+        return None
+    return round(num, 2)
+
+
+def _render_pdf_first_page_png(data: bytes, resolution: int = 140) -> bytes | None:
+    """把 PDF 第一页渲染成 PNG，给视觉模型读外形尺寸。失败返回 None。"""
+    try:
+        with pdfplumber.open(io.BytesIO(data)) as pdf:
+            if not pdf.pages:
+                return None
+            image = pdf.pages[0].to_image(resolution=resolution).original
+            buf = io.BytesIO()
+            image.save(buf, format="PNG", optimize=True)
+            return buf.getvalue()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("PDF 渲染缩略图失败: %s", exc)
+        return None
+
+
+def recognize_drawing_dimensions(data: bytes) -> tuple[dict, str]:
+    """用视觉模型（deepseek-flash）读图纸外形尺寸。返回 (字段, 提示)。
+
+    仅在 AI 总开关打开且已配置 LLM key 时调用；任何失败都不阻断图纸上传，
+    返回空字段和一句提示，由界面手填长/宽/厚。
+    """
+    if not settings.ai_enabled or not ai_client.configured():
+        return {}, "未开启 AI 读图，长/宽/厚请手动填写"
+    png = _render_pdf_first_page_png(data)
+    if not png:
+        return {}, "PDF 转图片失败，长/宽/厚请手动填写"
+    try:
+        obj, _usage = ai_client.chat_image_json(
+            base64.b64encode(png).decode("ascii"),
+            "image/png",
+            prompt=_VISION_USER_PROMPT,
+            system=_VISION_SYSTEM_PROMPT,
+            model=settings.vision_model or "deepseek-flash",
+            temperature=0.0,
+            max_tokens=1200,
+            timeout=45,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("图纸尺寸 AI 识别失败: %s", exc)
+        return {}, f"图纸尺寸未自动识别（{str(exc)[:80]}），请手动填写长/宽/厚"
+    if not isinstance(obj, dict):
+        return {}, "图纸尺寸识别返回异常，请手动填写长/宽/厚"
+
+    def pick(*keys):
+        for key in keys:
+            value = _positive_mm(obj.get(key))
+            if value is not None:
+                return value
+        return None
+
+    dims = {
+        "part_length": pick("part_length_mm", "part_length", "length_mm", "length"),
+        "part_width": pick("part_width_mm", "part_width", "width_mm", "width"),
+        "part_thickness": pick(
+            "part_thickness_mm", "part_thickness", "thickness_mm", "thickness"
+        ),
+    }
+    note = _clean_text(obj.get("note"))[:80]
+    if not any(dims.values()):
+        return {}, "图纸尺寸未识别到（长/宽/厚），请手动填写"
+    missing = [
+        label
+        for label, key in (("长", "part_length"), ("宽", "part_width"), ("厚", "part_thickness"))
+        if dims[key] is None
+    ]
+    hint = ""
+    if missing:
+        hint = f"未识别到{'/'.join(missing)}，请手动补充"
+    return {
+        **dims,
+        "drawing_no": _clean_text(obj.get("drawing_no"))[:128],
+        "part_name": _clean_text(obj.get("part_name"))[:200],
+        "material": _clean_text(obj.get("material"))[:100],
+        "confidence": obj.get("confidence"),
+        "note": note,
+        "hint": hint,
+    }, ""
+
+
+def _clean_text(value) -> str:
+    return " ".join(str(value or "").split())
+
+
+# ---------------------------------------------------------------- 原料尺寸与算价
+# 板厚标准规格：10 以内逐 1mm；10~20 逐 2mm（偶数）；20~30 固定 20/22/25/28/30；
+# 30 以上每 5mm 一档。零件厚度取 ≥ 它的最小规格（原料必须包得住成品）。
+_THICKNESS_20_30 = (20.0, 22.0, 25.0, 28.0, 30.0)
+SIDE_ALLOWANCE_MM = 5.0
+
+
+def select_stock_thickness(part_thickness: float | None) -> float | None:
+    """把零件厚度映射到最接近（≥ 零件厚）的标准原料厚度规格。"""
+    if part_thickness is None:
+        return None
+    try:
+        t = float(part_thickness)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(t) or t <= 0:
+        return None
+    if t <= 10:
+        return float(max(1, math.ceil(t - 1e-9)))
+    if t <= 20:
+        return float(math.ceil(t / 2.0 - 1e-9) * 2)
+    if t <= 30:
+        for spec in _THICKNESS_20_30:
+            if spec + 1e-9 >= t:
+                return spec
+        return 30.0
+    return float(math.ceil(t / 5.0 - 1e-9) * 5)
+
+
+def select_stock_size(
+    part_length: float | None,
+    part_width: float | None,
+    part_thickness: float | None,
+) -> dict:
+    """零件尺寸 → 原料尺寸（长宽 +5mm，厚度取标准板厚规格）。"""
+    length = _positive_mm(part_length)
+    width = _positive_mm(part_width)
+    thickness = _positive_mm(part_thickness)
+    stock_length = round(length + SIDE_ALLOWANCE_MM, 2) if length else None
+    stock_width = round(width + SIDE_ALLOWANCE_MM, 2) if width else None
+    stock_thickness = select_stock_thickness(thickness)
+    return {
+        "stock_length": stock_length,
+        "stock_width": stock_width,
+        "stock_thickness": stock_thickness,
+    }
 
 
 # ---------------------------------------------------------------- 自动匹配明细
@@ -404,6 +587,7 @@ def match_quote_item(
 
 # ---------------------------------------------------------------- 计算
 def _weight_kg(d: QuoteDrawing) -> float | None:
+    """标题栏零件重量（保留用于核对，不再参与材料成本计算）。"""
     if d.weight_value is None:
         return None
     try:
@@ -421,37 +605,80 @@ def compute_drawing_row(
     prices: list[MaterialPrice],
     markup_percent: float,
 ) -> dict:
-    """给一张图纸算展示字段：匹配材质、重量(kg)、材料成本、预估价、阻塞原因。"""
+    """给一张图纸算展示字段：零件尺寸→原料尺寸→原料重量/材料成本→预估价。
+
+    材料成本 = 原料长×宽×厚(mm³) × 密度(g/cm³) / 1e6 → kg，
+              再 /1000 → 吨 × 材料单价(元/吨)。
+    预估价 = 材料成本 × (1 + 上浮%)。
+    """
     item = items_by_id.get(d.item_id) if d.item_id else None
     raw_material = (d.material or "").strip()
     if not raw_material and item is not None:
         raw_material = (item.brand or "").strip()
     mp = match_material_price(raw_material, prices)
-    weight_kg = _weight_kg(d)
-    density = mp.density if mp else None
-    ton_price = mp.price_per_ton if mp else None
+    density = float(mp.density or 0) if mp else None
+    ton_price = float(mp.price_per_ton or 0) if mp else None
+
+    stock = select_stock_size(d.part_length, d.part_width, d.part_thickness)
+    stock_length = stock["stock_length"]
+    stock_width = stock["stock_width"]
+    stock_thickness = stock["stock_thickness"]
+
+    stock_weight_kg = None
     material_cost = None
     estimated = None
     reason = ""
+
     if item is None:
         reason = "未关联报价明细"
-    elif weight_kg is None:
-        reason = "未识别到有效重量"
+    elif (
+        stock_length is None
+        or stock_width is None
+        or stock_thickness is None
+        or d.part_length is None
+        or d.part_width is None
+        or d.part_thickness is None
+    ):
+        missing = []
+        if d.part_length is None:
+            missing.append("长")
+        if d.part_width is None:
+            missing.append("宽")
+        if d.part_thickness is None:
+            missing.append("厚")
+        reason = (
+            f"缺少零件尺寸（{'/'.join(missing)}），请填写长/宽/厚(mm)"
+            if missing
+            else "零件尺寸无效，请填写大于 0 的长/宽/厚(mm)"
+        )
     elif mp is None:
         reason = f"材质“{raw_material or '未识别'}”不在材质价格表中"
-    elif (mp.price_per_ton or 0) <= 0:
-        reason = f"材质“{mp.name}”未维护材料单价（元/吨）"
+    elif not density or density <= 0:
+        reason = f"材质“{mp.name}”未维护密度(g/cm³)"
     else:
-        material_cost = round(weight_kg / 1000.0 * float(mp.price_per_ton), 4)
-        estimated = round(material_cost * (1 + float(markup_percent or 0) / 100.0), 2)
-    return {
+        # mm³ × g/cm³ → g：体积(cm³)=mm³/1000，再 × 密度；kg = g/1000
+        weight_g = stock_length * stock_width * stock_thickness / 1000.0 * density
+        stock_weight_kg = round(weight_g / 1000.0, 4)
+        if not ton_price or ton_price <= 0:
+            reason = f"材质“{mp.name}”未维护材料单价（元/吨）"
+        else:
+            # g / 1e6 = 吨
+            material_cost = round(weight_g / 1_000_000.0 * ton_price, 4)
+            estimated = round(
+                material_cost * (1 + float(markup_percent or 0) / 100.0), 2
+            )
+
+    row = {
         "material_price_id": mp.id if mp else None,
         "material_name": mp.name if mp else "",
         "density": density,
         "price_per_ton": ton_price,
-        "weight_kg": round(weight_kg, 4) if weight_kg is not None else None,
+        "weight_kg": round(_weight_kg(d), 4) if _weight_kg(d) is not None else None,
+        **stock,
+        "stock_weight_kg": stock_weight_kg,
         "material_cost": material_cost,
         "estimated_price": estimated,
         "block_reason": reason,
         "can_apply": not reason,
     }
+    return row
