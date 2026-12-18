@@ -153,7 +153,7 @@ def _text(draw, xy, s, size, color, bold=False, anchor="la"):
 
 
 def render_label(data: LabelData, qr: Image.Image, transparent: bool = False,
-                 deadline_slot: bool = False) -> bytes:
+                 deadline_slot: bool = False, enlarge_numbers: bool = False) -> bytes:
     """渲染一张订单码标签。
 
     transparent=True 用于叠在工程图纸上：底色透明，只有表格线、文字和二维码
@@ -164,6 +164,10 @@ def render_label(data: LabelData, qr: Image.Image, transparent: bool = False,
     图纸是随单长期流转的，印上「12月24日」以后容易被误当成图上的日期。
 
     deadline_slot=True：图纸版用「交期：____」占位，右侧留白给现场手写日期。
+
+    enlarge_numbers=True 仅给「图纸上的标签」用：数量行（「数量：」+ 数字 + pcs）
+    统一按行高/可用宽度放大到尽量大；普通打印标签（默认 False）保持原字号版式。
+    两种标签版式独立，互不影响。
     """
     import io
 
@@ -267,8 +271,15 @@ def render_label(data: LabelData, qr: Image.Image, transparent: bool = False,
         val, BLACK, False, gap, val_right)
 
     # 行 F：数量，值不得压到右下角交期
-    _lv(draw, x0 + pad, (ys[5] + ys[6]) // 2, "数量：", f"{data.quantity} pcs",
-        val, TEAL, True, gap, x1 - pad - dl_w - _px(24))
+    if enlarge_numbers:
+        # 图纸上的标签：数量行三部分同字号放大到尽量大（普通打印标签不走这里）
+        _draw_quantity(
+            draw, x0 + pad, (ys[5] + ys[6]) // 2, data.quantity,
+            x1 - pad - dl_w - _px(24), ys[5], ys[6],
+        )
+    else:
+        _lv(draw, x0 + pad, (ys[5] + ys[6]) // 2, "数量：", f"{data.quantity} pcs",
+            val, TEAL, True, gap, x1 - pad - dl_w - _px(24))
 
     # 二维码必须保持白底：透明底上直接印黑白模块，扫不出来。
     # 所以二维码区域是整张标签里唯一不透明的一块，其余全部透出原图。
@@ -292,6 +303,67 @@ def render_label(data: LabelData, qr: Image.Image, transparent: bool = False,
 def _bold_width(draw, s, size):
     """带描边粗体的实际占宽。描边每侧约 2px，留 8px 余量；空串返回 0。"""
     return draw.textlength(s, font=_font(size)) + 8 if s else 0
+
+
+def _draw_quantity(draw, x, ymid, quantity, right_limit, row_top, row_bottom):
+    """数量行：「数量：」、数字、单位 pcs 统一取能放下的最大同字号（尽量大）。
+
+    三个部分同字号，靠行高（约 2/3 行）与可用宽度（让出右侧交期/手写槽）双向约束，
+    二分找最大字号；数字或字段很长时自动缩小，极端放不下再退回原版 _draw_fit。
+    """
+    label = "数量："
+    num = str(quantity)
+    unit = "pcs"
+    avail_total = right_limit - x
+    lo = _px(24)
+    hi = max(_px(46), int((row_bottom - row_top) * 0.68))
+
+    top_lim = row_top + LINE_W // 2 + _px(8)
+    bot_lim = row_bottom - LINE_W // 2 - _px(8)
+
+    def label_gap(size: int) -> int:
+        return max(_px(30), round(size * 0.5))
+
+    def unit_gap(size: int) -> int:
+        return max(_px(20), round(size * 0.28))
+
+    def fits(size: int) -> bool:
+        f = _font(size)
+        total = (
+            draw.textlength(label, font=f)
+            + label_gap(size)
+            + draw.textlength(num, font=f) + 8
+            + unit_gap(size)
+            + draw.textlength(unit, font=f) + 8
+        )
+        if total > avail_total:
+            return False
+        # 中文字形最高（数字/英文更矮）：拿标签与数字一起核对上下不碰边框线
+        for txt in (label, num):
+            b = draw.textbbox((x, ymid), txt, font=f, anchor="lm", stroke_width=2)
+            if b[1] < top_lim or b[3] > bot_lim:
+                return False
+        return True
+
+    if not fits(lo):
+        _draw_fit(draw, (x, ymid), f"{label}{num} {unit}", _px(44), BLACK,
+                  right_limit, bold=False)
+        return
+
+    left, right = lo, hi
+    while left < right:
+        mid = (left + right + 1) // 2
+        if fits(mid):
+            left = mid
+        else:
+            right = mid - 1
+    size = left
+    _text(draw, (x, ymid), label, size, BLACK, anchor="lm")
+    vx = x + draw.textlength(label, font=_font(size)) + label_gap(size)
+    _text(draw, (vx, ymid), num, size, TEAL, bold=True, anchor="lm")
+    num_w = draw.textlength(num, font=_font(size)) + 8
+    _text(draw, (vx + num_w + unit_gap(size), ymid), unit, size, TEAL,
+          bold=True, anchor="lm")
 
 
 def _lv(draw, x, ymid, label, value, vsize, vcolor, vbold, gap, right_limit=None):

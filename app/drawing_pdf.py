@@ -179,7 +179,7 @@ def _label_png(order, seq: str) -> bytes:
     # box_size=1：模块图交给 render_label 按整数倍放大，扫码稳定
     return render_label(
         data, order_qr_image(order, box_size=1),
-        transparent=True, deadline_slot=True,
+        transparent=True, deadline_slot=True, enlarge_numbers=True,
     )
 
 
