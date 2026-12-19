@@ -21,6 +21,11 @@
 
 set -uo pipefail
 
+# cron 的默认 PATH 很短（通常只有 /usr/bin:/bin），不含 /usr/local/bin ——
+# ossutil 装在 /usr/local/bin/ossutil，不补 PATH 的话定时备份会一直误报
+# 「未安装 ossutil」，本地备份正常、OSS 永远没有新文件（2026-12-19 实查）。
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
 APP_DIR="${APP_DIR:-/opt/zsd-back}"
 
 # 从 .env 读单个变量。**不能 source .env** —— 里面的 $$ 是给 docker compose 的转义，
@@ -49,6 +54,8 @@ KEEP_WEEKLY_DAYS=90
 # OSS（留空则跳过上传，只做本机备份）
 OSS_BUCKET="${OSS_BUCKET:-$(get_env OSS_BUCKET)}"
 OSS_PREFIX="${OSS_PREFIX:-db-backup}"
+# ossutil 路径：优先 OSSUTIL 环境变量；cron 下也能在补过的 PATH 里找到
+OSSUTIL="${OSSUTIL:-$(command -v ossutil 2>/dev/null || true)}"
 
 # 微信告警（留空则只写日志）
 WEBHOOK="${WEBHOOK:-}"
@@ -124,7 +131,7 @@ if [ "$SIZE" -lt 10240 ]; then
 fi
 
 mv "$TMP" "$FILE"
-echo "导出成功：$FILE（$((SIZE/1024)) KB）"
+echo "导出成功：${FILE}（$((SIZE/1024)) KB）"
 
 # ---------- 3. 分档保留 ----------
 # 每份都进 daily；周日的第一份（凌晨 3 点那次）另存一份到 weekly
@@ -151,21 +158,37 @@ if [ "${AVAIL_MB:-99999}" -lt 2048 ]; then
 fi
 
 # ---------- 4. 同步 OSS ----------
+# 错误信息去换行/引号/反斜杠，避免破坏 notify 的 JSON
+_oss_err() {
+  printf '%s' "$1" | tr '\n\r' '  ' | tr -d '"\\' | cut -c1-200
+}
 if [ -n "$OSS_BUCKET" ]; then
-  if command -v ossutil >/dev/null 2>&1; then
-    if ossutil cp "$BACKUP_DIR/daily/$(basename "$FILE")" "oss://$OSS_BUCKET/$OSS_PREFIX/daily/" -f >/dev/null 2>&1; then
+  if [ -n "$OSSUTIL" ] && [ -x "$OSSUTIL" ]; then
+    if UP_OUT=$("$OSSUTIL" cp "$BACKUP_DIR/daily/$(basename "$FILE")" "oss://$OSS_BUCKET/$OSS_PREFIX/daily/" -f 2>&1); then
       echo "已上传 OSS：$OSS_PREFIX/daily/$(basename "$FILE")"
       # 周份也上传（如果这次生成了）
-      [ -f "$BACKUP_DIR/weekly/${DB_NAME}-week-${DAY}.sql.gz" ] && \
-        ossutil cp "$BACKUP_DIR/weekly/${DB_NAME}-week-${DAY}.sql.gz" "oss://$OSS_BUCKET/$OSS_PREFIX/weekly/" -f >/dev/null 2>&1
+      WEEK_FILE="$BACKUP_DIR/weekly/${DB_NAME}-week-${DAY}.sql.gz"
+      if [ -f "$WEEK_FILE" ]; then
+        if WEEK_OUT=$("$OSSUTIL" cp "$WEEK_FILE" "oss://$OSS_BUCKET/$OSS_PREFIX/weekly/" -f 2>&1); then
+          echo "已上传 OSS：$OSS_PREFIX/weekly/$(basename "$WEEK_FILE")"
+        else
+          WEEK_ERR=$(_oss_err "$WEEK_OUT")
+          echo "OSS 周份上传失败：$WEEK_ERR"
+          notify "⚠️ 数据库周份上传 OSS 失败：$(basename "$WEEK_FILE")（$WEEK_ERR）"
+        fi
+      fi
     else
       # 上传失败要告警但不退出：本机备份是有效的，异地这份丢了要尽快补
+      ERR_LINE=$(_oss_err "$UP_OUT")
+      echo "OSS 上传失败：$ERR_LINE"
       notify "⚠️ 数据库备份已落本机，但上传 OSS 失败
 文件：$(basename "$FILE")
+错误：$ERR_LINE
 请检查 ossutil 配置与网络"
     fi
   else
-    notify "⚠️ 未安装 ossutil，备份只存在于本机（硬件故障时会一起丢失）"
+    echo "未找到 ossutil（OSSUTIL='${OSSUTIL:-}' PATH=$PATH）"
+    notify "⚠️ 未找到 ossutil，备份只存在于本机（硬件故障时会一起丢失）"
   fi
 else
   echo "未配置 OSS_BUCKET，跳过异地同步"
