@@ -14,6 +14,7 @@ import shutil
 import time
 import uuid
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote
 
@@ -311,6 +312,7 @@ def confirm_drawings(
     if replaced:
         # RAM 子账号刻意没给 DeleteObject，旧文件的 OSS 档案留着当历史，不影响图纸清单
         warnings.append(f"已移除旧图纸 {replaced} 个（云端历史档案保留）")
+    planned: list[dict] = []
     for b in req.bindings:
         if not b.enabled or not b.order_id:
             skipped += 1
@@ -327,19 +329,42 @@ def confirm_drawings(
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dest))
         key = drawing_storage.oss_key(contract_id, b.order_id or "", filename)
-        synced, msg = drawing_storage.put_object(dest, key)
+        planned.append({
+            "binding": b,
+            "src_name": src.name,
+            "rel": rel,
+            "dest": dest,
+            "key": key,
+            "size": dest.stat().st_size,
+        })
+
+    # 逐个 put_object 串行太慢：几十张 PDF 会把确认按钮顶到前端默认 15 秒超时。
+    # oss2 客户端按线程隔离，这里并发上传（顺序仍然按预览表稳定落库）。
+    results: list[tuple[bool, str]] = []
+    if planned:
+        workers = min(4, len(planned))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(drawing_storage.put_object, item["dest"], item["key"])
+                for item in planned
+            ]
+            results = [fut.result() for fut in futures]
+
+    for idx, item in enumerate(planned):
+        b = item["binding"]
+        synced, msg = results[idx] if idx < len(results) else (False, "上传任务异常")
         if not synced:
-            warnings.append(f"{src.name}：云端备份未成功（{msg}），本地文件已保存")
+            warnings.append(f"{item['src_name']}：云端备份未成功（{msg}），本地文件已保存")
         row = DrawingFile(
             contract_id=contract_id,
             order_id=b.order_id,
             seq=b.seq or seq_by_order.get(b.order_id, 0),
-            original_name=src.name,
-            local_path=rel,
-            oss_key=key,
+            original_name=item["src_name"],
+            local_path=item["rel"],
+            oss_key=item["key"],
             synced=synced,
-            kind=drawing_storage.kind_of(src.name),
-            size=dest.stat().st_size,
+            kind=drawing_storage.kind_of(item["src_name"]),
+            size=item["size"],
             # 走到 confirm 就说明用户已经看过预览并确认，统一按人工确认记
             match_by=drawing_match.MATCH_MANUAL,
             note="",
@@ -347,7 +372,7 @@ def confirm_drawings(
         db.add(row)
         if row.kind == "pdf":
             # 3D 文件打印不出东西，不用预热
-            prewarm_paths.append(str(dest))
+            prewarm_paths.append(str(item["dest"]))
         created += 1
 
     db.flush()

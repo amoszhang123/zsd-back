@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import threading
 import uuid
 import zipfile
 from pathlib import Path
@@ -328,6 +329,8 @@ def unpack_archive(archive: Path, dest: Path) -> list[dict]:
 
 _client = None
 _client_checked = False
+_init_lock = threading.Lock()
+_local = threading.local()
 
 
 def oss_enabled() -> bool:
@@ -340,25 +343,36 @@ def oss_enabled() -> bool:
 
 
 def _oss_client():
+    """每个线程一个 oss2 Bucket（自带连接池）：确认上传时会并发传多个文件。"""
+    cached = getattr(_local, "client", None)
+    if cached is not None:
+        return cached
     global _client, _client_checked
-    if _client_checked:
+    with _init_lock:
+        cached = getattr(_local, "client", None)
+        if cached is not None:
+            return cached
+        if not _client_checked:
+            _client_checked = True
+            if not oss_enabled():
+                log.info("OSS 未配置，合同资料只保留本地副本")
+                _client = None
+            else:
+                try:
+                    import oss2
+                except ImportError:
+                    log.warning("oss2 未安装，合同资料只保留本地副本（pip install oss2）")
+                    _client = None
+                else:
+                    try:
+                        auth = oss2.Auth(settings.drawing_oss_ak, settings.drawing_oss_sk)
+                        _client = oss2.Bucket(auth, settings.drawing_oss_endpoint, settings.drawing_oss_bucket)
+                    except Exception:
+                        log.exception("OSS 客户端初始化失败，合同资料只保留本地副本")
+                        _client = None
+        if _client is not None:
+            _local.client = _client
         return _client
-    _client_checked = True
-    if not oss_enabled():
-        log.info("OSS 未配置，合同资料只保留本地副本")
-        return None
-    try:
-        import oss2
-    except ImportError:
-        log.warning("oss2 未安装，合同资料只保留本地副本（pip install oss2）")
-        return None
-    try:
-        auth = oss2.Auth(settings.drawing_oss_ak, settings.drawing_oss_sk)
-        _client = oss2.Bucket(auth, settings.drawing_oss_endpoint, settings.drawing_oss_bucket)
-    except Exception:
-        log.exception("OSS 客户端初始化失败，合同资料只保留本地副本")
-        _client = None
-    return _client
 
 
 def oss_key(contract_id: str, order_id: str, filename: str, archive: bool = False) -> str:

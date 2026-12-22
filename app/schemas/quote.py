@@ -95,6 +95,8 @@ class QuoteDrawingOut(BaseModel):
     part_width: float | None = None
     part_thickness: float | None = None
     match_by: str = ""
+    # pending=后台解析中（含 AI 读图），done=解析完成
+    parse_state: str = "done"
     note: str = ""
     created_at: datetime | None = None
     # 按当前材质价格表 + 报价单上浮比例实时算出的展示值

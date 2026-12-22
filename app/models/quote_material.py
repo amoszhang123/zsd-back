@@ -60,5 +60,7 @@ class QuoteDrawing(TenantScoped, Base):
     part_width: Mapped[float | None] = mapped_column(Double, nullable=True)
     part_thickness: Mapped[float | None] = mapped_column(Double, nullable=True)
     match_by: Mapped[str] = mapped_column(String(16), default="")
+    # 上传后解析状态：pending=后台解析中（PDF 文字 + AI 读图），done=完成
+    parse_state: Mapped[str] = mapped_column(String(16), nullable=False, default="done")
     note: Mapped[str] = mapped_column(String(500), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)

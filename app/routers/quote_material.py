@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from collections import Counter
 from datetime import date
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import ai_client, audit
 from app.config import settings
-from app.database import get_db, scoped
+from app.database import SessionLocal, get_db, scoped
 from app.invoice_storage import ensure_root
 from app.models.quote import Quote, QuoteItem
 from app.models.quote_material import MaterialPrice, QuoteDrawing
@@ -42,6 +43,7 @@ from app.schemas.quote import (
 )
 
 router = APIRouter(prefix="/api", tags=["quote_material"])
+log = logging.getLogger(__name__)
 
 MAX_PDF_BYTES = 50 * 1024 * 1024
 QUOTE_DIR = "quotes"
@@ -94,6 +96,7 @@ def _drawing_out(
         part_width=d.part_width,
         part_thickness=d.part_thickness,
         match_by=d.match_by or "",
+        parse_state=d.parse_state or "done",
         note=d.note or "",
         created_at=d.created_at,
         **calc,
@@ -318,39 +321,66 @@ def list_quote_drawings(quote_id: str, db: Session = Depends(get_db)):
     return [_drawing_out(d, items_by_id, prices, markup) for d in rows]
 
 
-@router.post("/quotes/{quote_id}/drawings", response_model=list[QuoteDrawingOut])
-async def upload_quote_drawings(
-    quote_id: str,
-    files: list[UploadFile] = File(...),
-    db: Session = Depends(get_db),
-):
-    quote = _quote_or_404(db, quote_id)
-    if not files:
-        raise HTTPException(400, "请选择要上传的图纸 PDF")
-    items = _quote_items(db, quote_id)
-    prices = _prices(db)
-    existing = (
-        db.query(QuoteDrawing.item_id, func.count(QuoteDrawing.id))
-        .filter(QuoteDrawing.quote_id == quote_id, QuoteDrawing.item_id.isnot(None))
-        .group_by(QuoteDrawing.item_id)
-        .all()
+def _drawing_counts(db: Session, quote_id: str, exclude_id: int | None = None) -> Counter[int]:
+    q = db.query(QuoteDrawing.item_id, func.count(QuoteDrawing.id)).filter(
+        scoped(db, QuoteDrawing),
+        QuoteDrawing.quote_id == quote_id,
+        QuoteDrawing.item_id.isnot(None),
     )
-    counts: Counter[int] = Counter({int(i): int(n) for i, n in existing})
-    folder = ensure_root() / QUOTE_DIR / _safe_seg(quote_id)
-    folder.mkdir(parents=True, exist_ok=True)
+    if exclude_id is not None:
+        q = q.filter(QuoteDrawing.id != exclude_id)
+    return Counter({int(i): int(n) for i, n in q.group_by(QuoteDrawing.item_id).all()})
 
-    created: list[QuoteDrawing] = []
-    for f in files:
-        name = (f.filename or "").strip()
-        if not name.lower().endswith(".pdf"):
-            raise HTTPException(400, f"「{name or '未命名文件'}」不是 PDF 文件，仅支持 .pdf 图纸")
-        data = await f.read()
-        if not data:
-            raise HTTPException(400, f"「{name}」是空文件")
-        if len(data) > MAX_PDF_BYTES:
-            raise HTTPException(400, f"「{name}」超过 50MB 上限")
-        if not data[:5] == b"%PDF-":
-            raise HTTPException(400, f"「{name}」不是有效的 PDF 文件")
+
+def _parse_drawing_task(quote_id: str, drawing_id: int, name: str, is_test: bool) -> None:
+    """后台解析一张刚上传的图纸 PDF：标题栏文本 + AI 读图识别长/宽/厚 → 匹配明细。
+
+    上传接口只负责校验落盘并立即返回，慢的 pdfplumber/视觉模型都放在这里跑：
+    单个 PDF 的 AI 读图可能要几十秒到两分钟，放在请求里会顶穿前端/网关超时。
+    """
+    def _session() -> Session:
+        s = SessionLocal()
+        s.info["is_test"] = is_test
+        return s
+
+    try:
+        # 第一段：只取路径，先关会话，避免 AI 调用期间一直占着数据库事务
+        db = _session()
+        try:
+            row = (
+                db.query(QuoteDrawing)
+                .filter(QuoteDrawing.id == drawing_id, QuoteDrawing.quote_id == quote_id)
+                .first()
+            )
+            if not row or (row.parse_state or "done") != "pending":
+                return
+            rel = row.local_path or ""
+        finally:
+            db.close()
+        root = ensure_root().resolve()
+        path = (root / rel).resolve() if rel else None
+        if path is None or not path.is_relative_to(root) or not path.exists():
+            db = _session()
+            try:
+                row = (
+                    db.query(QuoteDrawing)
+                    .filter(QuoteDrawing.id == drawing_id, QuoteDrawing.quote_id == quote_id)
+                    .first()
+                )
+                if row and (row.parse_state or "done") == "pending":
+                    row.parse_state = "done"
+                    row.note = "图纸文件丢失或已被删除，请重新上传"
+                    db.commit()
+            finally:
+                db.close()
+            return
+
+        data = path.read_bytes()
+        db = _session()
+        try:
+            prices = _prices(db)
+        finally:
+            db.close()
 
         parsed = parse_drawing_pdf(data, prices, name)
         # 图纸外形尺寸（长/宽/厚）：视觉模型读图 + 标题栏文本互补；失败不阻断上传
@@ -366,55 +396,139 @@ async def upload_quote_drawings(
             raw_vis_material = vision["material"]
             material = canonical_material(raw_vis_material, prices) or raw_vis_material
 
-        item_id, match_by, match_note = match_quote_item(
-            filename=name,
-            drawing_no=drawing_no,
-            part_name=part_name,
-            items=items,
-            existing_counts=counts,
-        )
-        if not material and item_id is not None:
-            item = next((i for i in items if i.id == item_id), None)
-            if item is not None and (item.brand or "").strip():
-                material = canonical_material(item.brand.strip(), prices)
-        notes = [
-            x
-            for x in (
-                parsed.get("note") or "",
-                vision_note,
-                vision.get("hint") or "",
-                match_note,
+        # 第二段：写回结果；期间若图纸已被删除或人工处理过（parse_state 已不是 pending）就放弃
+        db = _session()
+        try:
+            row = (
+                db.query(QuoteDrawing)
+                .filter(QuoteDrawing.id == drawing_id, QuoteDrawing.quote_id == quote_id)
+                .first()
             )
-            if x
-        ]
-        rel = f"{QUOTE_DIR}/{_safe_seg(quote_id)}/{uuid.uuid4().hex}.pdf"
-        (ensure_root() / rel).write_bytes(data)
-        row = QuoteDrawing(
-            quote_id=quote_id,
-            item_id=item_id,
-            original_name=name[:512],
-            local_path=rel,
-            size=len(data),
-            drawing_no=drawing_no[:128],
-            part_name=part_name[:200],
-            material=material[:100],
-            weight_value=parsed["weight_value"],
-            weight_unit=parsed["weight_unit"] or "g",
-            part_length=part_length,
-            part_width=part_width,
-            part_thickness=part_thickness,
-            match_by=match_by,
-            note="；".join(notes)[:500],
-        )
-        db.add(row)
-        db.flush()
-        if item_id is not None:
-            counts[item_id] += 1
-        created.append(row)
-    db.commit()
-    for row in created:
-        db.refresh(row)
+            if not row or (row.parse_state or "done") != "pending":
+                return
+            items = _quote_items(db, quote_id)
+            item_id, match_by, match_note = match_quote_item(
+                filename=name,
+                drawing_no=drawing_no,
+                part_name=part_name,
+                items=items,
+                existing_counts=_drawing_counts(db, quote_id, exclude_id=drawing_id),
+            )
+            if not material and item_id is not None:
+                item = next((i for i in items if i.id == item_id), None)
+                if item is not None and (item.brand or "").strip():
+                    material = canonical_material(item.brand.strip(), prices)
+            notes = [
+                x
+                for x in (
+                    parsed.get("note") or "",
+                    vision_note,
+                    vision.get("hint") or "",
+                    match_note,
+                )
+                if x
+            ]
+            row.item_id = item_id
+            row.drawing_no = drawing_no[:128]
+            row.part_name = part_name[:200]
+            row.material = (material or "")[:100]
+            row.weight_value = parsed["weight_value"]
+            row.weight_unit = parsed["weight_unit"] or "g"
+            row.part_length = part_length
+            row.part_width = part_width
+            row.part_thickness = part_thickness
+            row.match_by = match_by
+            row.parse_state = "done"
+            row.note = "；".join(notes)[:500]
+            db.commit()
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001 - 后台失败要落回界面，不能让图纸永远停在识别中
+        log.exception("后台解析报价图纸失败 quote=%s drawing=%s", quote_id, drawing_id)
+        try:
+            db = _session()
+            try:
+                row = (
+                    db.query(QuoteDrawing)
+                    .filter(QuoteDrawing.id == drawing_id, QuoteDrawing.quote_id == quote_id)
+                    .first()
+                )
+                if row and (row.parse_state or "done") == "pending":
+                    row.parse_state = "done"
+                    row.note = f"图纸解析失败（{str(exc)[:120]}），长/宽/厚请手动填写"
+                    db.commit()
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001
+            log.exception("回写图纸解析失败状态出错 quote=%s drawing=%s", quote_id, drawing_id)
 
+
+@router.post("/quotes/{quote_id}/drawings", response_model=list[QuoteDrawingOut])
+async def upload_quote_drawings(
+    quote_id: str,
+    background_tasks: BackgroundTasks,
+    files: list[UploadFile] = File(...),
+    db: Session = Depends(get_db),
+):
+    """接收图纸 PDF 立即返回（parse_state=pending），解析与 AI 读图在后台跑。"""
+    quote = _quote_or_404(db, quote_id)
+    if not files:
+        raise HTTPException(400, "请选择要上传的图纸 PDF")
+    folder = ensure_root() / QUOTE_DIR / _safe_seg(quote_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    is_test = bool(db.info.get("is_test"))
+
+    created: list[QuoteDrawing] = []
+    tasks: list[tuple[int, str]] = []
+    written: list[Path] = []
+    try:
+        for f in files:
+            name = (f.filename or "").strip()
+            if not name.lower().endswith(".pdf"):
+                raise HTTPException(400, f"「{name or '未命名文件'}」不是 PDF 文件，仅支持 .pdf 图纸")
+            data = await f.read()
+            if not data:
+                raise HTTPException(400, f"「{name}」是空文件")
+            if len(data) > MAX_PDF_BYTES:
+                raise HTTPException(400, f"「{name}」超过 50MB 上限")
+            if not data[:5] == b"%PDF-":
+                raise HTTPException(400, f"「{name}」不是有效的 PDF 文件")
+            rel = f"{QUOTE_DIR}/{_safe_seg(quote_id)}/{uuid.uuid4().hex}.pdf"
+            dest = ensure_root() / rel
+            dest.write_bytes(data)
+            written.append(dest)
+            row = QuoteDrawing(
+                quote_id=quote_id,
+                item_id=None,
+                original_name=name[:512],
+                local_path=rel,
+                size=len(data),
+                drawing_no="",
+                part_name="",
+                material="",
+                weight_unit="g",
+                match_by="",
+                parse_state="pending",
+                note="AI 正在识别材质与尺寸，请稍候…",
+            )
+            db.add(row)
+            db.flush()
+            created.append(row)
+            tasks.append((row.id, name[:512]))
+        db.commit()
+    except Exception:
+        # 校验中途失败：把这次已落盘的文件清掉，不在 quotes 目录留孤儿
+        for p in written:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    for row_id, name in tasks:
+        background_tasks.add_task(_parse_drawing_task, quote_id, row_id, name, is_test)
+
+    items = _quote_items(db, quote_id)
+    prices = _prices(db)
     items_by_id = {it.id: it for it in items}
     markup = float(quote.material_markup if quote.material_markup is not None else 5.0)
     return [_drawing_out(d, items_by_id, prices, markup) for d in created]
@@ -435,6 +549,8 @@ def update_quote_drawing(
     )
     if not d:
         raise HTTPException(404, "报价图纸不存在")
+    if (d.parse_state or "done") == "pending":
+        raise HTTPException(409, "图纸正在 AI 识别中，请稍候再修改")
     items = _quote_items(db, quote_id)
     items_by_id = {it.id: it for it in items}
     prices = _prices(db)
