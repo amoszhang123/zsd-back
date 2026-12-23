@@ -286,6 +286,25 @@ def _bar(scope: str, month_label: str, single_label: str, title: str) -> str:
 </script>"""
 
 
+def _statement_body(
+    *,
+    customer: str,
+    supplier: str,
+    period: str,
+    rows: list[dict],
+    total: float,
+    empty_hint: str = "",
+) -> str:
+    """一张对账单的纸面内容（表格 + 签字栏，或空提示）。"""
+    if not rows:
+        return f'<div class="empty">{escape(empty_hint)}</div>'
+    return (
+        f"<table>{_colgroup()}{_head_head(customer, period, supplier)}"
+        f"<tbody>{_rows_html(rows)}{_sum_html(total)}</tbody></table>"
+        '<div class="sign"><div>供应商签字盖章：</div><div>付款方签字盖章：</div></div>'
+    )
+
+
 def render_statement(
     *,
     customer: str,
@@ -299,13 +318,10 @@ def render_statement(
     single_label: str,
     empty_hint: str = "",
 ) -> str:
-    body = (
-        f"<table>{_colgroup()}{_head_head(customer, period, supplier)}"
-        f"<tbody>{_rows_html(rows)}{_sum_html(total) if rows else ''}</tbody></table>"
-        '<div class="sign"><div>供应商签字盖章：</div><div>付款方签字盖章：</div></div>'
+    body = _statement_body(
+        customer=customer, supplier=supplier, period=period,
+        rows=rows, total=total, empty_hint=empty_hint,
     )
-    if not rows:
-        body = f'<div class="empty">{escape(empty_hint)}</div>'
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -316,5 +332,41 @@ def render_statement(
 <body>
 {_bar(scope, month_label, single_label, title)}
 <div class="sheet">{body}</div>
+</body>
+</html>"""
+
+
+def render_statement_batch(
+    *,
+    customer: str,
+    sheets: list[dict],
+    title: str,
+    batch_label: str,
+) -> str:
+    """跨月批量对账单打印页：每个月一张 .sheet，打印时自动按页分（.sheet 自带分页）。
+
+    sheets: [{"period": "2026年11月", "supplier": "...", "rows": [...], "total": 0.0}]
+    """
+    blocks = []
+    for s in sheets:
+        body = _statement_body(
+            customer=customer,
+            supplier=str(s.get("supplier") or ""),
+            period=str(s.get("period") or ""),
+            rows=s.get("rows") or [],
+            total=float(s.get("total") or 0),
+            empty_hint=str(s.get("empty_hint") or ""),
+        )
+        blocks.append(f'<div class="sheet">{body}</div>')
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>{escape(title)}</title>
+<style>{STATEMENT_CSS}</style>
+</head>
+<body>
+{_bar("batch", batch_label, "", title)}
+{''.join(blocks)}
 </body>
 </html>"""

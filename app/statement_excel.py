@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import io
+import re
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -50,22 +51,16 @@ def statement_filename(customer_short: str, period: str) -> str:
     return f"{customer_short or '客户'}-{period}对账单.xlsx"
 
 
-def build_statement_xlsx(
+def _fill_statement_sheet(
+    ws,
     *,
     customer: str,
     supplier: str,
     period: str,
     rows: list[dict],
     total: float,
-    ship_from: str = "",
-    start_date: str = "",
-    end_date: str = "",
-    doc_count: int = 0,
-) -> bytes:
-    """生成一份对账单工作簿，返回 xlsx 字节。"""
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "对账单"
+) -> None:
+    """把一份月度对账单写进给定工作表（单月/批量多月共用同一套版式与口径）。"""
     ws.sheet_view.showGridLines = False
     span = len(HEADERS)
 
@@ -186,6 +181,67 @@ def build_statement_xlsx(
     ws.oddFooter.center.text = "第 &P 页 / 共 &N 页"
     ws.oddFooter.center.size = 9
 
+    return None
+
+
+def _sheet_title(text: str) -> str:
+    """Excel Sheet 名：去掉非法字符并截到 31 字。"""
+    clean = re.sub(r"[\[\]:*?/\\]", "", text or "").strip() or "对账单"
+    return clean[:31]
+
+
+def build_statement_xlsx(
+    *,
+    customer: str,
+    supplier: str,
+    period: str,
+    rows: list[dict],
+    total: float,
+    ship_from: str = "",
+    start_date: str = "",
+    end_date: str = "",
+    doc_count: int = 0,
+) -> bytes:
+    """生成一份对账单工作簿，返回 xlsx 字节。"""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "对账单"
+    _fill_statement_sheet(
+        ws, customer=customer, supplier=supplier, period=period,
+        rows=rows, total=total,
+    )
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def build_batch_statement_xlsx(*, customer: str, sheets: list[dict]) -> bytes:
+    """跨月批量对账单：每个月一个 Sheet（如 2026年11月 / 2026年12月），同一客户抬头。
+
+    sheets: [{"period": "2026年11月", "supplier": "...", "rows": [...], "total": 0.0}]
+    """
+    wb = Workbook()
+    wb.remove(wb.active)
+    used: set[str] = set()
+    for item in sheets:
+        period = str(item.get("period") or "对账单")
+        base = _sheet_title(period)
+        title = base
+        n = 2
+        while title in used:
+            suffix = f"_{n}"
+            title = base[: 31 - len(suffix)] + suffix
+            n += 1
+        used.add(title)
+        ws = wb.create_sheet(title=title)
+        _fill_statement_sheet(
+            ws,
+            customer=customer,
+            supplier=str(item.get("supplier") or ""),
+            period=period,
+            rows=item.get("rows") or [],
+            total=float(item.get("total") or 0),
+        )
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
