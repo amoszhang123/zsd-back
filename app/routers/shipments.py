@@ -535,12 +535,27 @@ def _parse_contract_ids(raw: str) -> list[str]:
     return ids
 
 
-def _batch_contract_party(db: Session, contract_ids_raw: str) -> tuple[list[str], str]:
-    """批量对账的合同范围校验：必须同甲方。
+def _parse_shipment_ids(raw: str) -> list[int]:
+    """拆勾选的送货单 id（正整数，逗号/中文逗号/空白分隔），去重保留顺序。"""
+    ids: list[int] = []
+    seen: set[int] = set()
+    for part in re.split(r"[,，\s]+", raw or ""):
+        value = part.strip()
+        if not value:
+            continue
+        if not value.isdigit():
+            raise HTTPException(400, f"送货单 id 格式不正确：{value}")
+        num = int(value)
+        if num <= 0:
+            raise HTTPException(400, f"送货单 id 格式不正确：{value}")
+        if num not in seen:
+            seen.add(num)
+            ids.append(num)
+    return ids
 
-    用户口径（2026-12-23）：勾选多个合同跨月出对账单，所选甲方有多个就提醒拦截，
-    不允许把不同客户合并到一张/一套对账单里。
-    """
+
+def _batch_contract_party(db: Session, contract_ids_raw: str) -> tuple[list[str], str]:
+    """按合同批量对账的范围校验：必须同甲方。"""
     ids = _parse_contract_ids(contract_ids_raw)
     if not ids:
         raise HTTPException(400, "请至少勾选一个合同")
@@ -566,15 +581,47 @@ def _batch_contract_party(db: Session, contract_ids_raw: str) -> tuple[list[str]
     return ids, party
 
 
-def _batch_month_groups(db: Session, contract_ids: list[str]) -> list[dict]:
-    """所选合同的送货单按出货日期归月（空 ship_date 回退 created_at），升序返回。"""
+def _batch_shipment_party(
+    db: Session, shipment_ids_raw: str
+) -> tuple[list[int], str, list[Shipment]]:
+    """按勾选送货单批量对账的范围校验：送货单必须存在且甲方唯一。
+
+    用户口径（2026-12-23）：出货记录单「单号」列支持多选送货单，复用导出/打印
+    对账单；勾选的送货单甲方有多个就提醒拦截，不允许跨甲方合并。
+    """
+    ids = _parse_shipment_ids(shipment_ids_raw)
+    if not ids:
+        raise HTTPException(400, "请先勾选要出对账单的送货单")
     ship_day = func.coalesce(Shipment.ship_date, func.date(Shipment.created_at))
     rows = (
         db.query(Shipment)
-        .filter(Shipment.contract_id.in_(contract_ids))
+        .filter(Shipment.id.in_(ids))
         .order_by(ship_day, Shipment.doc_no)
         .all()
     )
+    found = {s.id: s for s in rows}
+    missing = [i for i in ids if i not in found]
+    if missing:
+        raise HTTPException(404, f"送货单不存在：{'、'.join('#' + str(i) for i in missing[:8])}")
+    parties: list[str] = []
+    for sid in ids:
+        party = (found[sid].party_a or "").strip()
+        if party not in parties:
+            parties.append(party)
+    if len(parties) > 1:
+        labels = [p if p else "未填写甲方" for p in parties]
+        raise HTTPException(
+            400,
+            f"所选送货单的甲方不一致（{'、'.join(labels)}），请只勾选同一甲方的送货单",
+        )
+    party = parties[0] if parties else ""
+    if not party:
+        raise HTTPException(400, "所选送货单未填写甲方，无法生成对账单")
+    return ids, party, rows
+
+
+def _group_shipments_by_month(rows: list[Shipment]) -> list[dict]:
+    """一批送货单按出货日期归月（空 ship_date 回退 created_at），升序返回。"""
     buckets: dict[str, list[Shipment]] = {}
     for s in rows:
         day = s.ship_date or (s.created_at.date() if s.created_at else None)
@@ -593,11 +640,23 @@ def _batch_month_groups(db: Session, contract_ids: list[str]) -> list[dict]:
     ]
 
 
-def _batch_statement_sheets(db: Session, contract_ids: list[str]) -> tuple[list[dict], int]:
-    """跨月批量对账数据：每个月一份（口径同单月对账单），只保留有明细的月份。"""
+def _batch_month_groups(db: Session, contract_ids: list[str]) -> list[dict]:
+    """所选合同的送货单按出货日期归月（空 ship_date 回退 created_at），升序返回。"""
+    ship_day = func.coalesce(Shipment.ship_date, func.date(Shipment.created_at))
+    rows = (
+        db.query(Shipment)
+        .filter(Shipment.contract_id.in_(contract_ids))
+        .order_by(ship_day, Shipment.doc_no)
+        .all()
+    )
+    return _group_shipments_by_month(rows)
+
+
+def _sheets_from_groups(db: Session, groups: list[dict]) -> tuple[list[dict], int]:
+    """月度分组 → 对账单 sheets（口径同单月对账单），只保留有明细的月份。"""
     sheets: list[dict] = []
     doc_total = 0
-    for g in _batch_month_groups(db, contract_ids):
+    for g in groups:
         picked = g["picked"]
         rows = _statement_rows(db, picked)
         if not rows:
@@ -617,6 +676,32 @@ def _batch_statement_sheets(db: Session, contract_ids: list[str]) -> tuple[list[
         })
         doc_total += len(picked)
     return sheets, doc_total
+
+
+def _batch_statement_sheets(db: Session, contract_ids: list[str]) -> tuple[list[dict], int]:
+    """按合同批量：跨月每月一份（口径同单月对账单），只保留有明细的月份。"""
+    return _sheets_from_groups(db, _batch_month_groups(db, contract_ids))
+
+
+def _resolve_batch_statement_scope(
+    db: Session, shipment_ids_raw: str, contract_ids_raw: str
+) -> tuple[str, list[dict], int]:
+    """批量对账范围：优先按勾选送货单（出货记录单多选），兼容按合同勾选。"""
+    if (shipment_ids_raw or "").strip():
+        _ids, party, picked = _batch_shipment_party(db, shipment_ids_raw)
+        sheets, doc_total = _sheets_from_groups(
+            db, _group_shipments_by_month(picked)
+        )
+        if not sheets:
+            raise HTTPException(404, "所选送货单没有出货明细，无法生成对账单")
+        return party, sheets, doc_total
+    if (contract_ids_raw or "").strip():
+        ids, party = _batch_contract_party(db, contract_ids_raw)
+        sheets, doc_total = _batch_statement_sheets(db, ids)
+        if not sheets:
+            raise HTTPException(404, "所选合同没有出货记录或出货明细，无法生成对账单")
+        return party, sheets, doc_total
+    raise HTTPException(400, "请先勾选要出对账单的送货单")
 
 
 def _period_span(sheets: list[dict]) -> str:
@@ -684,19 +769,19 @@ def export_statement_excel(
 
 @router.get("/statement/batch/export")
 def export_batch_statement_excel(
-    contract_ids: str = Query("", description="勾选的合同 id，逗号分隔；支持跨月"),
+    shipment_ids: str = Query("", description="勾选的送货单 id，逗号分隔；支持跨月"),
+    contract_ids: str = Query("", description="兼容：勾选的合同 id，逗号分隔"),
     db: Session = Depends(get_db),
 ):
-    """批量勾选多个合同（需同一甲方）跨月导出对账单 Excel。
+    """按勾选的送货单（或合同）批量跨月导出对账单 Excel。
 
     每月一个 Sheet（如 2026年11月 / 2026年12月），表格/合计/大写口径与单月
-    对账单完全一致；只包含勾选合同的送货单，空月份不出 Sheet。
-    勾选合同甲方不一致时 400 拦截。
+    对账单完全一致；只包含勾选的送货单，空月份不出 Sheet。
+    勾选送货单/合同的甲方不一致时 400 拦截。
     """
-    ids, party = _batch_contract_party(db, contract_ids)
-    sheets, _doc_total = _batch_statement_sheets(db, ids)
-    if not sheets:
-        raise HTTPException(404, "所选合同没有出货记录或出货明细，无法生成对账单")
+    party, sheets, _doc_total = _resolve_batch_statement_scope(
+        db, shipment_ids, contract_ids
+    )
     data = build_batch_statement_xlsx(customer=party, sheets=sheets)
     span = _period_span(sheets)
     filename = statement_filename(_short_customer(party), span)
@@ -1022,22 +1107,22 @@ def print_statement_month(
 
 @public_router.get("/statement/batch/print", response_class=HTMLResponse)
 def print_statement_batch(
-    contract_ids: str = Query("", description="勾选的合同 id，逗号分隔；支持跨月"),
+    shipment_ids: str = Query("", description="勾选的送货单 id，逗号分隔；支持跨月"),
+    contract_ids: str = Query("", description="兼容：勾选的合同 id，逗号分隔"),
     title: str | None = None,
     token: str = Query(default=""),
     authorization: str = Header(default=""),
     db: Session = Depends(get_db),
 ):
-    """批量勾选多个合同跨月打印对账单：每个月一页（.sheet 自动分页）。
+    """按勾选的送货单（或合同）跨月打印对账单：每个月一页（.sheet 自动分页）。
 
     与批量 Excel 共用同一套范围校验（甲方不一致 400 拦截）和月度聚合口径。
     走 public_router + ?token=（新标签页直达，同单月打印页）。
     """
     _require_print_token(token or authorization)
-    ids, party = _batch_contract_party(db, contract_ids)
-    sheets, doc_total = _batch_statement_sheets(db, ids)
-    if not sheets:
-        raise HTTPException(404, "所选合同没有出货记录或出货明细，无法生成对账单")
+    party, sheets, doc_total = _resolve_batch_statement_scope(
+        db, shipment_ids, contract_ids
+    )
     span = _period_span(sheets)
     default_title = f"{_short_customer(party)}-{span}对账单"
     batch_label = (
