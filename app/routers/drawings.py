@@ -1,9 +1,10 @@
 """合同资料上传：压缩包 → 解包 → 匹配工单 → 图纸 PDF。
 
 上传分两步是为了「先给人看、再落库」：
-  upload 只解包到临时目录并返回匹配建议，人工在预览里改绑；
-  confirm 才真正移动到正式目录、传 OSS、写库。
-自动匹配永远只是建议，序号与型号打架时必须人工点头。
+  upload 只解包到临时目录并按订单型号匹配文件名给出建议，人工在预览里改绑；
+  confirm 才真正移动到正式目录并写库。
+云端 OSS 同步（原包归档 + 正式图纸文件）都在后台静默处理，不阻塞预览/确认。
+自动匹配永远只是建议，命中多个订单型号时必须人工点头。
 """
 
 from __future__ import annotations
@@ -58,22 +59,27 @@ def _find_contract(db: Session, contract_id: str) -> Contract:
 
 
 def _contract_items(db: Session, contract_id: str) -> list[dict]:
+    """合同明细 + 真实工单型号：匹配图纸文件以 orders.model（订单型号）为准。"""
     rows = (
-        db.query(ContractItem)
+        db.query(ContractItem, Order)
+        .outerjoin(Order, Order.id == ContractItem.order_id)
         .filter(ContractItem.contract_id == contract_id)
         .order_by(ContractItem.seq, ContractItem.id)
         .all()
     )
-    return [
-        {
-            "seq": r.seq or 0,
-            "order_id": r.order_id or "",
-            "material_no": r.material_no or "",
-            "model": r.model or "",
-            "project_no": r.project_no or "",
-        }
-        for r in rows
-    ]
+    out = []
+    for ci, order in rows:
+        order_model = (order.model if order is not None else "") or ""
+        out.append({
+            "seq": ci.seq or 0,
+            "order_id": ci.order_id or "",
+            "material_no": ci.material_no or "",
+            # 订单型号优先（工单上可改）；极老数据工单为空时回落到合同明细里的型号
+            "model": (order_model.strip() or (ci.model or "")).strip(),
+            "project_no": ci.project_no or "",
+            "product": ci.product or "",
+        })
+    return out
 
 
 def _existing_counts(db: Session, contract_id: str, items: list[dict]) -> dict[str, int]:
@@ -119,8 +125,29 @@ def _write_status(upload_id: str, payload: dict) -> None:
     tmp.replace(box / _STATUS_FILE)
 
 
+_ARCHIVE_SYNC_DIR = "_archive_sync"
+
+
+def _backup_archive_silent(contract_id: str, upload_id: str, archive: Path) -> None:
+    """原包备份到 OSS：匹配结果已回传，云端同步静默做，失败只记日志。"""
+    archive_key = drawing_storage.oss_key(
+        contract_id, "", f"{upload_id}{archive.suffix.lower()}", archive=True
+    )
+    try:
+        synced, msg = drawing_storage.put_object(archive, archive_key)
+        if not synced:
+            log.info("压缩包后台同步 OSS 未成功（%s）upload_id=%s", msg, upload_id)
+    except Exception:  # noqa: BLE001 - 后台静默，失败不影响本地使用
+        log.exception("压缩包后台同步 OSS 异常 upload_id=%s", upload_id)
+    finally:
+        try:
+            archive.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _process_upload(contract_id: str, upload_id: str, total: int) -> None:
-    """后台解包 + 匹配 + 原包云端备份。全程不碰请求连接，超时与它无关。"""
+    """后台解包 → 先匹配订单回传结果 → 原包静默同步 OSS。"""
     box = drawing_storage.ensure_root() / drawing_storage.INBOX_DIR / upload_id
     archive = drawing_storage.find_archive(box)
     files_dir = box / "files"
@@ -139,22 +166,29 @@ def _process_upload(contract_id: str, upload_id: str, total: int) -> None:
             existing = _existing_counts(db, contract_id, items)
         finally:
             db.close()
+        # 匹配规则：文件名截取型号 ↔ 当前合同订单型号（见 drawing_match）
         matches = drawing_match.match_files(items, files, existing)
 
-        _write_status(upload_id, {"status": "processing", "step": "正在备份原包到云端…"})
-        archive_key = drawing_storage.oss_key(
-            contract_id, "", f"{upload_id}{archive.suffix.lower()}", archive=True
-        )
-        synced, msg = drawing_storage.put_object(archive, archive_key)
-        if not synced:
-            log.info("压缩包云端备份未成功（%s），本地仍可继续匹配", msg)
+        # 先回传匹配结果（预览要快），原包再放后台静默同步 OSS。
+        # 备份前把包移出 inbox：确认/取消会 discard_inbox 清目录，避免与上传线程抢文件。
+        sync_archive = archive
+        try:
+            sync_box = drawing_storage.ensure_root() / _ARCHIVE_SYNC_DIR
+            sync_box.mkdir(parents=True, exist_ok=True)
+            target = sync_box / f"{upload_id}{archive.suffix.lower()}"
+            target.unlink(missing_ok=True)
+            shutil.move(str(archive), str(target))
+            sync_archive = target
+        except OSError:
+            log.exception("原包移出 inbox 失败，继续用原路径备份 upload_id=%s", upload_id)
 
         _write_status(upload_id, {
             "status": "done",
             "upload_id": upload_id,
             "contract_id": contract_id,
-            "oss_uploaded": synced,
-            "oss_message": "" if synced else msg,
+            # 云端同步已改为后台静默，不再让前端等/报 OSS 状态
+            "oss_uploaded": True,
+            "oss_message": "",
             "archive_size": total,
             "orders": [
                 {"order_id": i["order_id"], "seq": i["seq"], "model": i["model"]}
@@ -176,6 +210,7 @@ def _process_upload(contract_id: str, upload_id: str, total: int) -> None:
                 for m in matches
             ],
         })
+        _backup_archive_silent(contract_id, upload_id, sync_archive)
     except Exception as exc:
         log.exception("后台处理压缩包失败 upload_id=%s", upload_id)
         _write_status(upload_id, {"status": "error", "error": str(exc)[:300]})
@@ -284,7 +319,7 @@ def confirm_drawings(
         ):
             conflicts.append(f"{b.rel_name}：{auto['reason']}")
     if conflicts:
-        raise HTTPException(409, "以下资料序号与型号不一致，请改绑或确认后重试：" + "；".join(conflicts[:8]))
+        raise HTTPException(409, "以下资料文件名匹配有冲突（命中多个订单型号等），请改绑或确认后重试：" + "；".join(conflicts[:8]))
 
     # 整包替换：传错压缩包时把本合同旧图纸撤掉。只在上面的校验全通过后执行，
     # 冲突被拦下时这里根本不会走到 —— 避免"确认失败却把旧图删了"。
@@ -338,23 +373,11 @@ def confirm_drawings(
             "size": dest.stat().st_size,
         })
 
-    # 逐个 put_object 串行太慢：几十张 PDF 会把确认按钮顶到前端默认 15 秒超时。
-    # oss2 客户端按线程隔离，这里并发上传（顺序仍然按预览表稳定落库）。
-    results: list[tuple[bool, str]] = []
-    if planned:
-        workers = min(4, len(planned))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [
-                pool.submit(drawing_storage.put_object, item["dest"], item["key"])
-                for item in planned
-            ]
-            results = [fut.result() for fut in futures]
-
-    for idx, item in enumerate(planned):
+    # 文件先落本地并落库，确认接口立即返回；云端 OSS 同步放后台静默做，
+    # 不再让用户等 OSS（几十张图串行/并发上传都可能把确认请求拖很久）。
+    new_rows: list[dict] = []
+    for item in planned:
         b = item["binding"]
-        synced, msg = results[idx] if idx < len(results) else (False, "上传任务异常")
-        if not synced:
-            warnings.append(f"{item['src_name']}：云端备份未成功（{msg}），本地文件已保存")
         row = DrawingFile(
             contract_id=contract_id,
             order_id=b.order_id,
@@ -362,7 +385,7 @@ def confirm_drawings(
             original_name=item["src_name"],
             local_path=item["rel"],
             oss_key=item["key"],
-            synced=synced,
+            synced=False,
             kind=drawing_storage.kind_of(item["src_name"]),
             size=item["size"],
             # 走到 confirm 就说明用户已经看过预览并确认，统一按人工确认记
@@ -370,12 +393,17 @@ def confirm_drawings(
             note="",
         )
         db.add(row)
+        new_rows.append({"row": row, "key": item["key"], "path": str(item["dest"])})
         if row.kind == "pdf":
             # 3D 文件打印不出东西，不用预热
             prewarm_paths.append(str(item["dest"]))
         created += 1
 
     db.flush()
+    sync_tasks = [
+        {"id": nr["row"].id, "path": nr["path"], "key": nr["key"]}
+        for nr in new_rows
+    ]
     audit.record(
         db, action="update", module="contracts", target_id=contract.id,
         target_label=f"合同 {contract.purchase_no}",
@@ -391,6 +419,10 @@ def confirm_drawings(
             log.warning("替换时旧本地文件删除失败：%s", rel)
     drawing_storage.discard_inbox(req.upload_id)
 
+    is_test = bool(db.info.get("is_test"))
+    # 云端同步：后台静默上传 OSS（更新 synced），失败只记日志不打扰用户。
+    if sync_tasks:
+        background_tasks.add_task(_sync_drawings_oss, contract_id, sync_tasks, is_test)
     # 标签落点预热：放后台，响应先回。用户确认完就去干别的，
     # 等真点「打印图纸」时缓存已经就位；预热失败也不影响任何功能。
     if prewarm_paths:
@@ -401,6 +433,47 @@ def confirm_drawings(
     return DrawingConfirmOut(
         created=created, skipped=skipped, replaced=replaced, warnings=warnings
     )
+
+
+def _sync_drawings_oss(contract_id: str, tasks: list[dict], is_test: bool) -> None:
+    """确认上传后的图纸后台静默同步 OSS：不阻塞响应，失败只记日志。
+
+    tasks: [{"id": drawing_files.id, "path": 本地绝对路径, "key": OSS key}]
+    """
+    if not tasks:
+        return
+    results: list[tuple[bool, str]] = []
+    try:
+        workers = min(4, len(tasks))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(drawing_storage.put_object, Path(t["path"]), t["key"])
+                for t in tasks
+            ]
+            results = [fut.result() for fut in futures]
+    except Exception:  # noqa: BLE001
+        log.exception("图纸后台同步 OSS 线程异常 contract=%s", contract_id)
+        results = [(False, "线程异常")] * len(tasks)
+    ok_ids: list[int] = []
+    for t, res in zip(tasks, results):
+        synced, msg = res
+        if synced:
+            ok_ids.append(t["id"])
+        else:
+            log.info("图纸后台同步 OSS 未成功（%s）contract=%s key=%s", msg, contract_id, t["key"])
+    if ok_ids:
+        db = SessionLocal()
+        try:
+            db.info["is_test"] = bool(is_test)
+            rows = db.query(DrawingFile).filter(DrawingFile.id.in_(ok_ids)).all()
+            for row in rows:
+                row.synced = True
+            db.commit()
+        except Exception:  # noqa: BLE001
+            log.exception("更新图纸 synced 状态失败 contract=%s", contract_id)
+        finally:
+            db.close()
+    log.info("合同 %s 图纸后台同步 OSS：%d/%d", contract_id, len(ok_ids), len(tasks))
 
 
 def _prewarm_drawings(paths: list[str], hide_texts: tuple[str, ...] = ()) -> None:

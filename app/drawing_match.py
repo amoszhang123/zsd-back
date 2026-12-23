@@ -1,18 +1,19 @@
-"""压缩包内图纸文件 → 合同明细/工单 的匹配规则。
+"""压缩包内图纸文件 → 合同工单 的匹配规则。
 
-现场文件名没有统一规范：有的写物料号，有的写型号带版本号，有的只在前面写序号；
-目录名里也常带着型号。这里按用户确认的口径做四档：
+口径（2026-12-23 用户明确）：**只按订单型号匹配文件名**。
+产品名称不一定对，不参与匹配；显式序号也不再优先。流程：
 
-  1. 文件名里**显式写了序号**（序号5 / 05_xxx / NO.3 / xxx-003）→ 优先按明细 seq 挂；
-  2. 命中完整物料号 / 型号 / 项目号；
-  3. 去掉 V1.2 / RevA 这类版本号后再命中；
-  4. 物料号 / 型号的前缀命中（至少 4 位，短前缀一律不认）。
+  1. 从文件名（basename）截取型号片段，例如
+     「TMC2400-A05-018-A 齿轮固定座4.pdf」→ TMC2400-A05-018-A；
+  2. 与当前合同各工单的「订单型号」（orders.model）比对：
+       level 1 完整型号：归一化（大写、去分隔符）后型号与文件名片段一致；
+       level 2 去版本号：去掉 V2.0 / RevA 等版本后缀后再比对；
+       level 3 型号前后缀兼容：文件名片段以订单型号开头（或反过来，如缺末尾修订字母）。
+  3. 命中多条时型号越完整（归一化后越长）越优先；同一型号对应多张工单仍按
+     「当前挂得最少、序号靠前」分配；不同型号并列命中则标 conflict 人工确认。
+  4. 文件名里截不到型号时，才回落到目录路径（老包常把型号写在目录名上）。
 
-序号指向的明细和文件名里的型号对不上时**不直接挂**，标 conflict 让人确认 ——
-自动挂错图纸比不挂更麻烦：工人拿着错图纸加工，废品已经出来了。
-
-同一个标识命中多条明细（常见：一批图纸文件名都一样）时优先给「当前挂得最少、
-序号最靠前」的那条，也就是用户说的「先给第一条无对应文件」。
+自动匹配只是建议，冲突必须人工点头：挂错图纸比不挂更麻烦。
 """
 
 from __future__ import annotations
@@ -25,23 +26,21 @@ from app.models.drawing import (
     MATCH_MANUAL,
     MATCH_NONE,
     MATCH_PREFIX,
-    MATCH_SEQ,
 )
 
-# 显式序号：中文标签 / NO / SEQ / #，或者文件名开头独立的数字段
+# 显式序号仍用于预览/旧数据展示（不再作为匹配依据）
 _SEQ_LABEL_RE = re.compile(r"(?:序号|序|NO\.?|SEQ\.?|第|#)\s*[:：]?\s*0*(\d{1,3})(?!\d)", re.I)
-# 只认「文件名最开头」的独立数字段（如 5_图纸.step / 01.胶辊轴.pdf）。
-# 绝不能用 search 在任意位置找：型号 TMC6000SDT-76M-C03-001-B 里的 -001-、
-# -014- 会被当成"序号1"，导致整包图纸全飘到第一张工单再全部判冲突。
 _SEQ_LEAD_RE = re.compile(r"^\s*0*(\d{1,3})[-_\s.]+")
 _VERSION_RE = re.compile(
     r"(?:[-_\s.]?(?:version|ver|revision|rev|v|r)\s*\.?\s*\d+(?:\.\d+)*)", re.I
 )
 _PLAIN_VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)*")
+# 文件名里的型号片段：字母数字开头，允许 - . 连接（不跨空格/下划线/中文）
+_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-.][A-Za-z0-9]+)*")
 
 
 def norm(value: str) -> str:
-    """归一化：大写、去掉分隔符。中文保留，用于「序号」这类标签。"""
+    """归一化：大写、去掉分隔符。中文保留，用于「序号」这类标签与型号比对。"""
     s = str(value or "").upper()
     return re.sub(r"[\s\-_()（）\[\]【】.,，。·/\\+]", "", s)
 
@@ -58,8 +57,6 @@ def hint_seq(filename: str) -> int | None:
         n = int(m.group(1))
         if n > 0:
             return n
-    # basename 开头才算序号前缀；目录名（如「加工件-非铝件B」）不参与，
-    # 否则路径里任何 "123_" 都会把整包文件误判成序号。
     base = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
     m = _SEQ_LEAD_RE.match(base)
     if m:
@@ -69,52 +66,59 @@ def hint_seq(filename: str) -> int | None:
     return None
 
 
-def _keys(item: dict) -> list[str]:
-    """一条明细能用来认文件的标识，按区分度（长度）降序。"""
-    raw = [item.get("material_no"), item.get("model"), item.get("project_no")]
-    out = []
-    for value in raw:
-        k = norm(value)
-        if len(k) >= 4 and k not in out:
-            out.append(k)
-    return sorted(out, key=len, reverse=True)
+def _basename(name: str) -> str:
+    return (name or "").replace("\\", "/").rsplit("/", 1)[-1]
 
 
-def _level(filename: str, item: dict) -> int:
-    """0=没命中，1=完整命中，2=去版本后命中，3=前缀命中。"""
-    keys = _keys(item)
-    if not keys:
-        return 0
-    n = norm(filename)
-    if any(k in n for k in keys):
-        return 1
-    d = norm(strip_version(filename))
-    if any(k in d for k in keys):
-        return 2
-    for k in keys:
-        prefix = k[:6] if len(k) > 6 else k
-        if len(prefix) >= 4 and prefix in n:
-            return 3
-    return 0
+def _match_text(text: str) -> str:
+    """匹配用文本：去掉最后一段的扩展名，保留目录用于回落匹配。"""
+    raw = (text or "").replace("\\", "/")
+    folder, _, last = raw.rpartition("/")
+    if "." in last:
+        last = last.rsplit(".", 1)[0]
+    return f"{folder}/{last}" if folder else last
 
 
-def _other_model_hit(filename: str, target: dict, items: list[dict]) -> str:
-    """目标明细之外的、精确命中的型号描述。用于判断序号与型号是否打架。"""
-    for item in items:
-        if item.get("order_id") and item["order_id"] == target.get("order_id"):
-            continue
-        if _level(filename, item) <= 2:
-            hit = next((k for k in _keys(item) if k in norm(filename)), "")
-            if hit:
-                return item.get("model") or item.get("material_no") or hit
-    return ""
+def _raw_tokens(text: str) -> list[str]:
+    """切出候选型号片段（长度≥4）；文本可含目录。"""
+    return [t for t in _TOKEN_RE.findall(_match_text(text)) if len(norm(t)) >= 4]
+
+
+def _match_level(haystack: str, raw_model: str) -> tuple[int, int]:
+    """文件名/路径与订单型号的匹配级别，返回 (level, 命中键长度)；0 = 未命中。"""
+    key = norm(raw_model)
+    if len(key) < 4:
+        return 0, 0
+    tokens = _raw_tokens(haystack)
+    tok_norms = [norm(t) for t in tokens]
+    stem_norm = norm(_match_text(haystack))
+
+    # 1) 完整型号：截出的片段相等，或整串归一化后包含（兼容型号带中文/空格）
+    if key in tok_norms or key == stem_norm or key in stem_norm:
+        return 1, len(key)
+
+    # 2) 去版本号后再比（订单型号或文件名任一带 V2.0 / RevA）
+    plain_key = norm(strip_version(raw_model))
+    if len(plain_key) >= 4:
+        tok_plain = [norm(strip_version(t)) for t in tokens]
+        stem_plain = norm(strip_version(_match_text(haystack)))
+        if plain_key in tok_plain or plain_key == stem_plain or plain_key in stem_plain:
+            return 2, len(plain_key)
+
+    # 3) 前后缀兼容：只在片段边界上比，不再拿前 6 位硬截（避免同系列型号误挂）
+    for tok in tok_norms:
+        if tok.startswith(key):
+            return 3, len(key)
+        if len(tok) >= 8 and key.startswith(tok):
+            return 3, len(key)
+    return 0, 0
 
 
 def match_files(items: list[dict], files: list[dict], existing: dict[str, int] | None = None) -> list[dict]:
-    """给每个文件算一个绑定建议。
+    """给每个文件算一个绑定建议（只按订单型号匹配文件名）。
 
-    items: 合同明细，至少含 seq / order_id / material_no / model / project_no
-    files: unpack_archive 的返回项，用 rel_name（包内相对路径）参与匹配
+    items: 合同明细，至少含 seq / order_id / model（订单型号）
+    files: unpack_archive 的返回项，优先用 original_name 文件名，匹配不到再看 rel_name 目录
     existing: order_id → 已经挂了几个文件，用于「先给第一条没文件的」
     """
     used = dict(existing or {})
@@ -122,6 +126,7 @@ def match_files(items: list[dict], files: list[dict], existing: dict[str, int] |
 
     for f in files:
         name = f.get("rel_name") or f.get("original_name") or ""
+        base = f.get("original_name") or _basename(name)
         seq = hint_seq(name)
         row = {
             **f,
@@ -133,48 +138,47 @@ def match_files(items: list[dict], files: list[dict], existing: dict[str, int] |
             "reason": "",
         }
 
-        # 1) 显式序号优先
-        seq_item = next((i for i in items if i.get("seq") == seq), None) if seq else None
-        if seq_item:
-            row["suggested_order_id"] = seq_item.get("order_id") or ""
-            row["suggested_seq"] = seq_item.get("seq") or 0
-            row["match_by"] = MATCH_SEQ
-            mine = _level(name, seq_item)
-            other = _other_model_hit(name, seq_item, items)
-            if other and mine == 0:
-                row["conflict"] = True
-                row["reason"] = f"序号 {seq} 对应的是另一型号（{other}），与文件名不符"
-            elif other and mine > 1:
-                row["conflict"] = True
-                row["reason"] = f"序号 {seq} 与文件名型号（{other}）不一致，请确认"
-            used[row["suggested_order_id"]] = used.get(row["suggested_order_id"], 0) + 1
+        def collect(zone: str) -> list[tuple[int, int, dict]]:
+            hits: list[tuple[int, int, dict]] = []
+            for item in items:
+                level, klen = _match_level(zone, item.get("model") or "")
+                if level:
+                    hits.append((level, klen, item))
+            return hits
+
+        hits = collect(base)
+        # 文件名主体没型号时才看包内目录路径（老包目录名可能带型号）
+        if not hits and name and name != base:
+            hits = collect(name)
+
+        if not hits:
+            row["reason"] = "文件名未匹配到本合同的订单型号，请手动选择工单"
             out.append(row)
             continue
 
-        # 2~4) 完整 → 去版本 → 前缀
-        scored: list[tuple[int, dict]] = []
-        for item in items:
-            level = _level(name, item)
-            if level:
-                scored.append((level, item))
-        if scored:
-            best = min(level for level, _ in scored)
-            candidates = [i for level, i in scored if level == best]
-            candidates.sort(
-                key=lambda i: (used.get(i.get("order_id") or "", 0), i.get("seq") or 0)
+        best_level = min(h[0] for h in hits)
+        hits = [h for h in hits if h[0] == best_level]
+        best_len = max(h[1] for h in hits)
+        hits = [h for h in hits if h[1] == best_len]
+        distinct_models = {norm(h[2].get("model") or "") for h in hits}
+
+        hits.sort(
+            key=lambda h: (
+                used.get(h[2].get("order_id") or "", 0),
+                h[2].get("seq") or 0,
+                h[2].get("order_id") or "",
             )
-            pick = candidates[0]
-            row["suggested_order_id"] = pick.get("order_id") or ""
-            row["suggested_seq"] = pick.get("seq") or 0
-            row["match_by"] = {1: MATCH_EXACT, 2: MATCH_DEVERSION, 3: MATCH_PREFIX}[best]
-            if best <= 2 and len(candidates) > 1:
-                row["conflict"] = True
-                row["reason"] = "同时命中多条明细，请确认挂哪张工单"
-            used[row["suggested_order_id"]] = used.get(row["suggested_order_id"], 0) + 1
-        elif seq:
-            row["reason"] = f"序号 {seq} 不在本合同明细中"
-        else:
-            row["reason"] = "未识别到物料号 / 型号 / 序号"
+        )
+        pick = hits[0][2]
+        order_id = pick.get("order_id") or ""
+        row["suggested_order_id"] = order_id
+        row["suggested_seq"] = pick.get("seq") or 0
+        row["match_by"] = {1: MATCH_EXACT, 2: MATCH_DEVERSION, 3: MATCH_PREFIX}[best_level]
+        if len(distinct_models) > 1:
+            names = sorted({(h[2].get("model") or "").strip() for h in hits if h[2].get("model")})
+            row["conflict"] = True
+            row["reason"] = "同时命中多个订单型号（" + "、".join(names[:4]) + "），请确认挂哪张工单"
+        used[order_id] = used.get(order_id, 0) + 1
         out.append(row)
 
     return out
