@@ -36,13 +36,15 @@ HEADERS = [
 ]
 
 # Excel 字符宽度：型号/品名给够，避免打开后满屏折行；打印时再 fitToWidth 缩到 A4
-COL_WIDTHS = [6, 14, 22, 38, 16, 11, 15, 16, 18, 16]
+COL_WIDTHS = [6, 14, 34, 38, 16, 11, 15, 16, 18, 16]
 
 _THIN = Side(style="thin", color="000000")
 _BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
 _CENTER = Alignment(horizontal="center", vertical="center", wrap_text=True)
 _RIGHT = Alignment(horizontal="right", vertical="center", wrap_text=True)
 _LEFT = Alignment(horizontal="left", vertical="center", wrap_text=True)
+# 产品名称列加宽后不换行（客户品名常带型号/规格，折行打印出来像两行物料）
+_CENTER_NOWRAP = Alignment(horizontal="center", vertical="center", wrap_text=False)
 _HEAD_FILL = PatternFill("solid", fgColor="F2F2F2")
 
 
@@ -112,7 +114,9 @@ def _fill_statement_sheet(
             c = ws.cell(row=row_no, column=col, value=value)
             c.font = Font(name="宋体", size=10)
             c.border = _BORDER
-            if col == 6:
+            if col == 3:
+                c.alignment = _CENTER_NOWRAP
+            elif col == 6:
                 c.alignment = _CENTER
                 c.number_format = "0"
             elif col in (7, 8):
