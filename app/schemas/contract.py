@@ -102,6 +102,19 @@ class ContractSummary(BaseModel):
     created_at: datetime
 
 
+class ContractPageOut(BaseModel):
+    """合同列表分页结果 + 状态分类计数（顶部状态页签用）。"""
+
+    items: list[ContractSummary] = []
+    total: int = 0
+    page: int = 1
+    page_size: int = 20
+    # 本次查询的状态：正常/暂停/取消/结案；all = 全部状态
+    status: str = ""
+    # {"正常": n, "暂停": n, "取消": n, "结案": n, "all": n}
+    status_counts: dict[str, int] = {}
+
+
 class ContractDetail(ContractSummary):
     # 交期同步情况：多少条已写入工单 deadline，多少条交期无法识别为日期（脏数据）
     deadline_synced: int = 0

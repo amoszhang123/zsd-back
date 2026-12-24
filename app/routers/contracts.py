@@ -4,7 +4,8 @@ import re
 import time
 from datetime import date, datetime, timedelta
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
 from app import audit, contract_parse
@@ -14,6 +15,7 @@ from app.models.contract import (
     ALLOWED_STATUS_TRANSITIONS,
     CONTRACT_STATUS_CANCELLED,
     CONTRACT_STATUS_CLOSED,
+    CONTRACT_STATUSES,
     Contract,
     ContractItem,
     contract_in_production,
@@ -27,6 +29,7 @@ from app.schemas.contract import (
     ContractAmountUpdate,
     ContractDetail,
     ContractImport,
+    ContractPageOut,
     ContractParseOut,
     ContractItemOut,
     ContractDeliveryUpdate,
@@ -337,6 +340,67 @@ def list_contracts(db: Session = Depends(get_db)):
     return [
         _to_summary(c, c.id in producing, len(unfinished.get(c.id, []))) for c in contracts
     ]
+
+
+@router.get("/page", response_model=ContractPageOut)
+def list_contracts_page(
+    status: str = Query("正常", description="状态分类：正常/暂停/取消/结案；all=全部"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    """合同列表服务端分页 + 按状态分类查询；默认只展示「正常」状态的合同。
+
+    同时返回各状态的总数（status_counts，含 all），前端状态页签直接显示数量，
+    切换状态/改每页条数后由前端重新请求。
+    """
+    raw = (status or "").strip()
+    show_all = raw in ("", "all", "全部")
+    if not show_all and raw not in CONTRACT_STATUSES:
+        raise HTTPException(400, f"未知合同状态：{raw}")
+
+    conds = [scoped(db, Contract)]
+    if not show_all:
+        conds.append(Contract.status == raw)
+    total = int(
+        db.query(func.count(Contract.id)).filter(*conds).scalar() or 0
+    )
+    rows = (
+        db.query(Contract)
+        .options(joinedload(Contract.items))
+        .filter(*conds)
+        .order_by(Contract.created_at.desc(), Contract.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    ids = [c.id for c in rows]
+    producing = in_production_map(db, ids)
+    unfinished = unfinished_accepted_map(db, ids)
+    status_counts = {s: 0 for s in CONTRACT_STATUSES}
+    all_count = 0
+    for st, n in (
+        db.query(Contract.status, func.count(Contract.id))
+        .filter(scoped(db, Contract))
+        .group_by(Contract.status)
+        .all()
+    ):
+        cnt = int(n or 0)
+        all_count += cnt
+        if st in status_counts:
+            status_counts[st] = cnt
+    status_counts["all"] = all_count
+    return ContractPageOut(
+        items=[
+            _to_summary(c, c.id in producing, len(unfinished.get(c.id, [])))
+            for c in rows
+        ],
+        total=total,
+        page=page,
+        page_size=page_size,
+        status="all" if show_all else raw,
+        status_counts=status_counts,
+    )
 
 
 @router.get("/{contract_id}", response_model=ContractDetail)
