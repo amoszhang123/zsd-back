@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
 import uuid
 from collections import Counter
 from datetime import date
@@ -13,12 +14,12 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Up
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app import ai_client, audit
+from app import ai_client, audit, drawing_storage, quote_archive
 from app.config import settings
 from app.database import SessionLocal, get_db, scoped
 from app.invoice_storage import ensure_root
 from app.models.quote import Quote, QuoteItem
-from app.models.quote_material import MaterialPrice, QuoteDrawing
+from app.models.quote_material import MaterialPrice, QuoteAttachment, QuoteDrawing
 from app.routers.ai import _require_quote_module
 from app.quote_material import (
     canonical_material,
@@ -38,6 +39,9 @@ from app.schemas.quote import (
     MaterialPriceUpdate,
     QuoteApplyIn,
     QuoteApplyOut,
+    QuoteArchiveConfirmIn,
+    QuoteArchiveConfirmOut,
+    QuoteAttachmentOut,
     QuoteDrawingOut,
     QuoteDrawingUpdate,
 )
@@ -407,15 +411,21 @@ def _parse_drawing_task(quote_id: str, drawing_id: int, name: str, is_test: bool
             if not row or (row.parse_state or "done") != "pending":
                 return
             items = _quote_items(db, quote_id)
-            item_id, match_by, match_note = match_quote_item(
-                filename=name,
-                drawing_no=drawing_no,
-                part_name=part_name,
-                items=items,
-                existing_counts=_drawing_counts(db, quote_id, exclude_id=drawing_id),
-            )
-            if not material and item_id is not None:
-                item = next((i for i in items if i.id == item_id), None)
+            if row.item_id is not None:
+                # 资料上传确认时已按预览/人工改绑写入关联明细，后台解析不再覆盖
+                resolved_item_id = row.item_id
+                match_by = row.match_by or "manual"
+                match_note = ""
+            else:
+                resolved_item_id, match_by, match_note = match_quote_item(
+                    filename=name,
+                    drawing_no=drawing_no,
+                    part_name=part_name,
+                    items=items,
+                    existing_counts=_drawing_counts(db, quote_id, exclude_id=drawing_id),
+                )
+            if not material and resolved_item_id is not None:
+                item = next((i for i in items if i.id == resolved_item_id), None)
                 if item is not None and (item.brand or "").strip():
                     material = canonical_material(item.brand.strip(), prices)
             notes = [
@@ -428,7 +438,7 @@ def _parse_drawing_task(quote_id: str, drawing_id: int, name: str, is_test: bool
                 )
                 if x
             ]
-            row.item_id = item_id
+            row.item_id = resolved_item_id
             row.drawing_no = drawing_no[:128]
             row.part_name = part_name[:200]
             row.material = (material or "")[:100]
@@ -704,3 +714,317 @@ def apply_quote_material(
         skipped=skipped,
         applied_items=applied_items,
     )
+
+
+# ------------------------------------------------------------ 报价资料压缩包上传
+def _attachment_out(a: QuoteAttachment) -> QuoteAttachmentOut:
+    return QuoteAttachmentOut(
+        id=a.id,
+        quote_id=a.quote_id or "",
+        original_name=a.original_name or "",
+        url=f"/api/uploads/{a.local_path}" if a.local_path else "",
+        kind=a.kind or "other",
+        size=a.size or 0,
+        created_at=a.created_at,
+    )
+
+
+@router.post("/quotes/{quote_id}/attachments/upload")
+async def upload_quote_archive(
+    quote_id: str,
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    """接收报价资料压缩包（.zip/.7z ≤200MB）落盘立即返回，解包/匹配在后台跑。"""
+    _quote_or_404(db, quote_id)
+    if not drawing_storage.archive_ext_ok(file.filename or ""):
+        raise HTTPException(400, "请上传 .zip 或 .7z 压缩包（暂不支持 rar）")
+    upload_id = str(uuid.uuid4())
+    box = quote_archive.inbox_dir(upload_id)
+    archive = box / drawing_storage.archive_name(file.filename or "")
+    total = 0
+    try:
+        with open(archive, "wb") as dst:
+            while chunk := await file.read(1024 * 1024):
+                total += len(chunk)
+                if total > drawing_storage.MAX_ARCHIVE_BYTES:
+                    raise HTTPException(413, "压缩包超过 200MB，请拆分后再上传")
+                dst.write(chunk)
+        if total == 0:
+            raise HTTPException(400, "压缩包是空文件")
+        archive = drawing_storage.normalize_archive(archive)
+    except HTTPException:
+        quote_archive.discard_inbox(upload_id)
+        raise
+    except Exception:
+        quote_archive.discard_inbox(upload_id)
+        raise
+    quote_archive.write_status(upload_id, {
+        "status": "processing", "step": "已上传，排队处理中…", "quote_id": quote_id,
+    })
+    background_tasks.add_task(
+        quote_archive.process_upload,
+        quote_id, upload_id, total, bool(db.info.get("is_test")),
+    )
+    return {"upload_id": upload_id, "status": "processing", "quote_id": quote_id}
+
+
+@router.get("/quotes/{quote_id}/attachments/uploads/{upload_id}/status")
+def quote_archive_status(quote_id: str, upload_id: str, db: Session = Depends(get_db)):
+    _quote_or_404(db, quote_id)
+    return quote_archive.read_status(upload_id, quote_id)
+
+
+@router.delete("/quotes/{quote_id}/attachments/uploads/{upload_id}")
+def discard_quote_archive(quote_id: str, upload_id: str, db: Session = Depends(get_db)):
+    _quote_or_404(db, quote_id)
+    quote_archive.discard_inbox(upload_id)
+    return {"ok": True}
+
+
+@router.post("/quotes/{quote_id}/attachments/confirm", response_model=QuoteArchiveConfirmOut)
+def confirm_quote_archive(
+    quote_id: str,
+    req: QuoteArchiveConfirmIn,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """确认报价资料压缩包：PDF 入 quote_drawings 后台解析，其余文件存报价附件。
+
+    默认不替换：同名同类型文件跳过；勾选 replace_existing 才清掉该报价单旧图纸
+    （含材质/尺寸/关联明细）与旧附件后整体替换。
+    """
+    _quote_or_404(db, quote_id)
+    try:
+        uuid.UUID(req.upload_id)
+    except ValueError as exc:
+        raise HTTPException(400, "upload_id 格式不正确") from exc
+    box = quote_archive.inbox_box(req.upload_id)
+    files_dir = box / "files"
+    if not files_dir.exists():
+        raise HTTPException(410, "预览已过期，请重新上传压缩包")
+    disk_files = {
+        str(p.relative_to(files_dir)).replace("\\", "/"): p
+        for p in files_dir.rglob("*")
+        if p.is_file()
+    }
+    items = _quote_items(db, quote_id)
+    item_ids = {it.id for it in items}
+    for b in req.bindings:
+        if b.enabled and b.item_id is not None and b.item_id not in item_ids:
+            raise HTTPException(400, f"关联的报价明细不属于当前报价单：#{b.item_id}")
+
+    # 冲突复算：只校验启用中的 PDF
+    enabled_pdf_rels = []
+    for b in req.bindings:
+        if not b.enabled:
+            continue
+        src = disk_files.get(b.rel_name)
+        name = src.name if src else b.rel_name.rsplit("/", 1)[-1]
+        if drawing_storage.kind_of(name) == "pdf":
+            enabled_pdf_rels.append(b.rel_name)
+    auto_map = quote_archive.auto_match_map(db, quote_id, enabled_pdf_rels)
+    conflicts: list[str] = []
+    for b in req.bindings:
+        if not b.enabled or b.rel_name not in auto_map:
+            continue
+        auto = auto_map.get(b.rel_name) or {}
+        auto_oid = auto.get("suggested_order_id") or ""
+        auto_id = int(auto_oid) if auto_oid else None
+        if auto.get("conflict") and not b.override_conflict and b.item_id == auto_id:
+            conflicts.append(f"{b.rel_name}：{auto.get('reason') or '命中多个报价明细型号'}")
+    if conflicts:
+        raise HTTPException(
+            409,
+            "以下报价图纸文件名匹配有冲突，请改绑或确认后重试：" + "；".join(conflicts[:8]),
+        )
+
+    replaced_drawings = 0
+    replaced_attachments = 0
+    stale_local: list[str] = []
+    if req.replace_existing:
+        old_drawings = (
+            db.query(QuoteDrawing)
+            .filter(QuoteDrawing.quote_id == quote_id)
+            .all()
+        )
+        old_attachments = (
+            db.query(QuoteAttachment)
+            .filter(QuoteAttachment.quote_id == quote_id)
+            .all()
+        )
+        replaced_drawings = len(old_drawings)
+        replaced_attachments = len(old_attachments)
+        stale_local = [r.local_path for r in old_drawings if r.local_path] + [
+            a.local_path for a in old_attachments if a.local_path
+        ]
+        for r in old_drawings:
+            db.delete(r)
+        for a in old_attachments:
+            db.delete(a)
+        db.flush()
+
+    pdf_names: set[str] = set()
+    att_names: set[str] = set()
+    if not req.replace_existing:
+        pdf_names = {
+            r[0]
+            for r in (
+                db.query(QuoteDrawing.original_name)
+                .filter(
+                    scoped(db, QuoteDrawing),
+                    QuoteDrawing.quote_id == quote_id,
+                )
+                .all()
+            )
+            if r[0]
+        }
+        att_names = {
+            r[0]
+            for r in (
+                db.query(QuoteAttachment.original_name)
+                .filter(
+                    scoped(db, QuoteAttachment),
+                    QuoteAttachment.quote_id == quote_id,
+                )
+                .all()
+            )
+            if r[0]
+        }
+
+    created_drawings = 0
+    created_attachments = 0
+    skipped = 0
+    warnings: list[str] = []
+    if req.replace_existing and (replaced_drawings or replaced_attachments):
+        warnings.append(
+            f"已替换移除旧报价图纸 {replaced_drawings} 张、旧附件 {replaced_attachments} 个"
+        )
+    parse_tasks: list[tuple[int, str]] = []
+    folder_rel = f"{QUOTE_DIR}/{_safe_seg(quote_id)}"
+    for b in req.bindings:
+        if not b.enabled:
+            skipped += 1
+            continue
+        src = disk_files.get(b.rel_name)
+        if not src:
+            warnings.append(f"{b.rel_name}：文件已丢失，跳过")
+            skipped += 1
+            continue
+        name = src.name
+        kind = drawing_storage.kind_of(name)
+        ext = src.suffix.lower()
+        if kind == "pdf":
+            if not req.replace_existing and name in pdf_names:
+                warnings.append(f"{name}：已存在同名图纸，跳过")
+                skipped += 1
+                continue
+            rel = f"{folder_rel}/{uuid.uuid4().hex}.pdf"
+            dest = ensure_root() / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dest))
+            row = QuoteDrawing(
+                quote_id=quote_id,
+                item_id=b.item_id,
+                original_name=name[:512],
+                local_path=rel,
+                size=dest.stat().st_size,
+                drawing_no="",
+                part_name="",
+                material="",
+                weight_unit="g",
+                match_by="",
+                parse_state="pending",
+                note="AI 正在识别材质与尺寸，请稍候…",
+            )
+            db.add(row)
+            db.flush()
+            pdf_names.add(name)
+            created_drawings += 1
+            parse_tasks.append((row.id, name[:512]))
+        else:
+            if not req.replace_existing and name in att_names:
+                warnings.append(f"{name}：已存在同名附件，跳过")
+                skipped += 1
+                continue
+            rel = f"{folder_rel}/{uuid.uuid4().hex}{ext or '.bin'}"
+            dest = ensure_root() / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dest))
+            db.add(QuoteAttachment(
+                quote_id=quote_id,
+                original_name=name[:512],
+                local_path=rel,
+                kind=kind,
+                size=dest.stat().st_size,
+            ))
+            att_names.add(name)
+            created_attachments += 1
+
+    if req.replace_existing and created_drawings + created_attachments == 0:
+        db.rollback()
+        raise HTTPException(400, "没有可上传的新文件，未执行替换")
+
+    summary = (
+        f"报价资料上传：新增图纸 {created_drawings} 张、附件 {created_attachments} 个，"
+        f"跳过 {skipped} 个"
+    )
+    if replaced_drawings or replaced_attachments:
+        summary += f"，替换移除旧图纸 {replaced_drawings} 张、旧附件 {replaced_attachments} 个"
+    audit.record(
+        db,
+        action="update",
+        module="quotes",
+        target_id=quote_id,
+        target_label=f"报价记录单 {quote_id}",
+        summary=summary,
+    )
+    db.commit()
+    for rel in stale_local:
+        quote_archive.remove_local(rel)
+    quote_archive.discard_inbox(req.upload_id)
+
+    is_test = bool(db.info.get("is_test"))
+    for row_id, name in parse_tasks:
+        background_tasks.add_task(_parse_drawing_task, quote_id, row_id, name, is_test)
+
+    return QuoteArchiveConfirmOut(
+        created_drawings=created_drawings,
+        created_attachments=created_attachments,
+        skipped=skipped,
+        replaced_drawings=replaced_drawings,
+        replaced_attachments=replaced_attachments,
+        warnings=warnings,
+    )
+
+
+@router.get("/quotes/{quote_id}/attachments", response_model=list[QuoteAttachmentOut])
+def list_quote_attachments(quote_id: str, db: Session = Depends(get_db)):
+    _quote_or_404(db, quote_id)
+    rows = (
+        db.query(QuoteAttachment)
+        .filter(QuoteAttachment.quote_id == quote_id)
+        .order_by(QuoteAttachment.id)
+        .all()
+    )
+    return [_attachment_out(a) for a in rows]
+
+
+@router.delete("/quotes/{quote_id}/attachments/{attachment_id}")
+def delete_quote_attachment(
+    quote_id: str, attachment_id: int, db: Session = Depends(get_db)
+):
+    _quote_or_404(db, quote_id)
+    att = (
+        db.query(QuoteAttachment)
+        .filter(QuoteAttachment.id == attachment_id, QuoteAttachment.quote_id == quote_id)
+        .first()
+    )
+    if not att:
+        raise HTTPException(404, "报价附件不存在")
+    rel = att.local_path
+    db.delete(att)
+    db.commit()
+    quote_archive.remove_local(rel)
+    return {"ok": True}

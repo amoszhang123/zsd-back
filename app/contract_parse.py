@@ -603,6 +603,13 @@ def parse_contract_file(
     由调用方注入，解析层不碰数据库（便于单测）。
     """
     lower = filename.lower()
+    # 2026-12-24 起合同导入入口只收 PDF（前后端同口径）；历史 Excel 解析分支保留备查
+    if not lower.endswith(".pdf"):
+        if lower.endswith((".xlsx", ".xlsm")):
+            raise ValueError("合同导入仅支持 PDF 文件（文本型），不再接受 Excel")
+        if lower.endswith(".xls"):
+            raise ValueError("不支持老式 .xls，合同导入仅支持 PDF 文件（文本型）")
+        raise ValueError("合同导入只支持 PDF 文件（文本型）")
     if lower.endswith((".xlsx", ".xlsm")):
         grid, sheet = grid_from_xlsx(content)
     elif lower.endswith(".pdf"):

@@ -198,3 +198,37 @@ class QuoteItemHistory(BaseModel):
     product: str = ""
     model: str = ""
     history: list[QuoteHistoryRow] = []
+
+
+class QuoteAttachmentOut(BaseModel):
+    id: int
+    quote_id: str = ""
+    original_name: str = ""
+    url: str = ""
+    kind: str = "other"
+    size: int = 0
+    created_at: datetime | None = None
+
+
+class QuoteArchiveBinding(BaseModel):
+    rel_name: str
+    # 仅 PDF：关联的报价明细 id；null 表示暂不关联（解析后可在材料估价里手选）
+    item_id: int | None = None
+    enabled: bool = True
+    override_conflict: bool = False
+
+
+class QuoteArchiveConfirmIn(BaseModel):
+    upload_id: str
+    bindings: list[QuoteArchiveBinding] = Field(default_factory=list)
+    # 默认不勾选：只追加、同名跳过；勾选才清掉该报价单旧图纸与附件后整体替换
+    replace_existing: bool = False
+
+
+class QuoteArchiveConfirmOut(BaseModel):
+    created_drawings: int = 0
+    created_attachments: int = 0
+    skipped: int = 0
+    replaced_drawings: int = 0
+    replaced_attachments: int = 0
+    warnings: list[str] = Field(default_factory=list)

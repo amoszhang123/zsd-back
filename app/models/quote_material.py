@@ -33,6 +33,26 @@ class MaterialPrice(Base):
     )
 
 
+class QuoteAttachment(TenantScoped, Base):
+    """报价单维度资料附件（非 PDF 文件：3D/图片等）。
+
+    压缩包内 PDF 走 quote_drawings 进图纸材料估价；其余文件落这张表，
+    只挂在报价记录单下，不参与算价，可在资料上传弹窗中查看/下载/删除。
+    """
+
+    __tablename__ = "quote_attachments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    quote_id: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    original_name: Mapped[str] = mapped_column(String(512), default="")
+    # uploads 根目录下的相对路径 quotes/<quote_id>/<uuid>.<ext>
+    local_path: Mapped[str] = mapped_column(String(512), default="")
+    # pdf / 3d / other（与 drawing_storage.kind_of 同口径；PDF 不落本表）
+    kind: Mapped[str] = mapped_column(String(16), default="other")
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
 class QuoteDrawing(TenantScoped, Base):
     """报价记录单关联的图纸 PDF 及解析结果。
 
