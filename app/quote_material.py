@@ -629,27 +629,6 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
                 return out, ""
             cut = max_w - (max_w - min_w) * 0.2
 
-            raw_h: list[tuple[float, float, float]] = []
-            raw_v: list[tuple[float, float, float]] = []
-            for l in raw_lines:
-                if float(l.get("linewidth") or 0) < cut:
-                    continue
-                x0, y0, x1, y1 = (
-                    float(l["x0"]), float(l["top"]), float(l["x1"]), float(l["bottom"])
-                )
-                xa, xb = min(x0, x1), max(x0, x1)
-                ya, yb = min(y0, y1), max(y0, y1)
-                # 去掉页边框/图框（贴页面 32pt 内）与标题栏/公差表/修订表
-                if xa < 32 or xb > pw - 32 or ya < 32 or yb > ph - 32:
-                    continue
-                if ya >= 440 and xb >= 340:
-                    continue
-                if ya >= 375 and xb >= 580:
-                    continue
-                if abs(y1 - y0) < 1.0 and (xb - xa) >= 2:
-                    raw_h.append(((y0 + y1) / 2.0, xa, xb))
-                elif abs(x1 - x0) < 1.0 and (yb - ya) >= 2:
-                    raw_v.append(((x0 + x1) / 2.0, ya, yb))
             def _keep_region(xa: float, xb: float, ya: float, yb: float) -> bool:
                 # 去掉页边框/图框（贴页面 32pt 内）与标题栏/公差表/修订表
                 if xa < 32 or xb > pw - 32 or ya < 32 or yb > ph - 32:
@@ -660,6 +639,28 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
                     return False
                 return True
 
+            raw_h: list[tuple[float, float, float]] = []
+            raw_v: list[tuple[float, float, float]] = []
+            # 短粗斜线＝倒角/斜边（如 2:1 比例下的 C2 倒角长 16pt）：只用于聚类连通，
+            # 不参与轴向长度统计；长斜线（轴测图边）不收，避免把轴测图拼成大块
+            raw_diag: list[tuple[float, float, float, float]] = []
+            for l in raw_lines:
+                if float(l.get("linewidth") or 0) < cut:
+                    continue
+                x0, y0, x1, y1 = (
+                    float(l["x0"]), float(l["top"]), float(l["x1"]), float(l["bottom"])
+                )
+                xa, xb = min(x0, x1), max(x0, x1)
+                ya, yb = min(y0, y1), max(y0, y1)
+                # 去掉页边框/图框（贴页面 32pt 内）与标题栏/公差表/修订表
+                if not _keep_region(xa, xb, ya, yb):
+                    continue
+                if abs(y1 - y0) < 1.0 and (xb - xa) >= 2:
+                    raw_h.append(((y0 + y1) / 2.0, xa, xb))
+                elif abs(x1 - x0) < 1.0 and (yb - ya) >= 2:
+                    raw_v.append(((x0 + x1) / 2.0, ya, yb))
+                elif math.hypot(x1 - x0, y1 - y0) <= 30.0:
+                    raw_diag.append((xa, xb, ya, yb))
             merged_h = _merge_axis_segments(raw_h)
             merged_v = _merge_axis_segments(raw_v)
             hs: list[tuple[float, float, float, float]] = []
@@ -750,6 +751,7 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
                 if not _keep_region(cx0, cx1, cy0, cy1):
                     continue
                 prims.append((cx0, cx1, cy0, cy1))
+            prims.extend(raw_diag)
             n = len(prims)
             parent = list(range(n))
 
