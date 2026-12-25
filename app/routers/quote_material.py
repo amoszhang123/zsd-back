@@ -25,6 +25,7 @@ from app.quote_material import (
     canonical_material,
     compute_drawing_row,
     estimate_market_prices,
+    item_raw_material_costs,
     match_material_price,
     match_quote_item,
     parse_drawing_pdf,
@@ -477,15 +478,71 @@ def _parse_drawing_task(quote_id: str, drawing_id: int, name: str, is_test: bool
             log.exception("回写图纸解析失败状态出错 quote=%s drawing=%s", quote_id, drawing_id)
 
 
-def _recalc_drawing_dimensions_task(quote_id: str, drawing_id: int, is_test: bool) -> None:
+def _sync_material_prices_after_recalc(
+    db: Session, quote_id: str, drawing: QuoteDrawing
+) -> list[dict]:
+    """图纸尺寸重算后，联动重算由材料成本推导出的明细报价单价。
+
+    只动 price_source 为 material（「计算并写入单价」）或 ai（按原料算的建议价）的明细：
+    两者口径都是 原料材料成本 × (1 + 上浮%)；人工改过价（human）或未填价的明细保持不动。
+    返回改前/改后列表供操作记录，明细对象已在本事务里改好（不 commit）。
+    """
+    if drawing.item_id is None:
+        return []
+    quote = db.query(Quote).filter(Quote.id == quote_id).first()
+    markup = float(quote.material_markup if quote and quote.material_markup is not None else 5.0)
+    db.flush()
+    items = _quote_items(db, quote_id)
+    raw_costs = item_raw_material_costs(db, quote_id, items)
+    changes: list[dict] = []
+    for it in items:
+        if (it.price_source or "") not in ("material", "ai"):
+            continue
+        cost = raw_costs.get(it.id)
+        if cost is None:
+            continue
+        new_price = round(float(cost) * (1 + markup / 100.0), 2)
+        old = it.price
+        if old is not None and abs(float(old) - new_price) <= 1e-9:
+            continue
+        it.price = new_price
+        label = f"#{it.seq} {it.product or it.material_no or ''}".strip()
+        changes.append({
+            "field": label[:40],
+            "label": f"{label} 单价"[:60],
+            "before": "未填" if old is None else f"{old:g}",
+            "after": f"{new_price:g}",
+        })
+    if changes:
+        audit.record(
+            db,
+            action="material_estimate",
+            module="quotes",
+            target_id=quote_id,
+            target_label=f"报价记录单 {quote_id}",
+            summary=(
+                f"图纸尺寸重算后联动更新 {len(changes)} 条明细报价单价"
+                f"（原料成本×(1+上浮 {markup:g}%)）"
+            ),
+            changes=changes,
+        )
+    return changes
+
+
+def _recalc_drawing_dimensions_task(
+    quote_id: str, drawing_id: int, is_test: bool, actor: dict | None = None
+) -> None:
     """后台重算一张已有图纸的零件长/宽/厚（只更新尺寸与识别信息，保留人工关联/材质）。
 
     用于修正旧算法算错的尺寸：重新从本地 PDF 跑标题栏解析 + 矢量几何/视觉读图，
     识别成功覆盖三个尺寸；一个都识别不到时保留原值并在 note 说明。
+    尺寸变了还会联动重算原料尺寸/成本，并把由材料成本推导的明细报价单价一并更新。
     """
     def _session() -> Session:
         s = SessionLocal()
         s.info["is_test"] = is_test
+        if actor:
+            audit.set_actor(s, actor)
         return s
 
     db = _session()
@@ -576,6 +633,11 @@ def _recalc_drawing_dimensions_task(quote_id: str, drawing_id: int, is_test: boo
                     raw_mat = vision["material"]
                     material = canonical_material(raw_mat, prices) or raw_mat
                 row.material = (material or "")[:100]
+            if any(v is not None for v in dims.values()):
+                # 尺寸变了：原料尺寸/重量/成本和明细里的报价单价要跟着重算
+                price_changes = _sync_material_prices_after_recalc(db, quote_id, row)
+                if price_changes:
+                    notes.append(f"已联动更新 {len(price_changes)} 条明细报价单价")
             row.parse_state = "done"
             row.note = "；".join(dict.fromkeys(n for n in notes if n))[:500] or "已重新计算图纸尺寸"
             db.commit()
@@ -630,6 +692,7 @@ def recalc_quote_drawing_dimensions(
     background_tasks.add_task(
         _recalc_drawing_dimensions_task,
         quote_id, drawing_id, bool(db.info.get("is_test")),
+        dict(db.info.get("audit_actor") or {}),
     )
     items = _quote_items(db, quote_id)
     items_by_id = {it.id: it for it in items}
