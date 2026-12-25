@@ -460,8 +460,9 @@ _VISION_USER_PROMPT = """这是一张零件工程图纸（可能是三视图/剖
 1. 单位按图纸标题栏（一般「單位 mm」），数值只填数字，单位 mm。
 2. part_length_mm：零件最大外形尺寸（主视图/俯视图里最长的外形尺寸）。
 3. part_width_mm：与长度垂直方向的最大外形尺寸（同一视图里的第二外形尺寸）。
-4. part_thickness_mm：板厚/最薄方向的外形尺寸（从侧视图、剖视图或板厚标注读取）；
-   轴类/圆柱类零件取外径，长度取轴向长度。
+4. part_thickness_mm：板厚取侧视图/剖视图中**两个外表面之间的总厚度**（或主视图/侧视图外轮廓总宽）；
+   注意区分「孔中心到某一面的距离 / 沉头深度 / 台阶高度」（例如侧视图里标 5 可能只是孔中心偏距，
+   板的总厚度是另一侧的 10）；轴类/圆柱类零件取外径，长度取轴向长度。
 5. 只取「外形轮廓」尺寸，不要把孔径、孔距、倒角、螺纹、公差带、表面粗糙度当成外形尺寸。
 6. 不要自己加 5mm 余量，不要估算原料尺寸；读不到对应尺寸就填 null，不要编造。
 7. note 用一句话说明尺寸取自哪些标注/视图（30 字内）；confidence 取 0~1。"""
@@ -494,33 +495,300 @@ def _render_pdf_first_page_png(data: bytes, resolution: int = 140) -> bytes | No
         return None
 
 
-def recognize_drawing_dimensions(data: bytes) -> tuple[dict, str]:
-    """用视觉模型（deepseek-flash）读图纸外形尺寸。返回 (字段, 提示)。
+_PT_PER_MM = 72.0 / 25.4
 
-    仅在 AI 总开关打开且已配置 LLM key 时调用；任何失败都不阻断图纸上传，
-    返回空字段和一句提示，由界面手填长/宽/厚。
+
+def _nice_dim(value: float) -> float | int:
+    """尺寸值收整：9.95、10.02 → 10；小数保留 1 位（如 12.5）。"""
+    nearest = round(float(value))
+    if abs(float(value) - nearest) <= 0.08:
+        return int(nearest)
+    return round(float(value), 1)
+
+
+def _merge_axis_segments(
+    segs: list[tuple[float, float, float]], gap: float = 1.2
+) -> list[tuple[float, float, float]]:
+    """合并同一坐标线上的分段粗线（CAD 导出常把一条边拆成多段）。
+
+    segs: (固定坐标, 起, 止) → 返回合并后的 (固定坐标, 起, 止)，坐标保留 0.1pt。
     """
+    groups: dict[float, list[tuple[float, float]]] = {}
+    for pos, a, b in segs:
+        key = round(pos, 1)
+        # 0.1pt 抖动合并到邻近线
+        hit = None
+        for k in groups:
+            if abs(k - pos) <= 0.3:
+                hit = k
+                break
+        groups.setdefault(hit if hit is not None else key, []).append((min(a, b), max(a, b)))
+    out: list[tuple[float, float, float]] = []
+    for pos, spans in groups.items():
+        spans.sort()
+        cur_a, cur_b = spans[0]
+        for a, b in spans[1:]:
+            if a <= cur_b + gap:
+                cur_b = max(cur_b, b)
+            else:
+                out.append((pos, cur_a, cur_b))
+                cur_a, cur_b = a, b
+        out.append((pos, cur_a, cur_b))
+    return out
+
+
+def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
+    """从 CAD 导出的矢量 PDF 提取外形尺寸（不依赖视觉模型）。
+
+    适用典型三视图机械图纸：
+      * 粗线（线宽明显大于尺寸/引线）是零件轮廓，细线是尺寸线与表格；
+      * 主视图外轮廓 → 长、宽（按标题栏「比例 1:2」换算成实际 mm）；
+      * 侧视图/俯视图的薄矩形短边 → 厚度（避开「孔中心到面 5」这类尺寸）。
+    提取不到返回 None，由视觉模型兜底。
+    """
+    out: dict = {
+        "part_length": None, "part_width": None, "part_thickness": None,
+    }
+    try:
+        with pdfplumber.open(io.BytesIO(data)) as pdf:
+            if not pdf.pages:
+                return out, ""
+            page = pdf.pages[0]
+            pw, ph = float(page.width), float(page.height)
+
+            # 比例：标题栏里的 1:2 / 2:1（true = paper * b / a）
+            scale = None
+            words = page.extract_words() or []
+            for w in words:
+                m = re.fullmatch(
+                    r"\s*(\d+(?:\.\d+)?)\s*[:：]\s*(\d+(?:\.\d+)?)\s*",
+                    str(w.get("text") or ""),
+                )
+                if m:
+                    a, b = float(m.group(1)), float(m.group(2))
+                    if a > 0 and b > 0 and 0.05 <= a / b <= 20:
+                        scale = b / a
+                        break
+            if scale is None:
+                m = re.search(
+                    r"(\d+(?:\.\d+)?)\s*[:：]\s*(\d+(?:\.\d+)?)",
+                    page.extract_text() or "",
+                )
+                if m:
+                    a, b = float(m.group(1)), float(m.group(2))
+                    if a > 0 and b > 0 and 0.05 <= a / b <= 20:
+                        scale = b / a
+            if scale is None:
+                return out, ""
+
+            raw_lines = [
+                l for l in page.lines
+                if (l.get("linewidth") or 0) > 0
+            ]
+            if not raw_lines:
+                return out, ""
+            widths = [float(l.get("linewidth") or 0) for l in raw_lines]
+            max_w, min_w = max(widths), min(widths)
+            # 线宽没区分（轮廓/尺寸同粗）时不敢猜，交给视觉模型
+            if max_w - min_w < 0.05:
+                return out, ""
+            cut = max_w - (max_w - min_w) * 0.2
+
+            raw_h: list[tuple[float, float, float]] = []
+            raw_v: list[tuple[float, float, float]] = []
+            for l in raw_lines:
+                if float(l.get("linewidth") or 0) < cut:
+                    continue
+                x0, y0, x1, y1 = (
+                    float(l["x0"]), float(l["top"]), float(l["x1"]), float(l["bottom"])
+                )
+                xa, xb = min(x0, x1), max(x0, x1)
+                ya, yb = min(y0, y1), max(y0, y1)
+                # 去掉页边框/图框（贴页面 32pt 内）与标题栏/公差表/修订表
+                if xa < 32 or xb > pw - 32 or ya < 32 or yb > ph - 32:
+                    continue
+                if ya >= 440 and xb >= 340:
+                    continue
+                if ya >= 375 and xb >= 580:
+                    continue
+                if abs(y1 - y0) < 1.0 and (xb - xa) >= 2:
+                    raw_h.append(((y0 + y1) / 2.0, xa, xb))
+                elif abs(x1 - x0) < 1.0 and (yb - ya) >= 2:
+                    raw_v.append(((x0 + x1) / 2.0, ya, yb))
+            hs: list[tuple[float, float, float, float]] = []
+            vs: list[tuple[float, float, float, float]] = []
+            for y, xa, xb in _merge_axis_segments(raw_h):
+                if xb - xa >= 40:
+                    hs.append((xa, xb, y, xb - xa))
+            for x, ya, yb in _merge_axis_segments(raw_v):
+                if yb - ya >= 40:
+                    vs.append((x, ya, yb, yb - ya))
+            if not hs or not vs:
+                return out, ""
+
+            # ---- 厚度候选：侧视/俯视薄矩形（两条长粗线 + 小间距）
+            thick_cands: list[tuple[float, float]] = []  # (gap_real_mm, 重叠长度pt)
+            for i in range(len(hs)):
+                for j in range(i + 1, len(hs)):
+                    a, b = hs[i], hs[j]
+                    overlap = min(a[1], b[1]) - max(a[0], b[0])
+                    min_len = min(a[3], b[3])
+                    if min_len <= 0 or overlap < 0.7 * min_len:
+                        continue
+                    gap_real = abs(a[2] - b[2]) / _PT_PER_MM * scale
+                    if 0.5 <= gap_real <= 300:
+                        thick_cands.append((gap_real, overlap))
+            for i in range(len(vs)):
+                for j in range(i + 1, len(vs)):
+                    a, b = vs[i], vs[j]
+                    overlap = min(a[2], b[2]) - max(a[1], b[1])
+                    min_len = min(a[3], b[3])
+                    if min_len <= 0 or overlap < 0.6 * min_len:
+                        continue
+                    gap_real = abs(a[0] - b[0]) / _PT_PER_MM * scale
+                    if 0.5 <= gap_real <= 300:
+                        thick_cands.append((gap_real, overlap))
+
+            # ---- 长/宽：主视图外框（上下粗线 + 两侧粗竖线，端点对齐容忍圆角）
+            best = None  # (area, width_pt, height_pt)
+            for i in range(len(hs)):
+                for j in range(i + 1, len(hs)):
+                    a, b = hs[i], hs[j]
+                    overlap = min(a[1], b[1]) - max(a[0], b[0])
+                    max_len = max(a[3], b[3])
+                    if max_len <= 0 or overlap < 0.8 * max_len:
+                        continue
+                    ylo, yhi = sorted((a[2], b[2]))
+                    height = yhi - ylo
+                    if height < 40:
+                        continue
+                    tol = max(8.0, height * 0.06)
+                    x_min_span = min(a[0], b[0]) - 20
+                    x_max_span = max(a[1], b[1]) + 20
+                    ends: list[float] = []
+                    for vx, vy0, vy1, vlen in vs:
+                        if vx < x_min_span or vx > x_max_span:
+                            continue
+                        if vlen < height * 0.5:
+                            continue
+                        near_top = min(abs(vy0 - ylo), abs(vy1 - ylo)) <= tol
+                        near_bot = min(abs(vy0 - yhi), abs(vy1 - yhi)) <= tol
+                        if near_top and near_bot:
+                            ends.append(vx)
+                    if len(ends) < 2:
+                        continue
+                    width = max(ends) - min(ends)
+                    if width < 40:
+                        continue
+                    hspan = max(a[1], b[1]) - min(a[0], b[0])
+                    if not (0.7 * hspan <= width <= 1.3 * hspan):
+                        continue
+                    area = width * height
+                    if best is None or area > best[0]:
+                        best = (area, width, height)
+
+            # ---- 厚度取值：优先重叠长度接近主视图尺寸的薄视图（排除小槽）
+            thickness = None
+            if thick_cands:
+                main_min_pt = min(best[1], best[2]) if best is not None else None
+                usable = [
+                    gap for gap, span in thick_cands
+                    if main_min_pt is None or span >= 0.4 * main_min_pt
+                ]
+                if not usable:
+                    usable = [gap for gap, _ in thick_cands]
+                snapped = [_nice_dim(v) for v in usable]
+                counts: dict[float, int] = {}
+                for v in snapped:
+                    counts[v] = counts.get(v, 0) + 1
+                # 取出现次数最多的；并列取更小的（薄板更常见，且避开异常大间距）
+                thickness = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+
+            notes: list[str] = []
+            if best is not None:
+                w_mm = _nice_dim(best[1] / _PT_PER_MM * scale)
+                h_mm = _nice_dim(best[2] / _PT_PER_MM * scale)
+                if 1 <= w_mm <= 20000 and 1 <= h_mm <= 20000:
+                    out["part_length"] = max(w_mm, h_mm)
+                    out["part_width"] = min(w_mm, h_mm)
+                    notes.append(f"轮廓 {w_mm}×{h_mm}mm")
+            if thickness is not None:
+                th = _nice_dim(thickness)
+                if out["part_width"] is not None and th > out["part_width"] * 1.05:
+                    th = None
+                if th is not None:
+                    out["part_thickness"] = th
+                    notes.append(f"侧视厚度 {out['part_thickness']}mm")
+            note = ("按图纸矢量" + "、".join(notes)) if notes else ""
+            return out, note
+    except Exception as exc:  # noqa: BLE001
+        log.info("图纸矢量尺寸提取失败，交给视觉模型: %s", exc)
+        return out, ""
+
+
+def recognize_drawing_dimensions(data: bytes) -> tuple[dict, str]:
+    """读取图纸外形尺寸（长/宽/厚）。返回 (字段, 提示)。
+
+    优先用矢量 PDF 的轮廓几何提取（不依赖模型）：主视图外轮廓 → 长宽，薄侧视图 → 厚度，
+    能避开「孔中心到面 5」被误当板厚；视觉模型（deepseek-flash）作为补充/兜底，
+    两者都有时几何尺寸覆盖模型的尺寸（材质/图号/名称仍可用模型补充），
+    模型偶发返回空 JSON 会重试一次；任何失败都不阻断图纸上传。
+    """
+    geom, geom_note = _extract_pdf_view_dimensions(data)
+    geom_dims = {
+        k: geom.get(k)
+        for k in ("part_length", "part_width", "part_thickness")
+        if geom.get(k) is not None
+    }
+
+    def _geom_only(note: str = "") -> tuple[dict, str]:
+        return {
+            **geom_dims,
+            "drawing_no": "",
+            "part_name": "",
+            "material": "",
+            "confidence": 0.95 if len(geom_dims) == 3 else 0.85,
+            "note": (note or geom_note or "已按图纸矢量轮廓识别尺寸")[:120],
+            "hint": "",
+        }, ""
+
     if not settings.ai_enabled or not ai_client.configured():
+        if geom_dims:
+            return _geom_only()
         return {}, "未开启 AI 读图，长/宽/厚请手动填写"
     png = _render_pdf_first_page_png(data)
     if not png:
+        if geom_dims:
+            return _geom_only()
         return {}, "PDF 转图片失败，长/宽/厚请手动填写"
-    try:
-        obj, _usage = ai_client.chat_image_json(
-            base64.b64encode(png).decode("ascii"),
-            "image/png",
-            prompt=_VISION_USER_PROMPT,
-            system=_VISION_SYSTEM_PROMPT,
-            model=settings.vision_model or "deepseek-flash",
-            temperature=0.0,
-            max_tokens=1200,
-            timeout=45,
-        )
-    except Exception as exc:  # noqa: BLE001
-        log.warning("图纸尺寸 AI 识别失败: %s", exc)
-        return {}, f"图纸尺寸未自动识别（{str(exc)[:80]}），请手动填写长/宽/厚"
+
+    obj = None
+    ai_err = ""
+    for attempt in range(2):
+        try:
+            obj, _usage = ai_client.chat_image_json(
+                base64.b64encode(png).decode("ascii"),
+                "image/png",
+                prompt=_VISION_USER_PROMPT,
+                system=_VISION_SYSTEM_PROMPT,
+                model=settings.vision_model or "deepseek-flash",
+                temperature=0.0,
+                max_tokens=1200,
+                timeout=45,
+            )
+            break
+        except Exception as exc:  # noqa: BLE001
+            ai_err = str(exc)
+            log.warning("图纸尺寸 AI 识别失败（第 %d 次）: %s", attempt + 1, exc)
+            # 模型偶发返回空 content / 非 JSON 时重试一次；超时/网络类不重试
+            if attempt == 0 and ("不是合法 JSON" in ai_err or "响应结构异常" in ai_err):
+                continue
+            obj = None
+            break
     if not isinstance(obj, dict):
-        return {}, "图纸尺寸识别返回异常，请手动填写长/宽/厚"
+        if geom_dims:
+            return _geom_only()
+        return {}, f"图纸尺寸未自动识别（{ai_err[:80]}），请手动填写长/宽/厚"
 
     def pick(*keys):
         for key in keys:
@@ -529,14 +797,22 @@ def recognize_drawing_dimensions(data: bytes) -> tuple[dict, str]:
                 return value
         return None
 
-    dims = {
+    ai_dims = {
         "part_length": pick("part_length_mm", "part_length", "length_mm", "length"),
         "part_width": pick("part_width_mm", "part_width", "width_mm", "width"),
         "part_thickness": pick(
             "part_thickness_mm", "part_thickness", "thickness_mm", "thickness"
         ),
     }
-    note = _clean_text(obj.get("note"))[:80]
+    # 矢量几何优先（主视图外轮廓 / 侧视薄边），几何缺的才用模型
+    dims = {
+        key: (geom_dims[key] if geom_dims.get(key) is not None else ai_dims.get(key))
+        for key in ("part_length", "part_width", "part_thickness")
+    }
+    ai_note = _clean_text(obj.get("note"))
+    note = geom_note or ai_note[:80]
+    if geom_note and ai_note and geom_note not in ai_note:
+        note = f"{geom_note}；{ai_note}"[:120]
     if not any(dims.values()):
         return {}, "图纸尺寸未识别到（长/宽/厚），请手动填写"
     missing = [
@@ -552,8 +828,8 @@ def recognize_drawing_dimensions(data: bytes) -> tuple[dict, str]:
         "drawing_no": _clean_text(obj.get("drawing_no"))[:128],
         "part_name": _clean_text(obj.get("part_name"))[:200],
         "material": _clean_text(obj.get("material"))[:100],
-        "confidence": obj.get("confidence"),
-        "note": note,
+        "confidence": 0.95 if geom_dims else obj.get("confidence"),
+        "note": note[:120],
         "hint": hint,
     }, ""
 
