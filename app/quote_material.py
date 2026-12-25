@@ -9,7 +9,7 @@
       - 20~30：20、22、25、28、30
       - 30 以上：每 +5 一个规格（35、40、45…）
   * 原料重量(kg) = 原料长×宽×厚(mm³) × 密度(g/cm³) / 1e6；
-  * 材料成本(元) = 原料重量(kg) / 1000 × 材料单价(元/吨)；
+  * 材料成本(元) = 原料重量(kg) × 材料单价(元/公斤)；
   * 报价单价 = 材料成本 × (1 + 上浮%)（默认上浮 5%，每张报价单可调）。
   * 尺寸/材质缺失时不瞎猜：文件照样挂上，界面标红让人补。
 """
@@ -36,7 +36,7 @@ from app.models.quote_material import MaterialPrice, QuoteDrawing
 log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- 材质价格表
-# 常见牌号密度默认值；材料单价（元/吨）留 0，由管理员在「材质价格」里维护。
+# 常见牌号密度默认值；材料单价（元/公斤）留 0，由管理员在「材质价格」里维护。
 # 不猜市场价：0 元在界面会明确提示「未维护单价」，避免拿错误价格去报价。
 _DEFAULT_MATERIALS: list[tuple[str, str, float]] = [
     ("6061-T6", "6061,6061T6,AL6061,6061-T651,6061-T6", 2.70),
@@ -66,6 +66,35 @@ _DEFAULT_MATERIALS: list[tuple[str, str, float]] = [
 ]
 
 
+def migrate_material_price_unit_to_kg(db: Session) -> int:
+    """把历史材质单价从 元/吨 换算成 元/公斤（÷1000），幂等。
+
+    只处理 price_unit 不是 'kg' 的行（旧列 price_per_ton 里的值是元/吨）；
+    换算后写入 price_unit='kg' 标记，后续启动不会重复 ÷1000。
+    返回本次迁移的行数。
+    """
+    from sqlalchemy import or_
+
+    rows = (
+        db.query(MaterialPrice)
+        .filter(
+            or_(
+                MaterialPrice.price_unit.is_(None),
+                MaterialPrice.price_unit != "kg",
+            )
+        )
+        .all()
+    )
+    for p in rows:
+        value = float(p.price_per_kg or 0)
+        if value:
+            p.price_per_kg = round(value / 1000.0, 4)
+        p.price_unit = "kg"
+    if rows:
+        db.commit()
+    return len(rows)
+
+
 def seed_material_prices(db: Session) -> int:
     """第一次启动且表为空时灌入常见材质密度默认值（单价 0 待维护）。幂等。"""
     if db.query(MaterialPrice).count() > 0:
@@ -75,7 +104,8 @@ def seed_material_prices(db: Session) -> int:
         db.add(
             MaterialPrice(
                 name=name, aliases=aliases, density=density,
-                price_per_ton=0.0, remark="", active=True, updated_at=now,
+                price_per_kg=0.0, price_unit="kg", remark="", active=True,
+                updated_at=now,
             )
         )
     db.commit()
@@ -362,7 +392,7 @@ def _market_price_prompt(today: str, materials: list[dict]) -> str:
   "market_date": "YYYY-MM-DD"
 }}
 
-材质列表（id/name/别名/密度 g/cm³/当前维护单价元/吨）：
+材质列表（id/name/别名/密度 g/cm³/当前维护单价元/吨，已由元/公斤×1000 换算供参考）：
 {payload}
 
 要求：
@@ -416,6 +446,10 @@ def estimate_market_prices(
     if not isinstance(rows, list):
         raise ai_client.LlmError("模型返回结构异常：缺少 prices 数组", usage=usage)
     out: list[dict] = []
+    def _ton_to_kg(value):
+        """模型按元/吨返回，落库与前端统一为 元/公斤（÷1000）。"""
+        return round(value / 1000.0, 4) if value is not None else None
+
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -426,9 +460,10 @@ def estimate_market_prices(
         out.append({
             "id": row_id,
             "name": _clean_text(row.get("name"))[:100],
-            "price_per_ton": _to_market_price(row.get("price_per_ton")),
-            "range_low": _to_market_price(row.get("range_low")),
-            "range_high": _to_market_price(row.get("range_high")),
+            # 注意：模型输出的 price_per_ton 是元/吨；这里换成元/公斤的 price_per_kg
+            "price_per_kg": _ton_to_kg(_to_market_price(row.get("price_per_ton"))),
+            "range_low": _ton_to_kg(_to_market_price(row.get("range_low"))),
+            "range_high": _ton_to_kg(_to_market_price(row.get("range_high"))),
             "confidence": _to_confidence(row.get("confidence")),
             "basis": _clean_text(row.get("basis"))[:200],
         })
@@ -981,7 +1016,7 @@ def compute_drawing_row(
     """给一张图纸算展示字段：零件尺寸→原料尺寸→原料重量/材料成本→预估价。
 
     材料成本 = 原料长×宽×厚(mm³) × 密度(g/cm³) / 1e6 → kg，
-              再 /1000 → 吨 × 材料单价(元/吨)。
+              × 材料单价(元/公斤)。
     预估价 = 材料成本 × (1 + 上浮%)。
     """
     item = items_by_id.get(d.item_id) if d.item_id else None
@@ -990,7 +1025,7 @@ def compute_drawing_row(
         raw_material = (item.brand or "").strip()
     mp = match_material_price(raw_material, prices)
     density = float(mp.density or 0) if mp else None
-    ton_price = float(mp.price_per_ton or 0) if mp else None
+    kg_price = float(mp.price_per_kg or 0) if mp else None
 
     stock = select_stock_size(d.part_length, d.part_width, d.part_thickness)
     stock_length = stock["stock_length"]
@@ -1032,11 +1067,11 @@ def compute_drawing_row(
         # mm³ × g/cm³ → g：体积(cm³)=mm³/1000，再 × 密度；kg = g/1000
         weight_g = stock_length * stock_width * stock_thickness / 1000.0 * density
         stock_weight_kg = round(weight_g / 1000.0, 4)
-        if not ton_price or ton_price <= 0:
-            reason = f"材质“{mp.name}”未维护材料单价（元/吨）"
+        if not kg_price or kg_price <= 0:
+            reason = f"材质“{mp.name}”未维护材料单价（元/公斤）"
         else:
-            # g / 1e6 = 吨
-            material_cost = round(weight_g / 1_000_000.0 * ton_price, 4)
+            # 重量 g → kg（÷1000）× 元/公斤
+            material_cost = round(weight_g / 1000.0 * kg_price, 4)
             estimated = round(
                 material_cost * (1 + float(markup_percent or 0) / 100.0), 2
             )
@@ -1045,7 +1080,7 @@ def compute_drawing_row(
         "material_price_id": mp.id if mp else None,
         "material_name": mp.name if mp else "",
         "density": density,
-        "price_per_ton": ton_price,
+        "price_per_kg": kg_price,
         "weight_kg": round(_weight_kg(d), 4) if _weight_kg(d) is not None else None,
         **stock,
         "stock_weight_kg": stock_weight_kg,
@@ -1063,7 +1098,7 @@ def item_raw_material_costs(
     """按明细关联的图纸算原料成本（未上浮，元/件），供报价记录单「原料单价」列展示。
 
     同一明细有多张图纸时取最早关联且能算出的一面向（与 apply 的第一张口径一致）。
-    缺少图纸/尺寸/材质吨价时不返回该明细，前端显示「—」并可看图纸估价面板原因。
+    缺少图纸/尺寸/材质单价时不返回该明细，前端显示「—」并可看图纸估价面板原因。
     """
     if not items:
         return {}

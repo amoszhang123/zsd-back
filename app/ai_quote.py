@@ -1,12 +1,12 @@
-"""AI 报价：按图纸原料尺寸 × 材质吨价计算每条明细的建议单价（不参考历史报价）。
+"""AI 报价：按图纸原料尺寸 × 材质单价(元/公斤)计算每条明细的建议单价（不参考历史报价）。
 
 口径（2026-12-18 调整）：
   * 不再读取/参考历史合同报价；来源只认「该明细关联的图纸 + 材质价格表」；
-  * 原料单价 = 图纸零件长/宽/厚 → 原料长宽 +5mm、厚度取标准规格 → × 密度 × 元/吨
+  * 原料单价 = 图纸零件长/宽/厚 → 原料长宽 +5mm、厚度取标准规格 → × 密度 × 元/公斤
     （与 quote_material.compute_drawing_row 的 material_cost 同口径，不含上浮）；
   * 建议单价 = 原料（材料）成本 × (1 + 报价单上浮%，默认 5%)；
   * 逐条写回 quote_items.price，price_source='ai'（人工改价后由 PATCH 改为 'human'）；
-  * 缺少图纸 / 长宽厚 / 材质密度 / 吨价时不给建议价（null），basis 写明原因，
+  * 缺少图纸 / 长宽厚 / 材质密度 / 材料单价时不给建议价（null），basis 写明原因，
     由业务员补资料或手工核价，不拿历史价兜底。
 """
 
@@ -84,7 +84,7 @@ def _run_estimate_items(db: Session, quote: Quote, job, items: list[QuoteItem]) 
             basis = (
                 f"图纸原料 {_fmt(calc.get('stock_length'))}×{_fmt(calc.get('stock_width'))}"
                 f"×{_fmt(calc.get('stock_thickness'))}mm × {_fmt(calc.get('density'))}g/cm³"
-                f" @ {_fmt(calc.get('price_per_ton'))}元/吨 → 材料成本 "
+                f" @ {_fmt(calc.get('price_per_kg'))}元/公斤 → 材料成本 "
                 f"{float(calc.get('material_cost') or 0):.4f} × (1+{markup:g}%) = "
                 f"{_fmt(suggested)}"
             )[:200]
@@ -123,7 +123,7 @@ def _run_estimate_items(db: Session, quote: Quote, job, items: list[QuoteItem]) 
     result = {
         "items": results,
         "summary": (
-            f"按图纸原料尺寸与材质吨价计算，不参考历史报价（上浮 {markup:g}%）"
+            f"按图纸原料尺寸与材质单价（元/公斤）计算，不参考历史报价（上浮 {markup:g}%）"
         ),
         "applied_count": applied,
         "total_count": len(items),

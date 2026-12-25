@@ -25,7 +25,7 @@ class MaterialPriceIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     aliases: str = ""
     density: float = Field(default=0, ge=0)
-    price_per_ton: float = Field(default=0, ge=0)
+    price_per_kg: float = Field(default=0, ge=0, description="材料单价 元/公斤")
     remark: str = ""
     active: bool = True
 
@@ -34,7 +34,7 @@ class MaterialPriceUpdate(BaseModel):
     name: str | None = Field(default=None, max_length=100)
     aliases: str | None = None
     density: float | None = Field(default=None, ge=0)
-    price_per_ton: float | None = Field(default=None, ge=0)
+    price_per_kg: float | None = Field(default=None, ge=0, description="材料单价 元/公斤")
     remark: str | None = None
     active: bool | None = None
 
@@ -44,7 +44,7 @@ class MaterialPriceOut(BaseModel):
     name: str = ""
     aliases: str = ""
     density: float = 0.0
-    price_per_ton: float = 0.0
+    price_per_kg: float = 0.0
     remark: str = ""
     active: bool = True
     updated_at: datetime | None = None
@@ -103,7 +103,7 @@ class QuoteDrawingOut(BaseModel):
     material_price_id: int | None = None
     material_name: str = ""
     density: float | None = None
-    price_per_ton: float | None = None
+    price_per_kg: float | None = None
     weight_kg: float | None = None
     # 原料尺寸（长宽=零件+5；厚度按板厚标准规格向上取最接近档）
     stock_length: float | None = None
@@ -163,7 +163,7 @@ class QuoteItemOut(BaseModel):
     # "" / "ai" / "human" / "material"：前端据此显示来源标记
     price_source: str = ""
     total_price: float | None = None
-    # 原料单价/原料总价：按该明细关联图纸的原料尺寸×密度×吨价算出的原料成本
+    # 原料单价/原料总价：按该明细关联图纸的原料尺寸×密度×材料单价算出的原料成本
     # （不含上浮，展示用实时计算，不落库）；原料总价 = 原料单价 × 件数
     raw_material_price: float | None = None
     raw_material_total_price: float | None = None

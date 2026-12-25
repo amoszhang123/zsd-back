@@ -113,7 +113,7 @@ def _mp_out(p: MaterialPrice) -> MaterialPriceOut:
         name=p.name or "",
         aliases=p.aliases or "",
         density=float(p.density or 0),
-        price_per_ton=float(p.price_per_ton or 0),
+        price_per_kg=float(p.price_per_kg or 0),
         remark=p.remark or "",
         active=bool(p.active),
         updated_at=p.updated_at,
@@ -138,7 +138,8 @@ def create_material_price(req: MaterialPriceIn, db: Session = Depends(get_db)):
         name=name,
         aliases=(req.aliases or "").strip(),
         density=float(req.density or 0),
-        price_per_ton=float(req.price_per_ton or 0),
+        price_per_kg=float(req.price_per_kg or 0),
+        price_unit="kg",
         remark=(req.remark or "").strip(),
         active=bool(req.active),
     )
@@ -158,7 +159,7 @@ def refresh_material_prices_ai(
     user: dict = Depends(_require_quote_module),
     db: Session = Depends(get_db),
 ):
-    """手动触发：调用 AI 获取材质最新市场参考价，并写入材料单价（元/吨）。
+    """手动触发：调用 AI 获取材质最新市场参考价，并写入材料单价（元/公斤）。
 
     不传 ids 时刷新所有启用中的材质；返回每条的前后价格与 AI 依据，记一条审计。
     AI 结果为行情估算，界面会提示人工核对后再用于报价。
@@ -183,7 +184,8 @@ def refresh_material_prices_ai(
             "name": p.name or "",
             "aliases": p.aliases or "",
             "density_g_cm3": float(p.density or 0),
-            "current_price_per_ton": float(p.price_per_ton or 0),
+            # 模型按元/吨理解行情价；当前维护的元/公斤 ×1000 换算成元/吨传给它
+            "current_price_per_ton": round(float(p.price_per_kg or 0) * 1000, 2),
         }
         for p in targets
     ]
@@ -208,8 +210,8 @@ def refresh_material_prices_ai(
     updated = 0
     for p in targets:
         s = by_id.get(p.id) or by_name.get(_compact_name(p.name))
-        before = round(float(p.price_per_ton or 0), 2)
-        price = (s or {}).get("price_per_ton")
+        before = round(float(p.price_per_kg or 0), 4)
+        price = (s or {}).get("price_per_kg")
         if price is None:
             items.append(MaterialPriceAiItem(
                 id=p.id, name=p.name or "", before=before, after=before,
@@ -220,7 +222,8 @@ def refresh_material_prices_ai(
                 reason="模型未返回有效价格" if s else "模型未返回该材质",
             ))
             continue
-        p.price_per_ton = price
+        p.price_per_kg = price
+        p.price_unit = "kg"
         updated += 1
         items.append(MaterialPriceAiItem(
             id=p.id, name=p.name or "", before=before, after=price,
@@ -231,7 +234,7 @@ def refresh_material_prices_ai(
         ))
         changes.append({
             "field": f"{p.name} 材料单价"[:40],
-            "label": f"{p.name} 元/吨"[:60],
+            "label": f"{p.name} 元/公斤"[:60],
             "before": f"{before:g}",
             "after": f"{price:g}",
         })
@@ -288,8 +291,9 @@ def update_material_price(
         p.aliases = (req.aliases or "").strip()
     if "density" in fields:
         p.density = float(req.density or 0)
-    if "price_per_ton" in fields:
-        p.price_per_ton = float(req.price_per_ton or 0)
+    if "price_per_kg" in fields:
+        p.price_per_kg = float(req.price_per_kg or 0)
+        p.price_unit = "kg"
     if "remark" in fields:
         p.remark = (req.remark or "").strip()
     if "active" in fields:

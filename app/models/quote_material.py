@@ -9,11 +9,14 @@ from app.database import Base, TenantScoped
 
 
 class MaterialPrice(Base):
-    """材质价格表：牌号 → 密度(g/cm³) + 材料单价(元/吨)。
+    """材质价格表：牌号 → 密度(g/cm³) + 材料单价(元/公斤)。
 
-    报价按图纸标题栏重量算材料成本时查这张表：
-      预估单价 = 重量(吨) × 材料单价(元/吨) × (1 + 上浮%)
-    密度保留用于核对/展示（有重量时不再反推体积）。
+    2026-12-25 起单价单位由 元/吨 改为 元/公斤：
+      材料成本 = 原料重量(kg) × 材料单价(元/公斤)；
+      * 数据库列名沿用历史 price_per_ton（不改列名，模型属性映射为 price_per_kg），
+        实际存储值是 元/公斤；
+      * price_unit：旧数据（元/吨）为空，启动时 ÷1000 换算后写入 'kg'（幂等标记）。
+    密度保留用于核对/展示。
     """
 
     __tablename__ = "material_prices"
@@ -24,8 +27,10 @@ class MaterialPrice(Base):
     aliases: Mapped[str] = mapped_column(String(500), default="")
     # g/cm³
     density: Mapped[float] = mapped_column(Double, default=0.0)
-    # 元/吨
-    price_per_ton: Mapped[float] = mapped_column(Double, default=0.0)
+    # 元/公斤（库列名沿用历史 price_per_ton；启动迁移把旧元/吨值 ÷1000）
+    price_per_kg: Mapped[float] = mapped_column("price_per_ton", Double, default=0.0)
+    # 单位迁移标记：'' = 旧数据（元/吨，待换算）；'kg' = 已按元/公斤存
+    price_unit: Mapped[str] = mapped_column(String(8), default="kg")
     remark: Mapped[str] = mapped_column(String(300), default="")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     updated_at: Mapped[datetime] = mapped_column(

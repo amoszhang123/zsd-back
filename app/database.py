@@ -260,13 +260,20 @@ def _init_db_locked():
     # 材质价格表首次启动灌入常见牌号密度默认值（单价留 0 待人工维护）
     try:
         from app.models.quote_material import MaterialPrice
-        from app.quote_material import seed_material_prices
+        from app.quote_material import (
+            migrate_material_price_unit_to_kg,
+            seed_material_prices,
+        )
 
         session = SessionLocal()
         try:
             seeded = seed_material_prices(session)
             if seeded:
                 log.info("材质价格表初始化：%s 条常见材质（材料单价待维护）", seeded)
+            # 2026-12-25 材质单价单位 元/吨 → 元/公斤：旧数据 ÷1000，幂等（price_unit 标记）
+            migrated = migrate_material_price_unit_to_kg(session)
+            if migrated:
+                log.info("材质单价单位迁移为元/公斤：%s 条（旧元/吨值 ÷1000）", migrated)
         finally:
             session.close()
     except Exception:
