@@ -24,6 +24,7 @@ from app.database import scoped
 from app.invoice_storage import probe_image
 from app.models.ai import AiJob
 from app.models.cost import CostInvoice
+from app.schemas.cost import CostBillDraftOut, CostBillItemDraft
 from app.schemas.quick_entry import QuickEntryDraftOut, QuickEntryItemOut
 
 log = logging.getLogger("ai_ocr")
@@ -243,6 +244,8 @@ def _record_job(
     actor_name: str,
     started_at: datetime,
     error: str = "",
+    target_id: str = "quick-entry",
+    created_by_kind: str = "mp",
 ) -> None:
     """把本次识别记入 ai_jobs（kind=ocr，状态直接 done/failed，不入队列）。
 
@@ -258,7 +261,7 @@ def _record_job(
         db.add(
             AiJob(
                 kind="ocr",
-                target_id="quick-entry",
+                target_id=target_id,
                 status="done" if ok else "failed",
                 step="已完成" if ok else "失败",
                 result_json=summary,
@@ -271,7 +274,7 @@ def _record_job(
                 is_peak=is_peak(),
                 created_by=(actor_name or "")[:60],
                 created_by_id=(actor_id or "")[:60],
-                created_by_kind="mp",
+                created_by_kind=created_by_kind,
                 created_at=now,
                 started_at=started_at,
                 finished_at=now,
@@ -442,3 +445,204 @@ def settings_vision_model() -> str:
     from app.config import settings
 
     return (settings.vision_model or "deepseek-flash").strip() or "deepseek-flash"
+
+
+# ============================================================ 手写账单 → 采购单草稿
+#
+# 与上面的「拍照记账」分开一套提示词：成本支出里要填的是「新增采购单」表单
+# （供应商、购买日期、多行物品：类别/规格/数量/单价），而送货单/收据在拍照记账
+# 那套里会被归到费用收支（只要一个总金额），明细就丢了。所以专门做一套：
+# 只提取字段返回草稿，不落库不记账；前端回填表单由用户核对修改后再走建单接口。
+
+_COST_BILL_SYSTEM_PROMPT = """你是工厂采购/财务的单据识别助手，从手写送货单、收据、小票、账单照片中提取采购明细，输出 JSON 供填写「新增采购单」表单。
+
+要求：
+- 只输出 JSON，不要输出 Markdown 代码块、解释或多余文字。
+- 图片可能是横拍、倒置、倾斜、有阴影的，请先按文字方向正确阅读表格。
+- 手写体连笔看不清时，要结合「数量 × 单价 = 金额」以及合计（大写/小写）互相校验推断；
+  仍不确定就填最可能的值，并在 notes 里注明「哪一项不确定」。
+- 只使用图片上真实可见的信息，不要编造不存在的明细行；空行、斜线划掉的行跳过。
+- 金额为人民币数字（去掉 ¥、元、千分位逗号），保留 2 位小数；日期输出 YYYY-MM-DD。
+"""
+
+_COST_BILL_PROMPT = """请识别这张手写单据，严格返回如下结构的 JSON：
+{
+  "doc_type": "delivery_note | receipt | invoice | other",
+  "confidence": 0.0,
+  "supplier": "",
+  "doc_no": "",
+  "bill_date": "",
+  "items": [
+    {"category": "", "spec": "", "quantity": 1, "unit_price": 0, "amount": 0}
+  ],
+  "total_amount": null,
+  "remark": "",
+  "notes": []
+}
+
+规则：
+1. supplier：单据抬头/店名/单位名（如「XX五金商行」「XX金属制品经营部」），去掉「送货单」「销货清单」「收据」等字样；抬头没有就看印章/落款。没有填 ""。
+2. doc_no：单据右上角 No./编号 的数字（如 0089396、No.0004808 → 0004808），没有填 ""。
+3. bill_date：单据上的日期，统一 YYYY-MM-DD。两位年份按 20xx（如「26年12月23日」→ 2026-12-23）；没有填 ""。
+4. items：把表格里每一行有字的物品提成一项：
+   - category：只能从「刀具、油品、材料、劳保、备品、工具、其他」选一个：
+     刀具=铣刀/钻头/丝锥/刀片/刀杆等切削刀具及配件；油品=润滑油/切削液/防锈油等；
+     材料=铝材/钢材/铜材/板材/型材等原材料；劳保=手套/口罩/防护用品等；
+     备品=螺丝/螺母/轴承/气缸/电机等标准件与设备备件；工具=扳手/量具/电动工具等；
+     其余→其他。
+   - spec：品名 + 规格（例如「G710 不锈钢铣刀」「4×20 不锈钢螺丝」「铝件型材」）；字迹不太清楚时给出最可能的读法。
+   - quantity：数量；空着或 0 时填 1（单位列是「件/个/把/支」等也不要把单位写进数量）。
+   - unit_price：票面单价；票面只有金额没有单价时用 金额 ÷ 数量 算出（如 金额 15、数量 1 → 15）。
+   - amount：该行金额；没有就填 quantity × unit_price。
+   - 续行（品名栏空白但数量/单价/金额有值）也要单独成一项，spec 留空字符串。
+5. total_amount：单据底部「合计」的小写金额；没有小写就按大写换算；都没有就填各 item 的 amount 之和；items 也为空时填 null。
+6. remark：简短摘要（≤150 字），含单据号、票面合计（小写/大写）等；例如「单号 0089396，票面合计 11 元」。
+7. notes：字符串数组，列出识别不确定的地方（例如「第2行数量 8 字迹偏淡，请核对」「供应商手写体有 1 字不确定」）；都确定就 []。
+8. confidence：0~1 的数字，表示对整体识别结果的把握。
+"""
+
+
+def _parse_bill_date(value) -> str:
+    """手写日期 → YYYY-MM-DD；支持两位年份（26年12月23日 → 2026-12-23），解析不了返回空串。"""
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    full = _parse_date_str(s)
+    if full:
+        return full
+    m = re.search(r"(\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})", s)
+    if m:
+        try:
+            y, mo, d = 2000 + int(m.group(1)), int(m.group(2)), int(m.group(3))
+            return date(y, mo, d).isoformat()
+        except ValueError:
+            return ""
+    return ""
+
+
+def recognize_cost_bill(
+    db: Session,
+    data: bytes,
+    *,
+    filename: str = "",
+    actor_id: str = "",
+    actor_name: str = "",
+) -> CostBillDraftOut:
+    """手写账单/送货单照片 → 新增采购单草稿（供应商、日期、物品明细、票面合计）。
+
+    与 recognize_image 一样只提取字段不落盘不入账；失败抛 OcrError（带状态码）。
+    """
+    started_at = datetime.now()
+    _ext, mime = probe_image(data)  # 非法图片直接抛 HTTPException(400/413)
+    model = settings_vision_model()
+    b64 = base64.b64encode(data).decode("ascii")
+
+    try:
+        obj, usage = ai_client.chat_image_json(
+            b64,
+            mime,
+            prompt=_COST_BILL_PROMPT,
+            system=_COST_BILL_SYSTEM_PROMPT,
+            model=model,
+            temperature=0.1,
+            max_tokens=4096,
+        )
+    except ai_client.LlmError as exc:
+        usage = getattr(exc, "usage", None) or {}
+        _record_job(
+            db, ok=False, usage=usage, model=model, doc_type="cost_bill", item_count=0,
+            actor_id=actor_id, actor_name=actor_name, started_at=started_at,
+            error=str(exc), target_id="cost-bill", created_by_kind="web",
+        )
+        raise OcrError(f"AI 识别失败：{exc}", 503) from exc
+
+    confidence = max(0.0, min(1.0, _to_num(obj.get("confidence"))))
+    supplier = _clean_text(obj.get("supplier") or obj.get("counterparty"), 200)
+    doc_no = _clean_invoice_no(obj.get("doc_no") or obj.get("invoice_no"))
+    # 手写票常写「No.0004824」/「NO 0004824」：去标点后还会剩 No 前缀
+    doc_no = re.sub(r"^[Nn][Oo](?=\d)", "", doc_no)
+    bill_date = _parse_bill_date(obj.get("bill_date") or obj.get("date"))
+    total_amount = _to_num(obj.get("total_amount"))
+
+    items_out: list[CostBillItemDraft] = []
+    prev_spec = ""
+    for raw in (obj.get("items") or [])[:MAX_ITEMS]:
+        if not isinstance(raw, dict):
+            continue
+        spec = _clean_text(raw.get("spec") or raw.get("name"), 200)
+        raw_qty = _to_num(raw.get("quantity"))
+        price = _to_num(raw.get("unit_price"))
+        amount = _to_num(raw.get("amount"))
+        # 空行：品名、数量、单价、金额都没有才跳过；续行（品名空白但有数量/金额）保留
+        if not spec and raw_qty <= 0 and price <= 0 and amount <= 0:
+            continue
+        if not spec and prev_spec:
+            # 续行（品名栏空白）：沿用上一行品名，不丢这一行的数量和金额
+            spec = prev_spec
+        qty = raw_qty if raw_qty > 0 else 1.0
+        if price <= 0 and amount > 0:
+            price = round(amount / qty, 2)
+        if amount <= 0 and price > 0:
+            amount = round(qty * price, 2)
+        if not spec and price <= 0 and amount <= 0:
+            continue
+        if spec:
+            prev_spec = spec
+        items_out.append(
+            CostBillItemDraft(
+                category=_pick_category(raw.get("category"), COST_CATEGORIES),
+                spec=spec or "手写账单项目",
+                quantity=qty,
+                unit_price=round(max(price, 0.0), 2),
+                amount=round(max(amount, 0.0), 2),
+            )
+        )
+
+    if total_amount <= 0:
+        total_amount = round(sum(it.amount for it in items_out), 2) if items_out else 0.0
+
+    remarks = _clean_text(obj.get("remark"), 300)
+    if not remarks:
+        bits = []
+        if doc_no:
+            bits.append(f"单号 {doc_no}")
+        if total_amount > 0:
+            bits.append(f"票面合计 {total_amount:g} 元")
+        remarks = "，".join(bits)
+    raw_notes = obj.get("notes")
+    notes = [
+        _clean_text(n, 120)
+        for n in (raw_notes if isinstance(raw_notes, list) else [])[:10]
+        if str(n or "").strip()
+    ]
+
+    if not items_out and not supplier and not bill_date and total_amount <= 0:
+        _record_job(
+            db, ok=False, usage=usage, model=model, doc_type="cost_bill", item_count=0,
+            actor_id=actor_id, actor_name=actor_name, started_at=started_at,
+            error="未识别到单据内容", target_id="cost-bill", created_by_kind="web",
+        )
+        raise OcrError(
+            "没能从这张图片里识别出账单内容（可能不是送货单/收据，或照片太模糊），"
+            "请换一张清晰完整的照片，或手动填写。",
+            422,
+        )
+
+    draft = CostBillDraftOut(
+        supplier=supplier,
+        purchase_date=bill_date,
+        doc_no=doc_no,
+        items=items_out,
+        total_amount=round(total_amount, 2) if total_amount > 0 else None,
+        remark=remarks[:500],
+        confidence=round(confidence, 2),
+        notes=notes,
+        model=model,
+    )
+    _record_job(
+        db, ok=True, usage=usage, model=model, doc_type="cost_bill",
+        item_count=len(items_out),
+        actor_id=actor_id, actor_name=actor_name, started_at=started_at,
+        target_id="cost-bill", created_by_kind="web",
+    )
+    return draft

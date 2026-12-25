@@ -6,10 +6,12 @@ from sqlalchemy.orm import Session
 
 from fastapi.responses import StreamingResponse
 
-from app import audit
+from app import ai_client, ai_jobs, ai_ocr, audit
+from app.config import settings
 from app.cost_query import CostFilter
 from app.database import get_db, scoped
 from app.invoice_storage import (
+    MAX_INVOICE_BYTES,
     MAX_INVOICES_PER_COST,
     delete_invoice_file,
     save_invoice_image,
@@ -21,6 +23,8 @@ from app.routers.auth import get_current_user
 from app.schemas.cost import (
     CostBatchIn,
     CostBatchOut,
+    CostBillDraftOut,
+    CostBillOcrStatusOut,
     CostGroupsOut,
     CostInvoiceOut,
     CostInvoiceUpdate,
@@ -842,3 +846,66 @@ def delete_cost(record_id: int, db: Session = Depends(get_db)):
     for path in paths:
         delete_invoice_file(path)
     return {"deleted": record_id}
+
+
+# ------------------------------------------------- 手写账单识别（新增采购单用）
+def _bill_ocr_disabled_reason() -> str:
+    if not settings.ai_enabled:
+        return "AI 功能未启用（服务器 .env 需设置 AI_ENABLED=true）"
+    if not settings.ai_ocr_enabled:
+        return "拍照识别未启用（服务器 .env 需设置 AI_OCR_ENABLED=true）"
+    if not ai_client.configured():
+        return "未配置 LLM_API_KEY，无法使用手写账单识别"
+    return ""
+
+
+@router.get("/ocr-bill/status", response_model=CostBillOcrStatusOut)
+def cost_bill_ocr_status(user: dict = Depends(get_current_user)):
+    """手写账单识别是否可用（不暴露 key）；前端据此置灰按钮并显示原因。"""
+    reason = _bill_ocr_disabled_reason()
+    return CostBillOcrStatusOut(
+        enabled=not reason,
+        model=(settings.vision_model or "deepseek-flash").strip(),
+        reason=reason,
+    )
+
+
+@router.post("/ocr-bill", response_model=CostBillDraftOut)
+def cost_bill_ocr(
+    file: UploadFile = File(...),
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """上传手写送货单/收据/账单照片 → 返回新增采购单草稿（不落盘不记账）。
+
+    同步调用视觉模型（和拍照记账一致，不走 ai_jobs 队列，避免排在出程序等长任务后面）；
+    用户核对/修改后由前端走现有 POST /api/costs/batches 建采购单，
+    识别照片可一并作为非正式单据图挂到采购单上。
+    """
+    reason = _bill_ocr_disabled_reason()
+    if reason:
+        raise HTTPException(400, reason)
+    limit = int(settings.ai_daily_token_limit or 0)
+    used = ai_jobs.daily_tokens_used(db)
+    if limit > 0 and used >= limit:
+        raise HTTPException(429, f"今日 AI token 额度已用完（{used}/{limit}）")
+
+    try:
+        data = file.file.read(MAX_INVOICE_BYTES + 1)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"读取上传图片失败：{exc}") from exc
+
+    actor_id = str(
+        user.get("employee_id") or user.get("username") or user.get("phone") or ""
+    )
+    actor_name = str(user.get("name") or user.get("phone") or "")
+    try:
+        return ai_ocr.recognize_cost_bill(
+            db,
+            data,
+            filename=file.filename or "",
+            actor_id=actor_id,
+            actor_name=actor_name,
+        )
+    except ai_ocr.OcrError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc

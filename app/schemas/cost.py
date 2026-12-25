@@ -166,6 +166,42 @@ class CostBatchOut(BaseModel):
     invoices: list[CostInvoiceOut] = []
 
 
+class CostBillItemDraft(BaseModel):
+    """手写账单识别出来的一行物品（对应新增采购单的一行明细）。"""
+
+    category: str = "其他"
+    spec: str = ""
+    quantity: float = 1.0
+    unit_price: float = 0.0
+    amount: float = 0.0
+
+
+class CostBillDraftOut(BaseModel):
+    """手写账单（送货单/收据/小票）识别草稿，供新增采购单表单回填。
+
+    只做字段提取、不落库不记账；用户确认（修改）后仍走 POST /api/costs/batches。
+    """
+
+    supplier: str = ""
+    # 单据日期 YYYY-MM-DD；识别不到为空字符串，由前端保留默认日期
+    purchase_date: str = ""
+    doc_no: str = ""
+    items: list[CostBillItemDraft] = []
+    # 票面合计 / 合计金额（小写），用于与明细合计对账
+    total_amount: float | None = None
+    remark: str = ""
+    confidence: float = 0
+    # 模型主动标出的不确定/提醒项（如「数量字迹像 8，请核对」）
+    notes: list[str] = []
+    model: str = ""
+
+
+class CostBillOcrStatusOut(BaseModel):
+    enabled: bool = False
+    model: str = ""
+    reason: str = ""
+
+
 # ==================== 服务端筛选 / 分组分页 / 统计（P0 性能改造） ====================
 # 前端原来的显示单位是「组」：一张采购单（含所有物品明细）或一条散单。
 # 服务端按同样的组分页，返回的字段名刻意与前端 allGroups 的结构对齐，
