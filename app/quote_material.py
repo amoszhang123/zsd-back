@@ -824,8 +824,15 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
                     if 0.5 <= short_mm <= 300:
                         thin_mms.append(short_mm)
                 if thin_mms:
-                    # 多个薄视图理应一致；有凸台/台阶时取最大外形厚度（备料需要）
-                    thickness = max(thin_mms)
+                    # 正交薄视图（侧视/俯视）会给出相同厚度；轴测图的零散圆弧簇
+                    # 偶尔尺寸碰巧落在容差内但只出现一次，所以按出现次数取众数
+                    # （并列取较小值），避免轴测图伪候选盖过真实侧视厚度。
+                    thin_counts: dict[float, int] = {}
+                    for mm in thin_mms:
+                        thin_counts[mm] = thin_counts.get(mm, 0) + 1
+                    thickness = sorted(
+                        thin_counts.items(), key=lambda kv: (-kv[1], kv[0])
+                    )[0][0]
 
             # ---- 没有可识别薄视图时，退回按长粗线间距众数估计厚度
             if thickness is None and thick_cands:
