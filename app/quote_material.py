@@ -534,11 +534,14 @@ _PT_PER_MM = 72.0 / 25.4
 
 
 def _nice_dim(value: float) -> float | int:
-    """尺寸值收整：9.95、10.02 → 10；小数保留 1 位（如 12.5）。"""
-    nearest = round(float(value))
-    if abs(float(value) - nearest) <= 0.08:
+    """尺寸值收整：线坐标换算会有 ±0.2mm 级噪声，离整数 ≤0.25 收成整数；
+    真正的半毫米尺寸（如 35.5、51.5）离整数 0.5，保持 1 位小数。"""
+    v = float(value)
+    nearest = round(v)
+    tol = 0.25 if v >= 2.0 else 0.08
+    if abs(v - nearest) <= tol:
         return int(nearest)
-    return round(float(value), 1)
+    return round(v, 1)
 
 
 def _merge_axis_segments(
@@ -644,6 +647,7 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
             # 短粗斜线＝倒角/斜边（如 2:1 比例下的 C2 倒角长 16pt）：只用于聚类连通，
             # 不参与轴向长度统计；长斜线（轴测图边）不收，避免把轴测图拼成大块
             raw_diag: list[tuple[float, float, float, float]] = []
+            long_diag: list[tuple[float, float, float, float]] = []
             for l in raw_lines:
                 if float(l.get("linewidth") or 0) < cut:
                     continue
@@ -661,6 +665,9 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
                     raw_v.append(((x0 + x1) / 2.0, ya, yb))
                 elif math.hypot(x1 - x0, y1 - y0) <= 30.0:
                     raw_diag.append((xa, xb, ya, yb))
+                else:
+                    # 长斜边（梯形/异形件外轮廓）单独收集，稍后按端点把对应视图簇合并
+                    long_diag.append((x0, y0, x1, y1))
             merged_h = _merge_axis_segments(raw_h)
             merged_v = _merge_axis_segments(raw_v)
             hs: list[tuple[float, float, float, float]] = []
@@ -787,19 +794,88 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
                     box[2] = min(box[2], py0)
                     box[3] = max(box[3], py1)
 
+            # 长斜边（如梯形两侧斜边）不在正交/短斜聚类里，按端点合并它连接的两个视图簇。
+            # 端点允许一定间隙（倒角/圆角让斜边端点与直线端不完全贴合）。
+            if long_diag and boxes:
+                blist = [list(b) for b in boxes.values()]
+                nb = len(blist)
+                bparent = list(range(nb))
+
+                def _bfind(i: int) -> int:
+                    while bparent[i] != i:
+                        bparent[i] = bparent[bparent[i]]
+                        i = bparent[i]
+                    return i
+
+                dtol = 20.0
+                for x0, y0, x1, y1 in long_diag:
+                    hits0 = [
+                        k for k, b in enumerate(blist)
+                        if b[0] - dtol <= x0 <= b[1] + dtol and b[2] - dtol <= y0 <= b[3] + dtol
+                    ]
+                    hits1 = [
+                        k for k, b in enumerate(blist)
+                        if b[0] - dtol <= x1 <= b[1] + dtol and b[2] - dtol <= y1 <= b[3] + dtol
+                    ]
+                    if not hits0 or not hits1:
+                        continue
+                    k0, k1 = hits0[0], hits1[0]
+                    if k0 == k1:
+                        continue
+                    b0, b1 = blist[k0], blist[k1]
+                    # 只合并「同宽上下叠放」或「同高左右并排」且间隔不大的两块：
+                    # 同一视图被两条斜边切出来的上下/左右半块满足；轴测图斜边碰到的
+                    # 零散小块不满足，避免把无关小块和主视图拼在一起
+                    w0, h0 = b0[1] - b0[0], b0[3] - b0[2]
+                    w1, h1 = b1[1] - b1[0], b1[3] - b1[2]
+                    ovx = min(b0[1], b1[1]) - max(b0[0], b1[0])
+                    ovy = min(b0[3], b1[3]) - max(b0[2], b1[2])
+                    gap_x = max(b0[0] - b1[1], b1[0] - b0[1], 0.0)
+                    gap_y = max(b0[2] - b1[3], b1[2] - b0[3], 0.0)
+                    stacked = gap_x == 0 and gap_y > 0 and ovx >= 0.8 * min(w0, w1) and gap_y <= 80
+                    side_by_side = gap_y == 0 and gap_x > 0 and ovy >= 0.8 * min(h0, h1) and gap_x <= 80
+                    if not (stacked or side_by_side):
+                        continue
+                    r0, r1 = _bfind(k0), _bfind(k1)
+                    if r0 != r1:
+                        bparent[r1] = r0
+                merged: dict[int, list[float]] = {}
+                for k, b in enumerate(blist):
+                    r = _bfind(k)
+                    mb = merged.get(r)
+                    if mb is None:
+                        merged[r] = b[:]
+                    else:
+                        mb[0] = min(mb[0], b[0])
+                        mb[1] = max(mb[1], b[1])
+                        mb[2] = min(mb[2], b[2])
+                        mb[3] = max(mb[3], b[3])
+                boxes = {k: v for k, v in enumerate(merged.values())}
+
+            # 统计每个框里包含的长斜线数量：轴测图由大量斜边构成（≥4），
+            # 合并后的轴测图框不能当主视图；正视/背视斜边件一般只有 1~2 条长斜边
+            diag_counts: dict[int, int] = {}
+            for k, b in boxes.items():
+                diag_counts[k] = sum(
+                    1 for x0, y0, x1, y1 in long_diag
+                    if b[0] - 2 <= (x0 + x1) / 2 <= b[1] + 2
+                    and b[2] - 2 <= (y0 + y1) / 2 <= b[3] + 2
+                )
+
             # 主视图外框：优先取「连通粗轮廓外接框」里面积最大的视图。
             # 不能只信上下/左右粗线的矩形配对：轮廓带台阶、凸台、圆角或倒角时，
             # 内部完整竖线也会和顶底边围出一个较窄的矩形（如轴承座 66×40），
             # 会把真实外包络（87×40）盖掉。轮廓聚类得到的就是各视图真实外接框。
             cluster_best = None
-            for bx0, bx1, by0, by1 in boxes.values():
+            for k, (bx0, bx1, by0, by1) in enumerate(boxes.values()):
+                if diag_counts.get(k, 0) >= 4:
+                    continue
                 w_pt = bx1 - bx0
                 h_pt = by1 - by0
-                if w_pt < 40 or h_pt < 40:
+                if w_pt < 8 or h_pt < 8:
                     continue
-                ratio = max(w_pt, h_pt) / min(w_pt, h_pt)
-                if ratio > 8:
-                    continue
+                # 细长条（780×20 立柱、1265×30 连接板）长宽比可达 40+，不能按比例过滤；
+                # 面积最大的连通轮廓就是主视图外包络
                 area = w_pt * h_pt
                 if cluster_best is None or area > cluster_best[0]:
                     cluster_best = (area, w_pt, h_pt)
@@ -813,15 +889,19 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
             if best is not None:
                 main_w_pt, main_h_pt = best[1], best[2]
                 main_min_pt = min(main_w_pt, main_h_pt)
+                main_max_pt = max(main_w_pt, main_h_pt)
 
                 def _near_main(value: float, ref: float) -> bool:
-                    return abs(value - ref) <= max(8.0, 0.12 * ref)
+                    return abs(value - ref) <= max(2.0, min(8.0, 0.12 * ref))
 
                 thin_mms: list[float] = []
-                for bx0, bx1, by0, by1 in boxes.values():
+                for bk, (bx0, bx1, by0, by1) in enumerate(boxes.values()):
+                    if diag_counts.get(bk, 0) >= 4:
+                        continue
                     w_pt = bx1 - bx0
                     h_pt = by1 - by0
-                    if w_pt < 8 or h_pt < 8:
+                    # 大比例细长板（1:10 时 12mm 板厚只画 3.4pt 宽）也要能识别薄视图
+                    if w_pt < 2.5 or h_pt < 2.5:
                         continue
                     # 与主视图等大的连通框（正视图/背视图/主视图本身）不是薄视图
                     if _near_main(w_pt, main_w_pt) and _near_main(h_pt, main_h_pt):
@@ -830,7 +910,12 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
                     short_pt = min(w_pt, h_pt)
                     # 薄视图必须有一条边与主视图某边等长，另一边比主视图短边还小
                     # （较厚零件如 87×40×28，28 也大于 0.6×40，不能只按比例筛）
-                    if not (
+                    # 细长件（长宽比≥5）只认「长边与主视图长边等长」的条状俯/侧视图，
+                    # 否则小圆/轴测碎片只要一边凑巧≈主视图短边（如 20×8.6）会被误当厚度
+                    if main_max_pt / main_min_pt >= 5:
+                        if not _near_main(long_pt, main_max_pt):
+                            continue
+                    elif not (
                         _near_main(long_pt, main_w_pt)
                         or _near_main(long_pt, main_h_pt)
                     ):
@@ -850,6 +935,12 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
                     thickness = sorted(
                         thin_counts.items(), key=lambda kv: (-kv[1], kv[0])
                     )[0][0]
+
+            # 方料/方棒：各视图一样大（如 780×20×20），没有独立薄视图，
+            # 长细比很大时第三边就是主视图短边
+            if thickness is None and best is not None:
+                if max(best[1], best[2]) / min(best[1], best[2]) >= 5:
+                    thickness = _nice_dim(min(best[1], best[2]) / _PT_PER_MM * scale)
 
             # ---- 没有可识别薄视图时，退回按长粗线间距众数估计厚度
             if thickness is None and thick_cands:
