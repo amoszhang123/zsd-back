@@ -650,12 +650,24 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
                     raw_h.append(((y0 + y1) / 2.0, xa, xb))
                 elif abs(x1 - x0) < 1.0 and (yb - ya) >= 2:
                     raw_v.append(((x0 + x1) / 2.0, ya, yb))
+            def _keep_region(xa: float, xb: float, ya: float, yb: float) -> bool:
+                # 去掉页边框/图框（贴页面 32pt 内）与标题栏/公差表/修订表
+                if xa < 32 or xb > pw - 32 or ya < 32 or yb > ph - 32:
+                    return False
+                if ya >= 440 and xb >= 340:
+                    return False
+                if ya >= 375 and xb >= 580:
+                    return False
+                return True
+
+            merged_h = _merge_axis_segments(raw_h)
+            merged_v = _merge_axis_segments(raw_v)
             hs: list[tuple[float, float, float, float]] = []
             vs: list[tuple[float, float, float, float]] = []
-            for y, xa, xb in _merge_axis_segments(raw_h):
+            for y, xa, xb in merged_h:
                 if xb - xa >= 40:
                     hs.append((xa, xb, y, xb - xa))
-            for x, ya, yb in _merge_axis_segments(raw_v):
+            for x, ya, yb in merged_v:
                 if yb - ya >= 40:
                     vs.append((x, ya, yb, yb - ya))
             if not hs or not vs:
@@ -721,6 +733,68 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
                     area = width * height
                     if best is None or area > best[0]:
                         best = (area, width, height)
+
+            # ---- 兜底：外轮廓带圆角/圆弧/缺角的主视图（如底部 R25 圆角的立板），
+            # 上下边不再是等长粗水平线，矩形配对找不到。这里按「相连的粗轮廓线 +
+            # 圆弧」聚成视图，取面积最大的连通区域作主视图外接框。
+            if best is None:
+                prims: list[tuple[float, float, float, float]] = []
+                for y, xa, xb in merged_h:
+                    prims.append((xa, xb, y, y))
+                for x, ya, yb in merged_v:
+                    prims.append((x, x, ya, yb))
+                for c in page.curves:
+                    if float(c.get("linewidth") or 0) < cut:
+                        continue
+                    cx0 = float(c.get("x0") or 0)
+                    cy0 = float(c.get("top") or 0)
+                    cx1 = float(c.get("x1") or 0)
+                    cy1 = float(c.get("bottom") or 0)
+                    if not _keep_region(cx0, cx1, cy0, cy1):
+                        continue
+                    prims.append((cx0, cx1, cy0, cy1))
+                n = len(prims)
+                parent = list(range(n))
+
+                def _find(i: int) -> int:
+                    while parent[i] != i:
+                        parent[i] = parent[parent[i]]
+                        i = parent[i]
+                    return i
+
+                tol = 2.5
+                for i in range(n):
+                    ax0, ax1, ay0, ay1 = prims[i]
+                    for j in range(i + 1, n):
+                        bx0, bx1, by0, by1 = prims[j]
+                        if (ax1 + tol < bx0 or bx1 + tol < ax0
+                                or ay1 + tol < by0 or by1 + tol < ay0):
+                            continue
+                        ri, rj = _find(i), _find(j)
+                        if ri != rj:
+                            parent[rj] = ri
+                boxes: dict[int, list[float]] = {}
+                for i, (px0, px1, py0, py1) in enumerate(prims):
+                    root = _find(i)
+                    box = boxes.get(root)
+                    if box is None:
+                        boxes[root] = [px0, px1, py0, py1]
+                    else:
+                        box[0] = min(box[0], px0)
+                        box[1] = max(box[1], px1)
+                        box[2] = min(box[2], py0)
+                        box[3] = max(box[3], py1)
+                for bx0, bx1, by0, by1 in boxes.values():
+                    w_pt = bx1 - bx0
+                    h_pt = by1 - by0
+                    if w_pt < 40 or h_pt < 40:
+                        continue
+                    ratio = max(w_pt, h_pt) / min(w_pt, h_pt)
+                    if ratio > 8:
+                        continue
+                    area = w_pt * h_pt
+                    if best is None or area > best[0]:
+                        best = (area, w_pt, h_pt)
 
             # ---- 厚度取值：优先重叠长度接近主视图尺寸的薄视图（排除小槽）
             thickness = None
