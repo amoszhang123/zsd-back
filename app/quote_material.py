@@ -734,58 +734,59 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
                     if best is None or area > best[0]:
                         best = (area, width, height)
 
-            # ---- 兜底：外轮廓带圆角/圆弧/缺角的主视图（如底部 R25 圆角的立板），
-            # 上下边不再是等长粗水平线，矩形配对找不到。这里按「相连的粗轮廓线 +
-            # 圆弧」聚成视图，取面积最大的连通区域作主视图外接框。
+            # ---- 粗轮廓聚类：兜底识别异形主视图 + 语义识别「薄视图」的厚度 ----
+            prims: list[tuple[float, float, float, float]] = []
+            for y, xa, xb in merged_h:
+                prims.append((xa, xb, y, y))
+            for x, ya, yb in merged_v:
+                prims.append((x, x, ya, yb))
+            for c in page.curves:
+                if float(c.get("linewidth") or 0) < cut:
+                    continue
+                cx0 = float(c.get("x0") or 0)
+                cy0 = float(c.get("top") or 0)
+                cx1 = float(c.get("x1") or 0)
+                cy1 = float(c.get("bottom") or 0)
+                if not _keep_region(cx0, cx1, cy0, cy1):
+                    continue
+                prims.append((cx0, cx1, cy0, cy1))
+            n = len(prims)
+            parent = list(range(n))
+
+            def _find(i: int) -> int:
+                while parent[i] != i:
+                    parent[i] = parent[parent[i]]
+                    i = parent[i]
+                return i
+
+            # 容差要覆盖倒角（如 4-C3 的斜边端点间隔约 4.3pt），
+            # 否则倒角会把同一条外轮廓断成两块、高度算少
+            tol = 8.0
+            for i in range(n):
+                ax0, ax1, ay0, ay1 = prims[i]
+                for j in range(i + 1, n):
+                    bx0, bx1, by0, by1 = prims[j]
+                    if (ax1 + tol < bx0 or bx1 + tol < ax0
+                            or ay1 + tol < by0 or by1 + tol < ay0):
+                        continue
+                    ri, rj = _find(i), _find(j)
+                    if ri != rj:
+                        parent[rj] = ri
+            boxes: dict[int, list[float]] = {}
+            for i, (px0, px1, py0, py1) in enumerate(prims):
+                root = _find(i)
+                box = boxes.get(root)
+                if box is None:
+                    boxes[root] = [px0, px1, py0, py1]
+                else:
+                    box[0] = min(box[0], px0)
+                    box[1] = max(box[1], px1)
+                    box[2] = min(box[2], py0)
+                    box[3] = max(box[3], py1)
+
+            # 外轮廓带圆角/圆弧/缺角（倒角 C3 等）的主视图：上下边不等长，
+            # 矩形配对找不到；取面积最大的连通轮廓外接框作主视图。
             if best is None:
-                prims: list[tuple[float, float, float, float]] = []
-                for y, xa, xb in merged_h:
-                    prims.append((xa, xb, y, y))
-                for x, ya, yb in merged_v:
-                    prims.append((x, x, ya, yb))
-                for c in page.curves:
-                    if float(c.get("linewidth") or 0) < cut:
-                        continue
-                    cx0 = float(c.get("x0") or 0)
-                    cy0 = float(c.get("top") or 0)
-                    cx1 = float(c.get("x1") or 0)
-                    cy1 = float(c.get("bottom") or 0)
-                    if not _keep_region(cx0, cx1, cy0, cy1):
-                        continue
-                    prims.append((cx0, cx1, cy0, cy1))
-                n = len(prims)
-                parent = list(range(n))
-
-                def _find(i: int) -> int:
-                    while parent[i] != i:
-                        parent[i] = parent[parent[i]]
-                        i = parent[i]
-                    return i
-
-                # 容差要覆盖倒角（如 4-C3 的斜边端点间隔约 4.3pt），
-                # 否则倒角会把同一条外轮廓断成两块、高度算少
-                tol = 8.0
-                for i in range(n):
-                    ax0, ax1, ay0, ay1 = prims[i]
-                    for j in range(i + 1, n):
-                        bx0, bx1, by0, by1 = prims[j]
-                        if (ax1 + tol < bx0 or bx1 + tol < ax0
-                                or ay1 + tol < by0 or by1 + tol < ay0):
-                            continue
-                        ri, rj = _find(i), _find(j)
-                        if ri != rj:
-                            parent[rj] = ri
-                boxes: dict[int, list[float]] = {}
-                for i, (px0, px1, py0, py1) in enumerate(prims):
-                    root = _find(i)
-                    box = boxes.get(root)
-                    if box is None:
-                        boxes[root] = [px0, px1, py0, py1]
-                    else:
-                        box[0] = min(box[0], px0)
-                        box[1] = max(box[1], px1)
-                        box[2] = min(box[2], py0)
-                        box[3] = max(box[3], py1)
                 for bx0, bx1, by0, by1 in boxes.values():
                     w_pt = bx1 - bx0
                     h_pt = by1 - by0
@@ -798,9 +799,36 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
                     if best is None or area > best[0]:
                         best = (area, w_pt, h_pt)
 
-            # ---- 厚度取值：优先重叠长度接近主视图尺寸的薄视图（排除小槽）
+            # ---- 厚度：优先找「薄视图」——长边与主视图某一边等长、短边即厚度。
+            # 不能只按线间距取众数：带台阶/凸台/退刀槽的零件侧视图内部有多条线
+            # （如 8mm 基板 + 2mm 凸台），内部小间距 1mm 出现次数反而更多。
             thickness = None
-            if thick_cands:
+            if best is not None:
+                main_min_pt = min(best[1], best[2])
+                thin_mms: list[float] = []
+                for bx0, bx1, by0, by1 in boxes.values():
+                    w_pt = bx1 - bx0
+                    h_pt = by1 - by0
+                    if w_pt < 8 or h_pt < 8:
+                        continue
+                    long_pt = max(w_pt, h_pt)
+                    short_pt = min(w_pt, h_pt)
+                    if short_pt >= 0.6 * main_min_pt:
+                        continue
+                    if not any(
+                        abs(long_pt - ref) <= max(8.0, 0.12 * ref)
+                        for ref in (best[1], best[2])
+                    ):
+                        continue
+                    short_mm = _nice_dim(short_pt / _PT_PER_MM * scale)
+                    if 0.5 <= short_mm <= 300:
+                        thin_mms.append(short_mm)
+                if thin_mms:
+                    # 多个薄视图理应一致；有凸台/台阶时取最大外形厚度（备料需要）
+                    thickness = max(thin_mms)
+
+            # ---- 没有可识别薄视图时，退回按长粗线间距众数估计厚度
+            if thickness is None and thick_cands:
                 main_min_pt = min(best[1], best[2]) if best is not None else None
                 usable = [
                     gap for gap, span in thick_cands
