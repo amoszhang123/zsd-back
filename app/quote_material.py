@@ -784,41 +784,55 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
                     box[2] = min(box[2], py0)
                     box[3] = max(box[3], py1)
 
-            # 外轮廓带圆角/圆弧/缺角（倒角 C3 等）的主视图：上下边不等长，
-            # 矩形配对找不到；取面积最大的连通轮廓外接框作主视图。
-            if best is None:
-                for bx0, bx1, by0, by1 in boxes.values():
-                    w_pt = bx1 - bx0
-                    h_pt = by1 - by0
-                    if w_pt < 40 or h_pt < 40:
-                        continue
-                    ratio = max(w_pt, h_pt) / min(w_pt, h_pt)
-                    if ratio > 8:
-                        continue
-                    area = w_pt * h_pt
-                    if best is None or area > best[0]:
-                        best = (area, w_pt, h_pt)
+            # 主视图外框：优先取「连通粗轮廓外接框」里面积最大的视图。
+            # 不能只信上下/左右粗线的矩形配对：轮廓带台阶、凸台、圆角或倒角时，
+            # 内部完整竖线也会和顶底边围出一个较窄的矩形（如轴承座 66×40），
+            # 会把真实外包络（87×40）盖掉。轮廓聚类得到的就是各视图真实外接框。
+            cluster_best = None
+            for bx0, bx1, by0, by1 in boxes.values():
+                w_pt = bx1 - bx0
+                h_pt = by1 - by0
+                if w_pt < 40 or h_pt < 40:
+                    continue
+                ratio = max(w_pt, h_pt) / min(w_pt, h_pt)
+                if ratio > 8:
+                    continue
+                area = w_pt * h_pt
+                if cluster_best is None or area > cluster_best[0]:
+                    cluster_best = (area, w_pt, h_pt)
+            if cluster_best is not None:
+                best = cluster_best
 
             # ---- 厚度：优先找「薄视图」——长边与主视图某一边等长、短边即厚度。
             # 不能只按线间距取众数：带台阶/凸台/退刀槽的零件侧视图内部有多条线
             # （如 8mm 基板 + 2mm 凸台），内部小间距 1mm 出现次数反而更多。
             thickness = None
             if best is not None:
-                main_min_pt = min(best[1], best[2])
+                main_w_pt, main_h_pt = best[1], best[2]
+                main_min_pt = min(main_w_pt, main_h_pt)
+
+                def _near_main(value: float, ref: float) -> bool:
+                    return abs(value - ref) <= max(8.0, 0.12 * ref)
+
                 thin_mms: list[float] = []
                 for bx0, bx1, by0, by1 in boxes.values():
                     w_pt = bx1 - bx0
                     h_pt = by1 - by0
                     if w_pt < 8 or h_pt < 8:
                         continue
+                    # 与主视图等大的连通框（正视图/背视图/主视图本身）不是薄视图
+                    if _near_main(w_pt, main_w_pt) and _near_main(h_pt, main_h_pt):
+                        continue
                     long_pt = max(w_pt, h_pt)
                     short_pt = min(w_pt, h_pt)
-                    if short_pt >= 0.6 * main_min_pt:
-                        continue
-                    if not any(
-                        abs(long_pt - ref) <= max(8.0, 0.12 * ref)
-                        for ref in (best[1], best[2])
+                    # 薄视图必须有一条边与主视图某边等长，另一边比主视图短边还小
+                    # （较厚零件如 87×40×28，28 也大于 0.6×40，不能只按比例筛）
+                    if not (
+                        _near_main(long_pt, main_w_pt)
+                        or _near_main(long_pt, main_h_pt)
                     ):
+                        continue
+                    if short_pt >= main_min_pt - 0.5:
                         continue
                     short_mm = _nice_dim(short_pt / _PT_PER_MM * scale)
                     if 0.5 <= short_mm <= 300:
