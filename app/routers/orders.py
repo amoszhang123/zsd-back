@@ -12,12 +12,15 @@ from sqlalchemy.orm import Session, joinedload
 
 from app import audit
 from app.database import get_db, scoped
+from app.models.cash import DIRECTION_OUT, CashEntry
 from app.models.contract import Contract, ContractItem, blocked_orders
 from app.models.drawing import DrawingFile
 from app.models.order import (
     MATERIAL_PREP_ENABLED,
     ORDER_STATUS_FULFILLED,
     ORDER_STATUS_LABELS,
+    ORDER_TYPE_FULL_OUTSOURCE,
+    ORDER_TYPE_HALF_OUTSOURCE,
     PROGRAM_STEP,
     SHIPPING_STEP,
     STEP_KEYS,
@@ -157,6 +160,8 @@ def _to_response(
         "machining_source": order.machining_source or "",
         "priority": order.priority,
         "order_type": order.order_type,
+        "outsource_vendor": order.outsource_vendor or "",
+        "outsource_unit_price": order.outsource_unit_price,
         "current_step": order.current_step,
         "status": status,
         "contract_id": contract_id,
@@ -408,6 +413,14 @@ def batch_confirm(req: BatchConfirmRequest, db: Session = Depends(get_db)):
     目标阶段之前的一切阶段一律标记为已完成。
     """
     order_ids = list(dict.fromkeys(req.order_ids))
+    outsource = req.order_type in (ORDER_TYPE_HALF_OUTSOURCE, ORDER_TYPE_FULL_OUTSOURCE)
+    outsource_vendor = (req.outsource_vendor or "").strip()
+    outsource_price = req.outsource_unit_price
+    if outsource:
+        if not outsource_vendor:
+            raise HTTPException(400, f"{req.order_type}接单必须填写外协方")
+        if outsource_price is None or float(outsource_price) <= 0:
+            raise HTTPException(400, f"{req.order_type}接单必须填写大于 0 的外协单价")
     orders = db.query(Order).options(joinedload(Order.steps)).filter(Order.id.in_(order_ids)).all()
     by_id = {o.id: o for o in orders}
 
@@ -447,22 +460,77 @@ def batch_confirm(req: BatchConfirmRequest, db: Session = Depends(get_db)):
             steps[idx].time = today
         order.current_step = target
         order.order_type = req.order_type
+        if outsource:
+            order.outsource_vendor = outsource_vendor
+            order.outsource_unit_price = round(float(outsource_price), 4)
         steps[target].status = "processing"
         confirmed.append(order_id)
 
+    # 外协单：每张接单成功的外协工单在费用收支记一笔「外协」支出 = 外协单价 × 数量
+    cash_ids: list[int] = []
+    cash_total = 0.0
+    if outsource and confirmed:
+        unit_price = float(outsource_price)
+        for order_id in confirmed:
+            o = by_id[order_id]
+            amount = round(unit_price * int(o.quantity or 0), 2)
+            if amount <= 0:
+                continue
+            entry = CashEntry(
+                direction=DIRECTION_OUT,
+                category="外协",
+                amount=amount,
+                counterparty=outsource_vendor,
+                remark=(
+                    f"工单 {o.id} 外协费：{o.product or ''} {o.model or ''} "
+                    f"¥{unit_price:g}/件 × {o.quantity}"
+                )[:500],
+                entry_date=today,
+            )
+            db.add(entry)
+            db.flush()
+            cash_total += amount
+            cash_ids.append(entry.id)
+            audit.record(
+                db, action="create", module="cash",
+                target_id=str(entry.id),
+                target_label=f"支出 外协 ¥{amount:g}",
+                summary=f"外协接单自动生成支出：{outsource_vendor} ¥{amount:g}（{o.id}）",
+                snapshot=[
+                    {"label": "收/付", "value": "支出"},
+                    {"label": "类别", "value": "外协"},
+                    {"label": "金额", "value": f"{amount:g}"},
+                    {"label": "往来单位", "value": outsource_vendor},
+                    {"label": "日期", "value": str(today)},
+                    {"label": "备注", "value": entry.remark},
+                ],
+            )
+
     if confirmed:
+        snapshot = [
+            {"label": "工单号", "value": "、".join(confirmed[:50]) + ("…" if len(confirmed) > 50 else "")},
+            {"label": "接单类型", "value": req.order_type or "默认"},
+            {"label": "跳过备料", "value": "是" if req.skip_material else "否"},
+        ]
+        if outsource:
+            snapshot.extend([
+                {"label": "外协方", "value": outsource_vendor},
+                {"label": "外协单价", "value": f"¥{float(outsource_price):g}/件"},
+                {"label": "外协支出", "value": f"{len(cash_ids)} 笔，合计 ¥{round(cash_total, 2):g}"},
+            ])
         audit.record(
             db, action="approve", module="orders",
             target_id="", target_label=f"{len(confirmed)} 张工单",
-            summary=f"批量接单 {len(confirmed)} 张（类型：{req.order_type or '默认'}）",
-            snapshot=[{"label": "工单号", "value": "、".join(confirmed[:50]) + ("…" if len(confirmed) > 50 else "")},
-                      {"label": "接单类型", "value": req.order_type or "默认"},
-                      {"label": "跳过备料", "value": "是" if req.skip_material else "否"}],
+            summary=f"批量接单 {len(confirmed)} 张（类型：{req.order_type or '默认'}）"
+                    + (f"，外协支出 ¥{round(cash_total, 2):g}" if outsource else ""),
+            snapshot=snapshot,
         )
     db.commit()
 
     missing = [oid for oid in order_ids if oid not in by_id]
     parts = [f"成功接单 {len(confirmed)} 张"]
+    if outsource:
+        parts.append(f"已生成外协支出 {len(cash_ids)} 笔（合计 ¥{round(cash_total, 2):g}）")
     if skipped:
         parts.append(f"跳过 {len(skipped)} 张")
     if missing:

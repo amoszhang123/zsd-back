@@ -45,6 +45,10 @@ class Order(TenantScoped, Base):
     order_type: Mapped[str] = mapped_column(
         String(20), default=ORDER_TYPE_SELF, index=True
     )
+    # 外协信息：半外协 / 全外协批量接单时必填，接单成功按「外协单价 × 数量」
+    # 在费用收支（cash_entries）里自动记一笔「外协」支出。
+    outsource_vendor: Mapped[str] = mapped_column(String(200), default="")
+    outsource_unit_price: Mapped[float | None] = mapped_column(Double, nullable=True)
     current_step: Mapped[int] = mapped_column(Integer, default=0)
     create_date: Mapped[date] = mapped_column(Date, default=datetime.now)
     deadline: Mapped[date | None] = mapped_column(Date, nullable=True)

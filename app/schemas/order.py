@@ -44,6 +44,9 @@ class OrderResponse(BaseModel):
     machining_source: str = ""
     priority: str = "普通"
     order_type: str = "自主"
+    # 外协方 / 外协单价（元/件）：半外协、全外协接单时填写
+    outsource_vendor: str = ""
+    outsource_unit_price: float | None = None
     current_step: int = 0
     status: str = ""
     contract_id: str = ""
@@ -121,6 +124,10 @@ class BatchConfirmRequest(BaseModel):
     # 前端也不会再渲染这个勾选框（见 GET /api/orders/flow-config）。
     # 全外协忽略此参数，恒进质检1。
     skip_material: bool = True
+    # 半外协 / 全外协必填：外协方、外协单价（元/件）。
+    # 接单成功后按「外协单价 × 该工单数量」在费用收支里自动生成「外协」支出。
+    outsource_vendor: str = Field(default="", max_length=200)
+    outsource_unit_price: float | None = Field(default=None, ge=0)
 
 
 class BatchConfirmSkipped(BaseModel):
