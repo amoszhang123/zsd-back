@@ -762,7 +762,9 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
                         i = parent[i]
                     return i
 
-                tol = 2.5
+                # 容差要覆盖倒角（如 4-C3 的斜边端点间隔约 4.3pt），
+                # 否则倒角会把同一条外轮廓断成两块、高度算少
+                tol = 8.0
                 for i in range(n):
                     ax0, ax1, ay0, ay1 = prims[i]
                     for j in range(i + 1, n):
