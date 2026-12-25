@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app import audit
 from app.database import get_db, scoped
-from app.models.cash import DIRECTION_OUT, CashEntry
+from app.models.cash import DIRECTION_OUT, CashEntry, CashVoucher
 from app.models.contract import Contract, ContractItem, blocked_orders
 from app.models.drawing import DrawingFile
 from app.models.order import (
@@ -21,20 +21,31 @@ from app.models.order import (
     ORDER_STATUS_LABELS,
     ORDER_TYPE_FULL_OUTSOURCE,
     ORDER_TYPE_HALF_OUTSOURCE,
+    ORDER_TYPE_SELF,
     PROGRAM_STEP,
     SHIPPING_STEP,
     STEP_KEYS,
     STEP_LABELS,
     Order,
     OrderStep,
+    QualityResult,
     batch_confirm_target_step,
     confirm_target_step,
     hours_from_machining_minutes,
     resolve_order_status,
 )
-from app.models.production import in_production_order_ids
-from app.models.quality import QcInspection
-from app.models.shipment import overridden_order_ids, shipped_qty_map
+from app.models.production import (
+    OrderContribution,
+    WorkOrderItem,
+    in_production_order_ids,
+)
+from app.models.quality import (
+    QcInspection,
+    RepairOrder,
+    ReworkOrder,
+    ScrapOrder,
+)
+from app.models.shipment import ShipmentItem, overridden_order_ids, shipped_qty_map
 from app.order_label import LabelData, order_qr_image, render_label
 from app.schemas.order import (
     BatchConfirmRequest,
@@ -47,6 +58,7 @@ from app.schemas.order import (
     OrderLabelRequest,
     OrderResponse,
     OrderUpdate,
+    UndoConfirmResponse,
 )
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
@@ -672,6 +684,132 @@ def confirm_order(order_id: str, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(order)
     return _respond(db, order)
+
+
+@router.post("/{order_id}/unconfirm", response_model=UndoConfirmResponse)
+def undo_confirm_order(order_id: str, db: Session = Depends(get_db)):
+    """撤销接单：工单退回「待确认」，并删除接单时自动生成的外协支出。
+
+    仅允许撤销「刚接单、还没进入任何生产/质检/出货环节」的工单：
+      * 未接单(step 0)不能撤销；
+      * 已有质检记录、开工单、报工/参与度、出货、返工/报废/维修单；
+      * 程序阶段已填加工时长（已有人干了活）；
+      * 已完结（fulfilled_at 非空）。
+    满足才退化：current_step=0、order_type=自主、清空外协方/单价、工序恢复初始，
+    再按「外协」且备注以「工单 {id} 外协费」开头的支出逐笔删除（含凭证图），
+    工单与费用的改动都写操作记录。
+    """
+    order = (
+        db.query(Order)
+        .options(joinedload(Order.steps), joinedload(Order.materials))
+        .filter(Order.id == order_id)
+        .first()
+    )
+    if not order:
+        raise HTTPException(404, "工单不存在")
+    if order.current_step == 0:
+        raise HTTPException(400, "该工单还未接单，无需撤销")
+    if order.fulfilled_at is not None:
+        raise HTTPException(409, "该工单已完结出货，不能撤销接单")
+
+    blockers: list[str] = []
+    if order.machining_minutes is not None:
+        blockers.append("程序阶段已填加工时长")
+    checks = (
+        (QcInspection, "已有质检记录"),
+        (QualityResult, "已有质检结果"),
+        (WorkOrderItem, "已有开工单"),
+        (OrderContribution, "已有参与度/报工记录"),
+        (ShipmentItem, "已有出货记录"),
+        (ReworkOrder, "已有返工单"),
+        (ScrapOrder, "已有报废单"),
+        (RepairOrder, "已有维修单"),
+    )
+    for model, label in checks:
+        if db.query(model.id).filter(model.order_id == order_id).first() is not None:
+            blockers.append(label)
+    if blockers:
+        raise HTTPException(
+            409,
+            "该工单已进入后续流程，不能撤销接单：" + "、".join(blockers),
+        )
+
+    old_type = order.order_type or ORDER_TYPE_SELF
+    old_vendor = order.outsource_vendor or ""
+    old_price = order.outsource_unit_price
+
+    # 1) 工单退回待确认，清空外协信息
+    order.current_step = 0
+    order.order_type = ORDER_TYPE_SELF
+    order.outsource_vendor = ""
+    order.outsource_unit_price = None
+    order.machining_minutes = None
+    order.machining_source = ""
+    order.estimated_hours = 0.0
+    for step in order.steps:
+        if step.sort_order == 0:
+            step.status = "processing"
+            step.time = None
+            step.operator = step.operator or "管理员"
+        else:
+            step.status = "waiting"
+            step.time = None
+            step.operator = None
+
+    # 2) 删除接单时自动生成的外协支出（按备注前缀精确匹配，不误删手工录入的「外协」支出）
+    prefix = f"工单 {order_id} 外协费"
+    entries = (
+        db.query(CashEntry)
+        .filter(
+            CashEntry.category == "外协",
+            CashEntry.direction == DIRECTION_OUT,
+            CashEntry.remark.like(f"{prefix}%"),
+        )
+        .all()
+    )
+    entry_ids = [e.id for e in entries]
+    deleted_total = round(sum(float(e.amount or 0) for e in entries), 2)
+    if entry_ids:
+        db.query(CashVoucher).filter(CashVoucher.entry_id.in_(entry_ids)).delete(
+            synchronize_session=False
+        )
+        for e in entries:
+            audit.record(
+                db, action="delete", module="cash",
+                target_id=str(e.id),
+                target_label=f"支出 外协 ¥{float(e.amount or 0):g}",
+                summary=f"撤销接单 {order_id}，删除自动生成的外协支出 ¥{float(e.amount or 0):g}",
+                snapshot=[
+                    {"label": "收/付", "value": "支出"},
+                    {"label": "类别", "value": e.category or ""},
+                    {"label": "金额", "value": f"{float(e.amount or 0):g}"},
+                    {"label": "往来单位", "value": e.counterparty or ""},
+                    {"label": "备注", "value": e.remark or ""},
+                ],
+            )
+            db.delete(e)
+
+    _audit_order(
+        db, "update", order,
+        summary=(
+            f"撤销接单，退回待确认（类型：{old_type}→自主"
+            + (f"，清空外协方「{old_vendor}」/单价 ¥{old_price:g}" if old_vendor or old_price else "")
+            + (f"，删除外协支出 {len(entry_ids)} 笔合计 ¥{deleted_total:g}" if entry_ids else "")
+            + "）"
+        ),
+    )
+    db.commit()
+    db.refresh(order)
+
+    msg = f"已撤销接单，工单 {order_id} 退回「待确认」"
+    if entry_ids:
+        msg += f"；已删除外协支出 {len(entry_ids)} 笔（合计 ¥{deleted_total:g}）"
+    return UndoConfirmResponse(
+        message=msg,
+        order=_respond(db, order),
+        deleted_cash_count=len(entry_ids),
+        deleted_cash_total=deleted_total,
+    )
 
 
 @router.post("/{order_id}/allocate-material", response_model=OrderResponse)

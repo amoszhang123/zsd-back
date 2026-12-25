@@ -144,6 +144,15 @@ class BatchConfirmResponse(BaseModel):
     missing: list[str] = []
 
 
+class UndoConfirmResponse(BaseModel):
+    """撤销接单结果：工单退回待确认，并清掉自动生成的外协支出。"""
+
+    message: str
+    order: OrderResponse
+    deleted_cash_count: int = 0
+    deleted_cash_total: float = 0.0
+
+
 # 单次批量出图上限。和 web 端的 pageSize 上限一致（100），日常合同 20~60 张都在区内；
 # 100 张 base64 后约 7MB，一次响应还稳，再多隐藏 iframe 里同时解码就会卡。
 LABEL_BATCH_MAX = 100
