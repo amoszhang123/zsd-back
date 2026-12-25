@@ -671,8 +671,9 @@ def _extract_pdf_view_dimensions(data: bytes) -> tuple[dict, str]:
             for x, ya, yb in merged_v:
                 if yb - ya >= 40:
                     vs.append((x, ya, yb, yb - ya))
-            if not hs or not vs:
-                return out, ""
+            # 不再因 hs/vs 为空提前返回：小比例图纸（如 1:3）的轮廓边在纸面上
+            # 可能都短于 40pt（50mm 宽画出来只有 47pt，且被内部线分段），
+            # 但连通轮廓聚类仍能给出完整外接框；后面按聚类结果兜底。
 
             # ---- 厚度候选：侧视/俯视薄矩形（两条长粗线 + 小间距）
             thick_cands: list[tuple[float, float]] = []  # (gap_real_mm, 重叠长度pt)
