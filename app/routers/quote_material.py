@@ -477,6 +477,167 @@ def _parse_drawing_task(quote_id: str, drawing_id: int, name: str, is_test: bool
             log.exception("回写图纸解析失败状态出错 quote=%s drawing=%s", quote_id, drawing_id)
 
 
+def _recalc_drawing_dimensions_task(quote_id: str, drawing_id: int, is_test: bool) -> None:
+    """后台重算一张已有图纸的零件长/宽/厚（只更新尺寸与识别信息，保留人工关联/材质）。
+
+    用于修正旧算法算错的尺寸：重新从本地 PDF 跑标题栏解析 + 矢量几何/视觉读图，
+    识别成功覆盖三个尺寸；一个都识别不到时保留原值并在 note 说明。
+    """
+    def _session() -> Session:
+        s = SessionLocal()
+        s.info["is_test"] = is_test
+        return s
+
+    db = _session()
+    try:
+        row = (
+            db.query(QuoteDrawing)
+            .filter(QuoteDrawing.id == drawing_id, QuoteDrawing.quote_id == quote_id)
+            .first()
+        )
+        if not row or (row.parse_state or "done") != "pending":
+            return
+        rel = row.local_path or ""
+        name = row.original_name or ""
+    finally:
+        db.close()
+
+    root = ensure_root().resolve()
+    path = (root / rel).resolve() if rel else None
+    if path is None or not path.is_relative_to(root) or not path.exists():
+        db = _session()
+        try:
+            row = (
+                db.query(QuoteDrawing)
+                .filter(QuoteDrawing.id == drawing_id, QuoteDrawing.quote_id == quote_id)
+                .first()
+            )
+            if row and (row.parse_state or "done") == "pending":
+                row.parse_state = "done"
+                row.note = "图纸文件已丢失，无法重新计算，请删除后重新上传"
+                db.commit()
+        finally:
+            db.close()
+        return
+
+    try:
+        data = path.read_bytes()
+        db = _session()
+        try:
+            prices = _prices(db)
+        finally:
+            db.close()
+
+        parsed = parse_drawing_pdf(data, prices, name)
+        vision, vision_note = recognize_drawing_dimensions(data)
+
+        def _dim(key: str) -> float | None:
+            value = vision.get(key)
+            if value is None:
+                return None
+            try:
+                num = float(value)
+            except (TypeError, ValueError):
+                return None
+            return round(num, 2) if 0 < num <= 20000 else None
+
+        dims = {
+            "part_length": _dim("part_length"),
+            "part_width": _dim("part_width"),
+            "part_thickness": _dim("part_thickness"),
+        }
+        notes: list[str] = []
+        if any(v is not None for v in dims.values()):
+            notes.extend(x for x in (vision_note, vision.get("hint") or "") if x)
+        else:
+            notes.append("重新识别未取得有效尺寸，已保留原尺寸")
+
+        db = _session()
+        try:
+            row = (
+                db.query(QuoteDrawing)
+                .filter(QuoteDrawing.id == drawing_id, QuoteDrawing.quote_id == quote_id)
+                .first()
+            )
+            if not row or (row.parse_state or "done") != "pending":
+                return
+            if any(v is not None for v in dims.values()):
+                row.part_length = dims["part_length"]
+                row.part_width = dims["part_width"]
+                row.part_thickness = dims["part_thickness"]
+            # 仅在原本为空时补图号/名称/材质，不覆盖用户手工选择
+            if not (row.drawing_no or "").strip():
+                row.drawing_no = (parsed.get("drawing_no") or vision.get("drawing_no") or "")[:128]
+            if not (row.part_name or "").strip():
+                row.part_name = (parsed.get("part_name") or vision.get("part_name") or "")[:200]
+            if not (row.material or "").strip():
+                material = parsed.get("material") or ""
+                if not material and vision.get("material"):
+                    raw_mat = vision["material"]
+                    material = canonical_material(raw_mat, prices) or raw_mat
+                row.material = (material or "")[:100]
+            row.parse_state = "done"
+            row.note = "；".join(dict.fromkeys(n for n in notes if n))[:500] or "已重新计算图纸尺寸"
+            db.commit()
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001 - 后台失败要落回界面，别卡在识别中
+        log.exception("重新计算报价图纸尺寸失败 quote=%s drawing=%s", quote_id, drawing_id)
+        db = _session()
+        try:
+            row = (
+                db.query(QuoteDrawing)
+                .filter(QuoteDrawing.id == drawing_id, QuoteDrawing.quote_id == quote_id)
+                .first()
+            )
+            if row and (row.parse_state or "done") == "pending":
+                row.parse_state = "done"
+                row.note = f"重新计算图纸尺寸失败（{str(exc)[:120]}），已保留原值"
+                db.commit()
+        except Exception:  # noqa: BLE001
+            log.exception("回写重算失败状态出错 quote=%s drawing=%s", quote_id, drawing_id)
+        finally:
+            db.close()
+
+
+@router.post("/quotes/{quote_id}/drawings/{drawing_id}/recalc", response_model=QuoteDrawingOut)
+def recalc_quote_drawing_dimensions(
+    quote_id: str,
+    drawing_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """重新计算一张已有图纸的尺寸（长/宽/厚）：后台重跑解析+读图，前端轮询结果。"""
+    quote = _quote_or_404(db, quote_id)
+    d = (
+        db.query(QuoteDrawing)
+        .filter(QuoteDrawing.id == drawing_id, QuoteDrawing.quote_id == quote_id)
+        .first()
+    )
+    if not d:
+        raise HTTPException(404, "报价图纸不存在")
+    if (d.parse_state or "done") == "pending":
+        raise HTTPException(409, "图纸正在识别中，请稍候再试")
+    rel = d.local_path or ""
+    root = ensure_root().resolve()
+    path = (root / rel).resolve() if rel else None
+    if path is None or not path.is_relative_to(root) or not path.exists():
+        raise HTTPException(400, "图纸文件已丢失，无法重新计算，请删除后重新上传")
+    d.parse_state = "pending"
+    d.note = "正在重新识别材质与尺寸，请稍候…"
+    db.commit()
+    db.refresh(d)
+    background_tasks.add_task(
+        _recalc_drawing_dimensions_task,
+        quote_id, drawing_id, bool(db.info.get("is_test")),
+    )
+    items = _quote_items(db, quote_id)
+    items_by_id = {it.id: it for it in items}
+    prices = _prices(db)
+    markup = float(quote.material_markup if quote.material_markup is not None else 5.0)
+    return _drawing_out(d, items_by_id, prices, markup)
+
+
 @router.post("/quotes/{quote_id}/drawings", response_model=list[QuoteDrawingOut])
 async def upload_quote_drawings(
     quote_id: str,
