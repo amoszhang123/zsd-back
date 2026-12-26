@@ -456,3 +456,153 @@ def make_sheet_view_plate(board, step_path, out_png, W=800, H=458,
            font=_font(9.5), fill=(40, 40, 40))
     img.save(out_png)
     return (W, H)
+
+
+# ---------------------------------------------------------------- 宽板版式（A4 竖向单页，品字型三视图）
+def make_sheet_view_wide(board, step_path, out_png, W=800, H=470,
+                         front_cap="", top_cap="", front_title=""):
+    """宽板（L ≫ W，如 215×65×12 脚杯座2）A4 竖向单页的紧凑品字三视图：
+      左上：俯视（+Z 面 X-Y，按 board.outline2d 实际轮廓 + 孔口倒角/沉孔/M8/M16 双圆）；
+      左下：前视（-Y 面 X-Z，板厚 12 放大 3× 示意，虚线为沉孔/通孔）；
+      右上：轴测（STEP HLR 消隐）+ XYZ 轴标；底部提示行。
+      画布 800×470 px → 嵌入加工单约 737 px 宽（≈195 mm）。
+    """
+    L, W_, T = float(board.L), float(board.W), float(board.T)
+    feats = board.features or []
+    cbores = [g for g in feats if g.get("kind") == "cbore"]
+    holes = [g for g in feats if g.get("kind") == "hole"]
+    poly = getattr(board, "outline2d", None)
+
+    img = Image.new("RGB", (W, H), "white")
+    d = ImageDraw.Draw(img)
+    BK = (0, 0, 0)
+    GY = (90, 90, 90)
+    DK = (30, 30, 30)
+
+    # ---------------- 俯视（+Z 面，X-Y）：左上大图
+    S1 = 2.45
+    tx, ty = 60.0, 74.0
+    tw, th = L * S1, W_ * S1
+
+    def TX(xp):
+        return tx + (xp + L / 2.0) * S1
+
+    def TY(yp):
+        return ty + (W_ / 2.0 - yp) * S1
+
+    if poly:
+        pts = [(TX(px), TY(py)) for px, py in poly]
+        d.line(pts + [pts[0]], fill=BK, width=2)
+    else:
+        d.rectangle([tx, ty, tx + tw, ty + th], outline=BK, width=2)
+    for g in cbores:
+        cx, cy = TX(g["x"]), TY(g["y"])
+        r1 = g["d"] / 2.0 * S1
+        r2 = g.get("d2", 0.0) / 2.0 * S1
+        d.ellipse([cx - r1, cy - r1, cx + r1, cy + r1], outline=BK, width=2)
+        if r2 > 0.3:
+            d.ellipse([cx - r2, cy - r2, cx + r2, cy + r2], outline=BK, width=1)
+    for g in holes:
+        cx, cy = TX(g["x"]), TY(g["y"])
+        r = g["d"] / 2.0 * S1
+        if g["d"] > 10.0:
+            # M16 底孔 Φ14，两端口 C1 → 外圆 Φ16（倒角口）
+            r1 = (g["d"] / 2.0 + 1.0) * S1
+            d.ellipse([cx - r1, cy - r1, cx + r1, cy + r1], outline=BK, width=1)
+        d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=BK, width=2)
+        if g["d"] <= 7.0:
+            # M8 螺纹公称 Φ8 细线圆
+            rt = 4.0 * S1
+            d.ellipse([cx - rt, cy - rt, cx + rt, cy + rt], outline=GY, width=1)
+    # 轴 X/Y（过中心）
+    tcx, tcy = TX(0.0), TY(0.0)
+    _arrow(d, (tcx, tcy), (tx + tw + 34, tcy), fill=DK, width=1, head=9)
+    _arrow(d, (tcx, tcy), (tcx, ty - 26), fill=DK, width=1, head=9)
+    d.text((tx + tw + 38, tcy - 10), "X", font=_font(17), fill=BK)
+    d.text((tcx + 7, ty - 50), "Y", font=_font(17), fill=BK)
+    d.text((tcx + 5, tcy + 5), "0", font=_font(10), fill=(60, 60, 60))
+    for lab, yy in (("+%.1f" % (W_ / 2), ty), ("0.00", tcy), ("-%.1f" % (W_ / 2), ty + th)):
+        d.line([(tx - 12, yy), (tx, yy)], fill=GY, width=1)
+        d.text((tx - 15 - d.textlength(lab, font=_font(11)), yy - 7), lab, font=_font(11), fill=BK)
+    for lab, xx in (("-%.1f" % (L / 2), tx), ("0.00", tcx), ("+%.1f" % (L / 2), tx + tw)):
+        d.line([(xx, ty + th), (xx, ty + th + 7)], fill=GY, width=1)
+        wl = d.textlength(lab, font=_font(11))
+        d.text((xx - wl / 2.0, ty + th + 9), lab, font=_font(11), fill=BK)
+    d.text((14, 8), "俯视（+Z 沉孔面）X-Y　S=2.45px/mm", font=_font(11), fill=GY)
+
+    # ---------------- 前视（X-Z，-Y 面看）：左下，Z 向放大 3× 示意
+    S2 = 2.45
+    SZ = 3.0
+    fx, fy = tx, 330.0
+    fw, fh = L * S2, T * S2 * SZ
+    d.rectangle([fx, fy, fx + fw, fy + fh], outline=BK, width=2)
+
+    def FX(xp):
+        return fx + (xp + L / 2.0) * S2
+
+    # 孔投影：沉孔（Φ11 从顶面向下 6.8 + Φ6.6 通）、M8/M16 通孔
+    for g in cbores:
+        cx = FX(g["x"])
+        r1 = g["d"] / 2.0 * S2
+        r2 = g.get("d2", 0.0) / 2.0 * S2
+        zc = fy + 6.8 * S2 * SZ
+        for sgn in (-1, 1):
+            _dash(d, (cx + sgn * r1, fy), (cx + sgn * r1, zc), fill=GY, width=1, dash=4, gap=2)
+            _dash(d, (cx + sgn * r2, zc), (cx + sgn * r2, fy + fh), fill=GY, width=1, dash=4, gap=2)
+        _dash(d, (cx - r1, zc), (cx + r1, zc), fill=GY, width=1, dash=4, gap=2)
+        _dashdot(d, (cx, fy - 5), (cx, fy + fh + 5), fill=GY, width=1)
+    for g in holes:
+        cx = FX(g["x"])
+        r = g["d"] / 2.0 * S2
+        for sgn in (-1, 1):
+            _dash(d, (cx + sgn * r, fy), (cx + sgn * r, fy + fh), fill=GY, width=1, dash=4, gap=2)
+        _dashdot(d, (cx, fy - 5), (cx, fy + fh + 5), fill=GY, width=1)
+    # 轴 X/Z
+    fcx, fcy = FX(0.0), fy + fh / 2.0
+    _arrow(d, (fcx, fcy), (fx + fw + 14, fcy), fill=DK, width=1, head=8)
+    _arrow(d, (fcx, fcy), (fcx, fy - 22), fill=DK, width=1, head=8)
+    d.text((fx + fw + 18, fcy - 9), "X", font=_font(16), fill=BK)
+    d.text((fcx + 7, fy - 44), "Z", font=_font(16), fill=BK)
+    for lab, yy in (("0.00", fy), ("-12.0", fy + fh)):
+        d.line([(fx - 10, yy), (fx, yy)], fill=GY, width=1)
+        d.text((fx - 13 - d.textlength(lab, font=_font(11)), yy - 7), lab, font=_font(11), fill=BK)
+    d.text((14, 300), "前视（-Y 面）X-Z（厚度向放大 3× 示意）", font=_font(11), fill=GY)
+    if front_cap:
+        d.text((14, 424), front_cap, font=_font(10), fill=GY)
+    if top_cap:
+        d.text((14, 440), top_cap, font=_font(10), fill=GY)
+
+    # ---------------- 轴测（STEP HLR）+ XYZ 轴：右上
+    box = (612.0, 40.0, 792.0, 266.0)
+    edges = iso_edges(step_path, rot="none")
+    if edges:
+        us = [p[0] for e in edges for p in e]
+        vs = [p[1] for e in edges for p in e]
+        umin, umax, vmin, vmax = min(us), max(us), min(vs), max(vs)
+        bx0, by0, bx1, by1 = box
+        sc = min((bx1 - bx0 - 10) / max(umax - umin, 1e-6),
+                 (by1 - by0 - 10) / max(vmax - vmin, 1e-6))
+        ocx, ocy = (umin + umax) / 2.0, (vmin + vmax) / 2.0
+        pcx, pcy = (bx0 + bx1) / 2.0, (by0 + by1) / 2.0
+
+        def U(u, v):
+            return (pcx + (u - ocx) * sc, pcy - (v - ocy) * sc)
+
+        for e in edges:
+            d.line([U(p[0], p[1]) for p in e], fill=BK, width=1, joint="curve")
+        # XYZ 轴方向标（轴测下方空白）
+        lx0, ly0 = 650.0, 314.0
+        LA = 30.0
+        for dv, nm in (((0.707, -0.408), "X"), ((0.707, 0.408), "Y"), ((0.0, 1.0), "Z")):
+            ex, ey = lx0 + dv[0] * LA, ly0 - dv[1] * LA
+            _arrow(d, (lx0, ly0), (ex, ey), fill=DK, width=2, head=8)
+            d.text((ex + (4 if dv[0] > 0.3 else -3), ey - 8), nm, font=_font(13), fill=BK)
+        d.text((612.0, 334.0), "轴测（参考）＋ XYZ 轴　Z 顶面 = 0.00", font=_font(10), fill=GY)
+
+    # ---------------- 底部提示行
+    d.text((12, H - 22),
+           "核对程序单后再加工，有疑问及时沟通；首件试切确认 S/F/刀补/孔深　｜　"
+           "双圆=沉孔 Φ11/Φ6.6（深6.8）；细圆=M8/M16螺纹；虚线=前视孔投影；mm，G54 X/Y 分中 Z 顶零",
+           font=_font(9), fill=(40, 40, 40))
+    img.save(out_png)
+    return (W, H)

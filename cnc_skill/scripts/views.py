@@ -988,15 +988,19 @@ def _draw_generic_plate(board, out_png):
     tx = 650
     d.text((tx, 120), "尺寸：L %.1f × W %.1f × T %.1f" % (L, Wd, T), font=f11, fill=BLACK)
     d.text((tx, 142), "外形/孔位取自 STEP（x,y 中心对称）", font=f9, fill=GREY)
+    def _feat_key(g):
+        if g.get("label"):
+            return g["label"]
+        if g.get("kind") == "cbore":
+            return "沉孔 Φ%.1f / Φ%.1f" % (g["d"], g.get("d2", 0))
+        return "孔 Φ%.1f" % g["d"]
+
     grp = {}
     for g in feats:
         k = g.get('kind')
-        if k == 'cbore':
-            key = "沉孔 Φ%.1f / Φ%.1f" % (g['d'], g.get('d2', 0))
-        elif k in ('hole', 'circle'):
-            key = "孔 Φ%.1f" % g['d']
-        else:
+        if k not in ('cbore', 'hole', 'circle'):
             continue
+        key = _feat_key(g)
         grp[key] = grp.get(key, 0) + 1
     yy = 176
     d.text((tx, yy), "孔规格（%d 处）：" % len([g for g in feats if g.get('kind') in ('hole', 'cbore')]),
@@ -1011,8 +1015,7 @@ def _draw_generic_plate(board, out_png):
         # 逐孔坐标（G54 分中坐标）
         _cs = ["(%.2f, %.2f)" % (g["x"], g["y"]) for g in feats
                if g.get("kind") in ("hole", "cbore", "circle")
-               and (("沉孔 Φ%.1f / Φ%.1f" % (g["d"], g.get("d2", 0))) if g["kind"] == "cbore"
-                    else ("孔 Φ%.1f" % g["d"])) == k]
+               and _feat_key(g) == k]
         _line = ""
         for _c in _cs:
             if _line and len(_line) + len(_c) + 2 > 30:
@@ -1040,9 +1043,13 @@ def _draw_generic_plate(board, out_png):
             yy += 18
     if rects and yy < 600:
         d.text((tx, yy), "虚线带 = 水平孔顶视投影", font=f9, fill=GREY)
-    d.text((24, 636), "注：水平孔/侧孔见右侧列表（三装夹）；螺纹攻丝列人工工步；"
-           "红色十字 = 小孔中心。单位 mm。", font=f9, fill=GREY)
-    d.text((24, 656), "红色十字 = 小孔中心标记；双圆 = 沉孔（大圆沉孔/小圆底孔）。",
+    if sides:
+        d.text((24, 636), "注：水平孔/侧孔见右侧列表；螺纹攻丝按加工单人工工步；"
+               "红色十字 = 小孔中心；单位 mm。", font=f9, fill=GREY)
+    else:
+        d.text((24, 636), "注：坐标为中心分中坐标（G54 X/Y 分中、Z 顶零）；螺纹攻丝按加工单人工工步；"
+               "红色十字 = 小孔中心；单位 mm。", font=f9, fill=GREY)
+    d.text((24, 656), "双圆 = 沉孔（大圆沉孔 / 小圆底孔）；细圆 = 螺纹底孔/公称；外轮廓按 STEP 实测。",
            font=f9, fill=GREY)
     img.save(out_png)
     bad = d.audit()

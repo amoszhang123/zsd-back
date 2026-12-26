@@ -710,6 +710,72 @@ def main():
             fails.append("气缸固定板1 仿真未抓到故障注入（Φ5.5 螺旋铣浅 1.4mm 应报遗漏）")
         print("气缸固定板1 真空吸盘+端面立装 / Φ5.5 改 D4精光螺旋铣留0.10膜（无中心钻/钻头）/ 沉孔粗末圈整圆·精孔中心下刀 / "
               "外形刀心轨迹 R4.1·R4.0（无 G41）/ 内角 R1.5 / 单 S / M5 Z-13.66 / 人工攻丝 / 仿真 0/0 + 3 注入 通过")
+
+        # ---- 第 21 项：TMC2400-09M-A01-002-003-B 脚杯座2（SUS303 215×65×12，吸盘 OP10 + 翻面 OP20）----
+        # 口径：9 组 STEP 核销；3×(Φ6.6+Φ11↓6.8)、4×M8-Φ6.8、M16-Φ14+C1；全孔/外形留 0.30 底膜翻滚面去膜；
+        # 外形刀心轨迹 R5.2/R5.0 四角 C2 无 G41/G40；手攻 M8×4/M16×1；仿真 OP20 翻面链式与 STEP 0/0/0。
+        _pf = load_spec(os.path.join(HERE, "specs", "foot2.py"))
+        if _pf.check():
+            fails.append("脚杯座2 spec 自检不过：%s" % _pf.check()[:2])
+        if _pf.mode != "table" or _pf.offset_via != "direct" or _pf.coord != "G54":
+            fails.append("脚杯座2 应为 table+direct+G54")
+        if sorted(_pf.manual) != ["tap_m16", "tap_m8"]:
+            fails.append("脚杯座2 人工工步应为 tap_m8/tap_m16")
+        if [o.tool for o in _pf.jobs[0].ops] != [24, 1, 7, 8, 9, 10, 11, 18]:
+            fails.append("脚杯座2 OP10 刀序不对：%s" % [o.tool for o in _pf.jobs[0].ops])
+        if [o.tool for o in _pf.jobs[1].ops] != [24, 18, 21, 22]:
+            fails.append("脚杯座2 OP20 刀序不对：%s" % [o.tool for o in _pf.jobs[1].ops])
+        if len(_pf.cover) != 9:
+            fails.append("脚杯座2 STEP 核销应 9 组：%d" % len(_pf.cover))
+        _nf = mk_nc.gen(_pf)
+        if sorted(_nf) != ["O0010.nc", "O0020.nc"]:
+            fails.append("脚杯座2 应 2 支程序：%s" % sorted(_nf))
+        _tf0, _tf1 = _nf["O0010.nc"], _nf["O0020.nc"]
+        for pat in ("G1 Z0. F250.", "G99 G81 Z-2.00 R2. F100.",
+                    "G3 I-0.300 J0. Z-12.70 F180.", "G3 I-0.400 J0. Z-12.70 F180.",
+                    "G3 I-1.400 J0. Z-6.70 F300.", "G3 I-2.900 J0. Z-12.60 F280.",
+                    "G3 I-1.500 J0. F300.", "G3 I-3.000 J0. F300.",
+                    "G1 Z-3.17 F250.", "G1 Z-6.35 F250.",
+                    "G2 X-111.177 Y34.177 I5.200 J0.000",
+                    "G2 X-111.036 Y34.036 I5.000 J0.000",
+                    "G2 I0. J-5.500 F150.", "G2 I0. J-7.000 F150.",
+                    "G1 Z-1.00 F120."):
+            if pat not in _tf0:
+                fails.append("脚杯座2 O0010 缺行：%s" % pat)
+        for pat in ("G1 Z0. F250.", "G2 I0. J-3.300 F150.", "G2 I0. J-3.400 F150.",
+                    "G2 I0. J-7.000 F150.", "(=== REN GONG: TAP_M8", "(=== REN GONG: TAP_M16"):
+            if pat not in _tf1:
+                fails.append("脚杯座2 O0020 缺行：%s" % pat)
+        if "G41" in _tf0 + _tf1 or "G40 G1" in _tf0 + _tf1:
+            fails.append("脚杯座2 外形应刀心轨迹直出（不得有 G41/G40）")
+        if "G83" in _tf0 + _tf1 or "G81" in _tf1:
+            fails.append("脚杯座2 不得用 G83/G81 钻孔循环（仅 T1 中心钻 G81 点孔）")
+        if _tf0.count("G3 I-0.400 J0. Z-12.70 F180.") != 4 or _tf0.count("G3 I-0.300 J0. Z-12.70 F180.") != 3:
+            fails.append("脚杯座2 Φ6.8×4 / Φ6.6×3 螺旋铣深度/数量不对")
+        for _txt in (_tf0, _tf1):
+            if "S5000 M03" in _txt or "#5241" in _txt or "G52" in _txt or "M01" in _txt or "[K:" in _txt:
+                fails.append("脚杯座2 NC 不应有 S5000/宏/G52/M01/段标记")
+        if len([l for l in _tf0.split("\n") if l.startswith("S") and l.endswith(" M03")]) != 8 or \
+                len([l for l in _tf1.split("\n") if l.startswith("S") and l.endswith(" M03")]) != 2:
+            fails.append("脚杯座2 每把刀应只输出 1 个工艺 S")
+        if chk_nc.audit_frame(_pf, _nf, verbose=False) or chk_nc.audit_syntax(_pf, _nf, verbose=False):
+            fails.append("脚杯座2 坐标系/语法审计失败")
+        _mef, _mhf = chk_nc.audit_manual(_pf, _nf, verbose=False)
+        if _mef or sorted(_mhf) != ["tap_m16", "tap_m8"]:
+            fails.append("脚杯座2 人工终检不对：err=%s hit=%s" % (_mef, _mhf))
+        _ef = _sim.verify(_pf, _nf, verbose=False)
+        if _ef:
+            fails.append("脚杯座2 仿真验证未通过：%s" % _ef[:2])
+        # 故障注入：T7 Φ6.8 螺旋铣全部压浅到 Z-9.50（应留 2.5mm 残料）→ 翻面后与 STEP 比对应报残留
+        import re as _re_s
+        _a = _tf0.index("(=== T7"); _b = _tf0.index("(=== T8", _a)
+        _blk = _re_s.sub(r"(G3 I-0\.400 J0\. Z)-[\d.]+", r"\1-9.50", _tf0[_a:_b])
+        _badf = dict(_nf)
+        _badf["O0010.nc"] = _tf0[:_a] + _blk + _tf0[_b:]
+        if not any("漏" in x for x in _sim.verify(_pf, _badf, verbose=False)):
+            fails.append("脚杯座2 仿真未抓到故障注入（Φ6.8 螺旋铣压浅到 Z-9.50 应报遗漏）")
+        print("脚杯座2 吸盘+翻面 / 0.30 底膜 / Φ6.6·Φ6.8·Φ11·Φ14 螺旋铣 / 外形刀心 R5.2·R5.0 四角C2 / "
+              "两面倒角 C0.5·C1 / 人工 M8·M16 / 仿真 0/0/0 + 故障注入 通过")
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -719,7 +785,7 @@ def main():
         for f in fails:
             print("  !", f)
         sys.exit(1)
-    print("自检全部通过（%d 项基线）" % 20)
+    print("自检全部通过（%d 项基线）" % 21)
 
 
 if __name__ == "__main__":

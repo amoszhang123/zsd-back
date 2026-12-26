@@ -747,3 +747,13 @@ SPEC = Board(
     BLADE mill55≥12、备注/装夹基准/工件设定/孔位表/首检④⑨/程序行全部回「吸盘+D4螺旋铣留0.10膜」；selftest 第20项
     改断言（无 G83/T17/T1 in O0010、4 孔 Z-9.90 螺旋、8 个 S、mill→cbore 次序、深处故障注入）；单页 849pt 缩放 0.949、
     0 溢出。v0.3.28 → **v0.3.29**。
+
+88. **2026-12-26 TMC2400-09M-A01-002-003-B 脚杯座2（SUS303 215×65×12，吸盘 OP10 + 翻面 OP20）**：
+    `specs/foot2.py`（table+direct：OP10 8 工步 T24/T1/T7/T8/T9/T10/T11/T18；OP20 4 工步
+    T24 face_back / T18 cham_back / T21 tap_m8 / T22 tap_m16 人工）；全部孔用 D6/D8 螺旋铣
+    （Φ6.6×3、Φ6.8×4、Φ11 沉孔×3、Φ14×1；0.30 底膜 Z-12.70）；外形 `_offset_loop` R5.2/R5.0 四角 C2；
+    两面倒角 C0.5/C1；sim `xfer=dict(flip_y=0,flip_z=12)` + `_xf20(x,y,z)=(x,-y,z-24)` 首次 0/0/0；
+    25.4 min；`xlsx/mk_xlsx_foot2.py`（A4 竖向单页 NX 范本，12 行工步，793 pt，0 溢出）；
+    `view_sheet.make_sheet_view_wide`（800×470 宽板三视图：俯视/前视厚度放大 3×/轴测+XYZ 轴）；
+    `views._draw_generic_plate` 支持 `label` 分组与坐标；`spec.MANUAL_LABEL` 加 tap_m16；
+    `selftest` 第 21 项（含故障注入 T7 Φ6.8 压浅 Z-9.50 报漏）；v0.3.29 → **v0.3.30**。
