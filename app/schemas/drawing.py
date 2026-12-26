@@ -86,6 +86,9 @@ class ProgramTaskOut(BaseModel):
     step_count: int = 0
     pdf_files: list[str] = []
     step_files: list[str] = []
+    # 与 pdf_files / step_files 下标一一对应的资料记录 id（编程页点击标签下载原文件用）
+    pdf_drawing_ids: list[int] = []
+    step_drawing_ids: list[int] = []
     # 最近一次 AI 出程序任务：状态 / 失败原因 / 产物（done 时才有）
     ai_status: str = ""
     ai_job_id: int | None = None

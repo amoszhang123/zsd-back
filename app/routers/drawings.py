@@ -565,7 +565,7 @@ def program_tasks(db: Session = Depends(get_db)):
     )
     # 一个工单一个桶，桶里按类型分文件名；合同号取该工单第一条资料的（正常都相同）
     files: dict[str, dict] = defaultdict(
-        lambda: {"pdf": [], "3d": [], "all": 0, "contract": ""}
+        lambda: {"pdf": [], "3d": [], "pdf_ids": [], "step_ids": [], "all": 0, "contract": ""}
     )
     for r in rows:
         if not r.order_id:
@@ -576,8 +576,10 @@ def program_tasks(db: Session = Depends(get_db)):
             bucket["contract"] = r.contract_id
         if r.kind == KIND_PDF:
             bucket["pdf"].append(r.original_name)
+            bucket["pdf_ids"].append(r.id)
         elif r.kind == KIND_3D:
             bucket["3d"].append(r.original_name)
+            bucket["step_ids"].append(r.id)
 
     eligible = {
         oid: b for oid, b in files.items() if b["pdf"] and b["3d"]
@@ -627,6 +629,8 @@ def program_tasks(db: Session = Depends(get_db)):
         data["step_count"] = len(b["3d"])
         data["pdf_files"] = b["pdf"]
         data["step_files"] = b["3d"]
+        data["pdf_drawing_ids"] = b["pdf_ids"]
+        data["step_drawing_ids"] = b["step_ids"]
         job = ai_latest.get(o.id)
         if job:
             data["ai_status"] = job.status or ""
@@ -876,4 +880,30 @@ def step_3d_content(drawing_id: int, db: Session = Depends(get_db)):
         media_type="application/octet-stream",
         filename=row.original_name or path.name,
         content_disposition_type="inline",
+    )
+
+
+@router.get("/{drawing_id}/download")
+def download_drawing(drawing_id: int, db: Session = Depends(get_db)):
+    """下载资料原始文件（PDF 图纸 / STEP / 3D / 其它），保留原文件名。
+
+    编程页「资料文件」列的 PDF / STEP 标签点击下载走这里；文件定位与 3D 视图、
+    图纸打印同一条路径（本地热缓存 → OSS 回源），合同结案清本地后仍可下载。
+    """
+    row = (
+        db.query(DrawingFile)
+        .filter(scoped(db, DrawingFile), DrawingFile.id == drawing_id)
+        .first()
+    )
+    if not row:
+        raise HTTPException(404, "资料文件不存在")
+    data = {**_out(row), "local_path": row.local_path or ""}
+    path = _resolve_drawing(data)
+    if not path or not path.exists():
+        raise HTTPException(404, "资料文件本地与云端都取不到，请重新上传合同资料")
+    return FileResponse(
+        path,
+        media_type="application/octet-stream",
+        filename=row.original_name or path.name,
+        content_disposition_type="attachment",
     )
