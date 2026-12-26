@@ -47,6 +47,9 @@ CNC_DIR = ROOT_DIR / "cnc_skill"
 SCRIPTS = CNC_DIR / "scripts"
 
 MAX_ROUNDS = 30
+# 模型只输出文字、没调用任何工具时（常见于把单轮 8192 输出额度耗在长篇推演上），
+# 不立刻判失败：丢回一句「立即行动」再给的机会（最多重试这么多次）
+MAX_NO_TOOL_RETRY = 2
 DEADLINE_SECONDS = 15 * 60
 RUN_TIMEOUT = 180
 MAX_PDF_CHARS = 60_000
@@ -367,6 +370,7 @@ _AGENT_RULES = """你是工厂 ERP 后端的 CNC 编程 Agent。任务：根据�
 重要：
 - **字段参考与模板已预附在首条用户消息里**（`references/spec-reference.md` 与 `scripts/specs/_template.py`），**不要**再调 read_skill_file 读这两份；已附过的 PDF 页也不要读第二遍。
 - **板类件即使有上百个孔也用普通 Board（`mode="plate"`）**：`holes`/`slots`/`side_holes` 是列表，可以放任意多个；`mode="table"`（表驱动）只用于带悬臂立板/多级台阶/非板类结构的复合件，不要因为「孔多」就改成 table。
+- **每轮必须调用工具，正文最多 2~3 句**：不要把单轮输出额度耗在长篇推演孔位对应/体积算式/自我辩论上（单轮上限 8192 tokens，写满即被截断、白跑一轮）；孔位直接照 STEP 实测清单写进 spec，对不对交给 run_cnc 的 STEP 核对与体积反算。每一轮（除最终 finish/fail）都必须带 tool_call。
 - **用最少步骤开工**：读完订单/图纸文字后，最多再 read_skill_file 看 1 个最相近的样例 spec，然后**必须立刻 write_spec 写一版初版**（写错 run_cnc 会报错，靠它迭代，不要靠继续翻文档）。`scripts/xlsx/*.py` 不用读（加工单由后端自动生成）。重复调用同一工具/参数第 2 次只回提示、连续第 3 次判定死循环中止；read_skill_file 实际读取累计超过 10 次或连续 12 轮仍没写 spec 也会中止。
 - **run_cnc 失败是正常迭代，不是回去翻文档的信号**：工具返回开头的【关键报错】就是原因，直接据此用 write_spec 改 spec 后重跑 run_cnc。失败后**不要**再 read_skill_file 重读已看过的文档/示例（会只回「已读过」并直接给回上次报错）。常见报错对应：`offset_via='macro'`/`coord` 冲突→改 `coord="G55"` 或 `offset_via="g52"`；`spec 自检不通过`→按 `-` 列出的字段改；**STEP 体积偏差**→ spec 的孔/槽/倒角/外形和客户 3D 不一致：偏小说明漏孔/孔径或孔深偏小（Hole 只能表示贯穿圆孔，盲孔/沉孔/沉头倒角要用 pockets/slots，图纸上的不通孔不能当通孔写），偏大说明多写孔或外形少减；`NC 检查`/`人工工步`→按列出条目改字段/参数；缺刀具→换 spec 支持的规格或用 table 模式。
 - **攻丝默认人工（厂规，skill 的 SKILL.md 同款规则；任意螺纹规格都支持人工）**：新写的 spec 只要存在螺纹孔（顶面 `Hole(thread=…)` 或端面 `SideHole(thread=…)`），必须把对应的攻丝工步写进 `manual`（顶面写 `tap_mN`，如 `tap_m3`/`tap_m6`/`tap_m5`，或用前缀 `"tap"` 汇总全部顶面攻丝；端面写 `side_tap`；只写本件实际存在的攻丝代号——**M3/M6 等任意规格都合法，不再受丝锥刀库 M4/M5/M8 限制**），程序只钻底孔、攻丝留给人工，加工单对应行标【人工】；底孔直径须在钻头表里（M3→Φ2.5、M4→Φ3.3、M5→Φ4.2、M6→Φ5.0、M8→Φ6.8）。除非用户当次明确要求机加工攻丝。若 run_cnc 报「刀库无 M… 丝锥」说明漏写了 manual，补上对应 `tap_mN` / `side_tap` 重跑即可。
@@ -496,6 +500,7 @@ class ProgramAgent:
         self.fail_reason = ""
         self.summary = ""
         self.rounds = 0
+        self.no_tool_rounds = 0
         self.usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0}
         self.events: list[dict] = []
         self.messages: list[dict] = []
@@ -632,7 +637,8 @@ class ProgramAgent:
             "【孔位依据】PDF 文字层缺孔位坐标（只有尺寸线/零散数字）时，用上面 STEP 实测的竖直圆柱清单定位每个孔："
             "中心 (X,Y) 即孔位坐标，Φ 与 Z 范围/深决定孔型（贯穿/盲孔/沉头），再对照图纸文字定孔径/螺纹/数量语义"
             "（例如 Φ6.8 + 图纸写 M8 = M8 底孔，人工攻丝写 tap_m8；Φ14 + 图纸写 M16 = M16 底孔，人工攻丝写 tap_m16）。"
-            "圆弧跨度 <330° 的是圆角/弧面，不是孔。只有 STEP 清单也没有可用孔位且图纸读不出时才 fail。"
+            "圆弧跨度 <330° 的是圆角/弧面，不是孔。图纸文字与 STEP 实测的孔型/深度冲突时（如写「贯穿」但 STEP 是盲孔/阶梯孔），"
+            "按 STEP 实测写 Hole/Pocket 并在 notes 记冲突，不要停在推演。只有 STEP 清单也没有可用孔位且图纸读不出时才 fail。"
         )
         blocks: list[str] = []
         budget = MAX_PDF_CHARS
@@ -702,6 +708,10 @@ class ProgramAgent:
         )
         if sample_hint:
             parts.append(sample_hint)
+        parts.append(
+            "【输出要求】每轮正文最多 2~3 句，直接调用工具（write_spec / run_cnc / …），"
+            "不要长篇推导孔位或体积（这些由 run_cnc 的 STEP 核对反馈）；只输出文字不调工具会被打回。"
+        )
         return "\n\n".join(parts)
 
     def _prefilled_hint(self, name: str, args: dict) -> str:
@@ -1041,15 +1051,39 @@ class ProgramAgent:
                         for tc in tool_calls
                     ],
                 })
-                assistant_msg: dict = {"role": "assistant", "content": message.get("content") or ""}
-                if tool_calls:
-                    assistant_msg["tool_calls"] = tool_calls
-                self.messages.append(assistant_msg)
-
                 if not tool_calls:
+                    # 模型只说话不调工具（单轮 8192 tokens 常被长篇推演耗光被截断）：
+                    # 不立刻判死，丢掉长独白、催它直接调工具，连续 MAX_NO_TOOL_RETRY 次才失败
+                    self.no_tool_rounds += 1
+                    finish_reason = str(message.get("finish_reason") or "")
+                    text = str(message.get("content") or "")
+                    if self.no_tool_rounds <= MAX_NO_TOOL_RETRY:
+                        short = text[:300] + "…（后略）" if len(text) > 300 else text
+                        self.messages.append({
+                            "role": "assistant",
+                            "content": (short or "（无正文）") + "\n\n（上一轮只有文字分析、未调用任何工具，已丢弃其余独白）",
+                        })
+                        self.messages.append({
+                            "role": "user",
+                            "content": (
+                                "【立即行动】上一轮没有调用任何工具就结束了"
+                                + ("（输出达到单轮上限被截断）" if finish_reason in ("length", "max_tokens") else "")
+                                + "。不要再长篇推演或反复自问自答：现在直接调用工具——"
+                                "用 write_spec 写一版 spec（孔位照 STEP 实测清单填，对不对交给 run_cnc 校验反馈），"
+                                "或最多再调用一次 read_pdf_page / read_skill_file，"
+                                "或确认不适用时直接调用 fail。正文最多 1~2 句。"
+                            ),
+                        })
+                        self._save_log()
+                        continue
                     raise self._error(
-                        f"AI 没调用 finish 就结束输出：{_clean(message.get('content'), 160) or '（空）'}"
+                        f"AI 连续 {self.no_tool_rounds} 轮没调用任何工具就结束输出"
+                        f"（{finish_reason or '无 finish_reason'}）：{_clean(text, 160) or '（空）'}"
                     )
+                self.no_tool_rounds = 0
+                assistant_msg: dict = {"role": "assistant", "content": message.get("content") or ""}
+                assistant_msg["tool_calls"] = tool_calls
+                self.messages.append(assistant_msg)
 
                 for tc in tool_calls:
                     fn = tc.get("function") or {}

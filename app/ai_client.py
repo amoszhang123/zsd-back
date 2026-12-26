@@ -145,11 +145,14 @@ def chat_raw(
         payload["tool_choice"] = tool_choice
     data = _post_retry(payload, timeout)
     try:
-        message = data["choices"][0]["message"]
+        choice = data["choices"][0]
+        message = choice["message"]
     except (KeyError, IndexError, TypeError) as exc:
         raise LlmError("模型响应结构异常：缺少 choices[0].message") from exc
     if not isinstance(message, dict):
         raise LlmError("模型响应结构异常：message 不是对象")
+    # 调用方用它判断「输出被 max_tokens 截断」(finish_reason == "length" / "max_tokens")
+    message["finish_reason"] = str(choice.get("finish_reason") or "")
     return message, _usage_of(data)
 
 
