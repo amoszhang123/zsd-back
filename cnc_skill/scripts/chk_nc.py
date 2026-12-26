@@ -26,6 +26,14 @@ def _lim(board):
     # 端面孔/通孔的钻尖会深于板厚：下限按 spec 里最深的孔放，不要一刀切 -T-4
     if board.side_holes:
         zlo = min(zlo, -max(h.axis_len for h in board.side_holes) - 2.0)
+    # 顶面贯穿孔 G83 的 Z 是钻尖位置：再预留 118° 钻尖长度 + flange（约 0.601*r）
+    _tip = 0.0
+    for h in getattr(board, "holes", []) or []:
+        _tip = max(_tip, h.r / math.tan(math.radians(59.0)))
+    for sl in getattr(board, "slots", []) or []:
+        _tip = max(_tip, sl.r / math.tan(math.radians(59.0)))
+    if _tip > 0:
+        zlo = min(zlo, -(board.T + float(getattr(board, "flange", 0.5)) + _tip + 1.0))
     # 刀段开头 G90 G00 G43 Z70. Hxx 是安全高度，上限要容得下它
     return ((-m - 15.0, b[0] + m), (-m - 15.0, b[1] + m), (zlo, 80.0))
 

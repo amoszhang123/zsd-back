@@ -45,6 +45,9 @@ MANUAL_LABEL = {
     "tap_m4":     "M4 攻丝",
     "drill_plain": "光孔钻孔",
     "cham_plain": "光孔口倒角",
+    "drill_m16": "M16 底孔（顶面）",
+    "cham_m16": "M16 孔口倒角",
+    "tap_m16": "M16 攻丝（顶面）",
     "seat":       "沉窝铣",
     "seat_drill": "沉窝底孔钻",
     "slot":       "槽铣",
@@ -62,6 +65,9 @@ MANUAL_LABEL = {
 MANUAL_DEPS = {
     "tap_m5":     ("drill_m5",),
     "tap_m4":     ("drill_m4",),
+    "tap_m8":     ("drill_m8",),
+    "tap_m16":    ("drill_m16",),
+    "cham_m16":   ("drill_m16",),
     "side_tap":   ("side_drill",),
     "ream":       ("drill_h7",),
     "seat_drill": ("seat",),
@@ -169,6 +175,7 @@ class Hole:
     r: float
     thread: float = 0.0          # 0 = 光孔；5.0 = M5
     ream: float = 0.0            # >0 表示配合孔：先钻 (2r - 2*ream) 再铰到 2r（H7 类）
+    cham: float = 0.0            # 孔口倒角单独指定（如图纸标 C1）；0 = 用 Board.deburr
 
     @property
     def dia(self) -> float:

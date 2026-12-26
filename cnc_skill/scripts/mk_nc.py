@@ -19,7 +19,7 @@ import tools
 
 # 刚性攻丝螺距表（粗牙）。F = S * P，S 固定 400。
 # 原来 op_end() 把 F 写死 320，只对 M5 P0.8 成立；M4 会多走 14%，攻丝会乱牙。
-PITCH = {4.0: 0.7, 5.0: 0.8, 6.0: 1.0, 8.0: 1.25, 10.0: 1.5}
+PITCH = {4.0: 0.7, 5.0: 0.8, 6.0: 1.0, 8.0: 1.25, 10.0: 1.5, 16.0: 2.0}
 
 
 def tap_feed(thread, s=400):
@@ -358,7 +358,23 @@ def op10(board, prog="O0010"):
     sl_w = sl[0].width if sl else 0.0
     cb_w = cb[0].width if cb else 0.0
 
-    tb_cb = tools.flat(cb_w, fine=False) if cb else None
+    cb_orbit = None                  # 无等径平底刀时的圆沉窝插补参数 (刀径, 轨迹半径)
+    tb_cb = None
+    if cb:
+        try:
+            tb_cb = tools.flat(cb_w, fine=False)
+        except KeyError:
+            # 沉窝直径不在平底刀表（如 Φ11）：全部是圆沉窝时改用不大于孔径的最大平底刀
+            # 圈铣（G3 整圆插补）；刀心半径 = 沉窝半径 - 刀半径。非圆沉窝不支持。
+            if all(p.half <= 1e-9 for p in cb):
+                cands = sorted(d for d in tools.FLAT if d < cb_w - 1e-6)
+                if cands:
+                    d_cut = cands[-1]
+                    cb_orbit = (d_cut, cb[0].r - d_cut / 2.0)
+                    tb_cb = tools.flat(d_cut, fine=False)
+            if tb_cb is None:
+                raise
+    cb_tool_d = cb_orbit[0] if cb_orbit else cb_w
     # half=0 的槽其实是圆孔（沉孔底下的通孔），用钻头钻，不能按长槽铣
     sl_mill = [x for x in sl if x.half > 1e-9]
     sl_w = sl_mill[0].width if sl_mill else 0.0
@@ -416,6 +432,10 @@ def op10(board, prog="O0010"):
 
         for (d0, _thr0, _rm0), hs in order:
             tb_hd = tools.drill(d0)
+            # G83 的 Z 是「钻尖到达位置」：通孔要钻到刀尖低于板底，圆柱段才真正破口。
+            # 118° 钻头尖长 = r / tan(59°) ≈ 0.601*r；旧写法 Z=-(T+flange) 只把圆柱底
+            # 放在板底，钻尖还在板内（Φ14 差 4.2mm）→ 留下锥形余料。
+            _tip = (d0 / 2.0) / math.tan(math.radians(59.0))
             A("")
             # 钻孔段代号按「有无铰/螺纹」分流，人工时可以只放掉某一类
             if hs[0].ream > 0:
@@ -430,7 +450,7 @@ def op10(board, prog="O0010"):
             A("S3000 M3")
             A("G43 H%d Z50. M8" % tb_hd)
             A("G0 X%s Y%s" % (n(hs[0].cx), n(hs[0].cy)))
-            A("G99 G83 Z%s R2. Q3. F220." % n(z_dr))
+            A("G99 G83 Z%s R2. Q3. F220." % n(z_dr - _tip))
             for h in hs[1:]:
                 A("X%s Y%s" % (n(h.cx), n(h.cy)))
             A("G80")
@@ -459,23 +479,25 @@ def op10(board, prog="O0010"):
                 A2("G0 Z50.")
                 A2("(JIAO HOU: D%g TONG GUI QUAN CHANG GUO, ZHI GUI JIN BU GUO 2 YA)" % re_d)
 
-            if dia > 0:
+            _chams = [(getattr(h, "cham", 0.0) or dia) for h in hs]
+            if dia > 0 or any(c > 0 for c in _chams):
                 A("")
                 _ck = ("cham_h7" if hs[0].ream > 0 else
                        "cham_m%d" % int(round(hs[0].thread)) if hs[0].thread > 0
                        else "cham_plain")
                 A("(=== T%d  D8 DAO JIAO DAO  KONG KOU C%s  (Z%s) ===)  [K:%s]"
-                  % (tools.CHAMFER, n(dia, 1), n(-dia, 2), _ck))
+                  % (tools.CHAMFER, n(max(_chams), 1), n(-max(_chams), 2), _ck))
                 A("T%d M6" % tools.CHAMFER)
                 A("S7500 M3")
                 A("G43 H%d Z50. M8" % tools.CHAMFER)
-                for h in hs:
+                for h, dch in zip(hs, _chams):
                     # 刀心必须绕孔心走 (r - C) 的圆：刀缘在 Z-C 处正好切到孔口。
                     # 老写法「起点=孔心 + I0 J(r)」走的是偏心整圆，会切歪孔口（2026-12-14 修）。
-                    rc = h.r - dia
+                    # dch：该孔口倒角（Hole.cham 单独指定，否则用统一 dia）
+                    rc = h.r - dch
                     A("G0 X%s Y%s" % (n(h.cx - rc), n(h.cy)))
                     A("G0 Z3.")
-                    A("G1 Z%s F150." % n(-dia, 2))
+                    A("G1 Z%s F150." % n(-dch, 2))
                     A("G3 X%s Y%s I%s J0. F400." % (n(h.cx - rc), n(h.cy), n(rc)))
                     A("G0 Z3.")
                 A("G0 Z50.")
@@ -505,14 +527,25 @@ def op10(board, prog="O0010"):
         z1 = -round(depth * 0.53, 1)
         A("")
         A("(=== T%d  D%g PING DI XI DAO  XI %d X CHEN WO %s X %s  S%s ===)  [K:seat]"
-          % (tb_cb, cb_w, len(cb), n(cb[0].length, 1), n(cb_w, 1), n(depth, 2)))
+          % (tb_cb, cb_tool_d, len(cb), n(cb[0].length, 1), n(cb_w, 1), n(depth, 2)))
         A("(DAO XIN ZOU ZHONG XIN XIAN,  FEN 2 DAO: %s / %s)" % (n(z1, 1), n(-depth, 2)))
         A("T%d M6" % tb_cb)
         A("S6500 M3")
         A("G43 H%d Z50. M8" % tb_cb)
         for p in cb:
             A("(--- CHEN WO X%s Y%s ---)" % (n(p.cx), n(p.cy)))
-            if p.half <= 1e-9:
+            if p.half <= 1e-9 and cb_orbit:
+                # 圆沉窝但没有等径平底刀（如 Φ11 用 D10 圈铣）：刀心走半径 rc 整圆插补
+                dc, rc = cb_orbit
+                A("(YUAN CHEN KONG D%g: D%g XI DAO QUAN XI, DAO XIN BAN JING %s)" % (cb_w, dc, n(rc, 2)))
+                A("G0 X%s Y%s" % (n(p.cx + rc), n(p.cy)))
+                A("G0 Z3.")
+                A("G1 Z%s F80." % n(z1, 1))
+                A("G3 X%s Y%s I%s J0. F400." % (n(p.cx + rc), n(p.cy), n(-rc)))
+                A("G1 Z%s F80." % n(-depth, 2))
+                A("G3 X%s Y%s I%s J0. F350." % (n(p.cx + rc), n(p.cy), n(-rc)))
+                A("G0 Z5.")
+            elif p.half <= 1e-9:
                 # 圆沉孔：刀径 = 孔径，中心分两刀下到底
                 A("(YUAN CHEN KONG D%g, DAO JING = KONG JING, ZHONG XIN XIA DAO)" % cb_w)
                 A("G0 X%s Y%s" % (n(p.cx), n(p.cy)))
@@ -545,13 +578,15 @@ def op10(board, prog="O0010"):
                 pt.append((s.cx - s.half, s.cy))
                 pt.append((s.cx + s.half, s.cy))
         A("")
-        A("(=== T%d  ZUAN D%g  TONG  %d CHU  (YUAN CAO: ZHONG XIN YI DIAN) ===)  [K:seat_drill]"
+        A("(=== T%d  ZUAN D%g  TONG  %d CHU  (YUAN KONG: YI DIAN) ===)  [K:seat_drill]"
           % (tb_drill, sl[0].width, len(pt)))
         A("T%d M6" % tb_drill)
         A("S3000 M3")
         A("G43 H%d Z50. M8" % tb_drill)
         A("G0 X%s Y%s" % (n(pt[0][0]), n(pt[0][1])))
-        A("G99 G83 Z%s R2. Q3. F220." % n(z_thru))
+        # 钻头尖长（118°）：圆形槽/长槽端点的钻孔深度同样要含钻尖
+        _stip = max((s.r for s in sl), default=0.0) / math.tan(math.radians(59.0))
+        A("G99 G83 Z%s R2. Q3. F220." % n(z_thru - _stip))
         for px, py in pt[1:]:
             A("X%s Y%s" % (n(px), n(py)))
         A("G80")

@@ -107,15 +107,27 @@ def _make_tool(num, text, dia=None):
                 label=(text or "").strip()[:44])
 
 
+_COMP_HDR_RE = re.compile(r"DAO\s*BU\s*D\d+\s*=\s*[\d.]+")
+
+
 def _header_tools(txt):
-    """从 `(=== T24 MIAN XI ... ===)` / `(=== T1 D50 ... ===)` 抓 刀号→(D, 描述)。"""
+    """从 `(=== T24 MIAN XI ... ===)` / `(=== T1 D50 ... ===)` 抓 刀号→(D, 描述)。
+
+    同一把刀可能有多段头注释（开粗/精修/沉窝）；"DAO BU D11 = 5." 是刀补号+半径
+    不是刀具直径，要先剔除再解析直径；后段解析不出直径时保留前段已知直径。
+    """
     out = {}
     for m in re.finditer(r"\(===\s*T(\d+)\b(.*?)===", txt):
         num = int(m.group(1))
         desc = m.group(2).strip()
-        mm = re.match(r"D([\d.]+)\b", desc)
-        d = float(mm.group(1)) if mm else None
-        out[num] = (d, desc)
+        clean = _COMP_HDR_RE.sub(" ", desc)
+        mm = re.match(r"D([\d.]+)\b", clean.strip())
+        d = float(mm.group(1)) if mm else _diameter(clean)
+        old = out.get(num)
+        if d is None and old and old[0] is not None:
+            out[num] = (old[0], desc)
+        else:
+            out[num] = (d, desc)
     return out
 
 
