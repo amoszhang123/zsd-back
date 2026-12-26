@@ -257,6 +257,33 @@ def _sample_for_model(model: str) -> str:
     return ""
 
 
+def _dedicated_xlsx_script(model: str) -> Path | None:
+    """与该图号内置样例配套的专用加工单生成器（cnc_skill/scripts/xlsx/mk_xlsx_<stem>.py）。
+
+    例：工序样例 specs/foot2.py ↔ xlsx/mk_xlsx_foot2.py。专用版式（NX 范本四页：
+    程序加工单 / 附页 / 孔位图 / 刀具排布）比通用 9 列版式详细；AI 的 spec 与模板
+    同图号时优先用它出加工单，失败或无专用脚本时再回退 app.cnc_sheet 通用版式。
+    """
+    sample = _sample_for_model(model)
+    if not sample:
+        return None
+    p = SCRIPTS / "xlsx" / ("mk_xlsx_%s.py" % Path(sample).stem)
+    return p if p.is_file() else None
+
+
+def _sheet_total_minutes(sheet: dict) -> float:
+    """与 app.cnc_sheet 同口径：只累加非人工工步的 minutes（舍入 2 位）。"""
+    total = 0.0
+    for r in (sheet or {}).get("rows") or []:
+        if not isinstance(r, dict) or r.get("manual"):
+            continue
+        try:
+            total += max(0.0, float(r.get("minutes") or 0))
+        except (TypeError, ValueError):
+            pass
+    return round(total, 2)
+
+
 def _page_visible_text(page) -> str:
     """抽取 PDF 当前页面“可见范围内”的文字层。
 
@@ -1198,14 +1225,44 @@ class ProgramAgent:
         views_png = self.out_dir / "img_views.png"
         xlsx_name = f"程序加工单_{product}_{order.id}.xlsx"
         xlsx_path = outputs_dir / xlsx_name
-        info = build_sheet_xlsx(
-            order, self.sheet_data or {},
-            views_png if views_png.exists() else None,
-            xlsx_path,
-            model=settings.llm_model or "",
-            job_id=job_id,
-        )
-        total_minutes = float(info.get("total_minutes") or 0)
+        sheet_view_png = outputs_dir / "img_sheet_view.png"
+
+        # 有同图号专用生成器（如 foot2 ↔ mk_xlsx_foot2.py）就按 skill 自己的版式出单；
+        # 生成失败/无专用脚本再回退通用版式，绝不让出单失败导致整单 AI 产出失败。
+        total_minutes = 0.0
+        used_dedicated = False
+        dedicated = _dedicated_xlsx_script(getattr(order, "model", "") or "")
+        spec_files = sorted(self.specs_dir.glob("*.py"),
+                            key=lambda p: p.stat().st_mtime, reverse=True)
+        if dedicated and spec_files and self.step_path:
+            cmd = [
+                sys.executable, str(dedicated), str(xlsx_path),
+                "--spec", str(spec_files[0]),
+                "--png", str(views_png),
+                "--step", str(self.step_path),
+                "--view", str(sheet_view_png),
+            ]
+            code, out = _run_cmd(cmd, SCRIPTS, _clean_env(self.workdir), 240)
+            if code == 0 and xlsx_path.is_file() and xlsx_path.stat().st_size > 0:
+                used_dedicated = True
+                total_minutes = _sheet_total_minutes(self.sheet_data or {})
+                log.info("AI 出程序 %s：使用专用加工单生成器 %s", self.order_id, dedicated.name)
+            else:
+                log.warning("AI 出程序 %s：专用生成器 %s 失败（exit=%s）%s，回退通用版式",
+                            self.order_id, dedicated.name, code, (out or "")[-300:])
+                try:
+                    xlsx_path.unlink()
+                except OSError:
+                    pass
+        if not used_dedicated:
+            info = build_sheet_xlsx(
+                order, self.sheet_data or {},
+                views_png if views_png.exists() else None,
+                xlsx_path,
+                model=settings.llm_model or "",
+                job_id=job_id,
+            )
+            total_minutes = float(info.get("total_minutes") or 0)
 
         for nc in sorted(self.out_dir.glob("*.nc")):
             shutil.copy2(nc, outputs_dir / nc.name)
@@ -1232,6 +1289,8 @@ class ProgramAgent:
         for nc in sorted(outputs_dir.glob("*.nc")):
             outputs.append(entry("nc", nc))
         outputs.append(entry("sheet", xlsx_path))
+        if sheet_view_png.exists():
+            outputs.append(entry("sheetview", sheet_view_png))
         if (outputs_dir / "img_views.png").exists():
             outputs.append(entry("views", outputs_dir / "img_views.png"))
 

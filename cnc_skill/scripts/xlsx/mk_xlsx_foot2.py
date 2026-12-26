@@ -29,13 +29,20 @@ if HERE not in sys.path:
 import xlsx_preview as _pv
 from PIL import Image as _Img, ImageDraw as _IDraw
 
-spec_path = os.path.join(HERE, "specs", "foot2.py")
+args = sys.argv[1:]
+# --spec：用指定的 spec 文件（后端 AI 出程序时 spec 在任务目录 workdir/specs 下，
+# 不一定叫 foot2.py；不传则用内置样例 specs/foot2.py）。必须先于下方 load spec 解析。
+_spec_arg = None
+for _i, _a in enumerate(args[:-1]):
+    if _a == "--spec":
+        _spec_arg = args[_i + 1]
+spec_path = os.path.abspath(os.path.expanduser(_spec_arg)) if _spec_arg \
+    else os.path.join(HERE, "specs", "foot2.py")
 MS = importlib.util.spec_from_file_location("foot2_spec", spec_path)
 M = importlib.util.module_from_spec(MS)
 MS.loader.exec_module(M)
 BOARD = M.SPEC
 
-args = sys.argv[1:]
 _out = os.path.expanduser("~/Downloads/程序/TMC2400-09M-A01-002-003-B_脚杯座2_20261226/程序加工单_脚杯座2.xlsx")
 _png = None
 _step = os.environ.get("CNC_STEP",
@@ -51,6 +58,8 @@ while i < len(args):
         i += 2
     elif args[i] == "--view" and i + 1 < len(args):
         _view_png = args[i + 1]
+        i += 2
+    elif args[i] == "--spec" and i + 1 < len(args):
         i += 2
     else:
         _out = args[i]
