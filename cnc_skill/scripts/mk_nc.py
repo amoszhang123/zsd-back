@@ -858,6 +858,7 @@ def gen(board):
         return gen_table(board)
     if board.stepped:                      # 阶梯件走独立骨架，别改等厚板的分支
         return gen_step(board)             # gen_step 内部已过 _post，别重复后处理
+    tools.configure(board)                 # 按本单配置刀库（表外规格自动临时分配刀位）
     out = {}
     o5 = op05(board)
     if o5:
@@ -1358,6 +1359,7 @@ def op20_step(board, prog="O0020"):
 
 def gen_step(board):
     """阶梯件的程序清单：OP10 顶面 / OP20 底面落料 / OP30、OP40 两端面 M4。"""
+    tools.configure(board)                 # 按本单配置刀库（表外规格自动临时分配刀位）
     out = {}
     o10 = _strip_manual(op10_step(board), board)
     out["O0010.nc"] = o10

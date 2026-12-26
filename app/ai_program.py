@@ -100,9 +100,10 @@ MAX_BLOCKED_READ_STREAK = 4
 MAX_RUN_CNC_FAILURES = 6
 
 _DEFAULT_CAP = (
-    "钻头只支持 Φ2.5/3.3/3.4/4.2/5.0/5.5/6.8/14.5/34.5；平底铣刀只支持 Φ3/4/6/8/10；铰刀只支持 Φ15/35。"
-    "攻丝默认人工：任意螺纹规格（如 M3/M6）都把 tap_mN 写进 manual（端面 side_tap），"
-    "程序只钻底孔、无需丝锥刀库；只有明确要机加工攻丝时才受丝锥表限制（当前 M4/M5/M8）。"
+    "默认常备刀库：钻头 Φ2.5/3.3/3.4/4.2/5.0/5.5/6.8/6.6/14.0/14.5/34.5；平底铣刀 Φ3/4/6/8/10；"
+    "铰刀 Φ15/35；丝锥 M4/M5/M8/M16。攻丝默认人工：任意螺纹规格（如 M3/M6）都把 tap_mN 写进 manual"
+    "（端面 side_tap），程序只钻底孔、无需丝锥刀库。刀库可调整：表外规格会自动临时分配到本件未用刀位，"
+    "也可在 Board(custom_tools={\"drill\": {4.5: 19}}) 显式指定刀位。"
 )
 
 
@@ -111,41 +112,47 @@ def _tool_capabilities() -> str:
     try:
         tree = ast.parse((SCRIPTS / "tools.py").read_text(encoding="utf-8"))
         vals: dict = {}
+        names = {
+            "DRILL": "drills", "_BASE_DRILL": "drills",
+            "TAP": "taps", "_BASE_TAP": "taps",
+            "FLAT": "flats", "_BASE_FLAT": "flats",
+            "REAMER": "reamers", "_BASE_REAMER": "reamers",
+        }
         for node in tree.body:
-            if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and getattr(node.targets[0], "id", "") in ("DRILL", "TAP", "FLAT", "REAMER")
-            ):
-                vals[node.targets[0].id] = ast.literal_eval(node.value)
-        drills = vals.get("DRILL") or {}
-        taps = vals.get("TAP") or {}
-        flats = vals.get("FLAT") or {}
-        reamers = vals.get("REAMER") or {}
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                key = names.get(getattr(node.targets[0], "id", ""))
+                if key and key not in vals:
+                    try:
+                        vals[key] = ast.literal_eval(node.value)
+                    except Exception:
+                        pass
+        drills = vals.get("drills") or {}
+        taps = vals.get("taps") or {}
+        flats = vals.get("flats") or {}
+        reamers = vals.get("reamers") or {}
         if not drills or not taps:
             return _DEFAULT_CAP
         taps_text = "、".join("M%g" % k for k in sorted(taps))
         return (
-            "钻头只支持 " + "、".join("Φ%g" % k for k in sorted(drills))
-            + "；平底铣刀只支持 " + "、".join("Φ%g" % k for k in sorted(flats))
-            + "；铰刀只支持 " + "、".join("Φ%g" % k for k in sorted(reamers))
+            "默认常备刀库（可调整）：钻头 " + "、".join("Φ%g" % k for k in sorted(drills))
+            + "；平底铣刀 " + "、".join("Φ%g" % k for k in sorted(flats))
+            + "；铰刀 " + "、".join("Φ%g" % k for k in sorted(reamers))
             + "。攻丝默认人工：任意螺纹规格（如 M3/M6）都可把 tap_mN 写进 manual（端面写 side_tap），"
-            "程序只钻底孔（底孔直径须在钻头表里：M3≈Φ2.5、M4≈Φ3.3、M5≈Φ4.2、M6≈Φ5.0、M8≈Φ6.8）、"
-            "无需丝锥刀库；只有明确要机加工攻丝时才查丝锥表，当前仅支持 " + taps_text + "。"
+            "程序只钻底孔、无需丝锥刀库；只有明确要机加工攻丝时才查丝锥表，当前常备 " + taps_text + "。"
+            "\n**刀库可调整（重点）**：以上只是默认常备表，实际按本单需要装刀。图纸需要表外规格"
+            "（如 Φ4.5 钻头、Φ11 平底刀、非标丝锥）**不要因此 fail**：run_cnc 会自动把它临时分配到"
+            "本件未使用的刀位上（输出打印「[刀库] … → Txx」；加工单刀号按该 T 号写）；也可在 spec 里写 "
+            "Board(custom_tools={\"drill\": {4.5: 19}, \"flat\": {11: (8, 9)}, \"tap\": {6: 20}}) 显式指定。"
+            "只有 24 个工位实在不够（如螺纹全机攻 + 很多规格）才需把攻丝写 manual 或调整。"
         )
     except Exception:  # noqa: BLE001
         return _DEFAULT_CAP
 
 
 def _hard_capability_error(summary: str) -> str:
-    """识别「刀库/工步表硬能力缺失」类错误：这类改 spec 写法也过不去，直接给出明确失败原因。"""
-    text = summary or ""
-    m = re.search(r"刀库无\s*(?:Φ)?\s*([0-9.]+)\s*([^\s，；']+)", text)
-    if m:
-        return (
-            f"图纸特征超出 cnc_skill 当前刀库能力：刀库无 Φ{m.group(1)} {m.group(2)}（当前{_tool_capabilities()}）。"
-            "无法自动出程序，需人工编程或扩展刀库；已中止，未产出半成品。"
-        )
+    """原先用来拦「刀库无 Φ…」这类硬能力错误；现在刀库可调整（表外规格会自动临时
+    分配到本件未用刀位，也可用 spec.custom_tools 指定），不再直接判失败，交回给 AI
+    按 run_cnc 报错调整 spec。保留函数签名供调用方使用。"""
     return ""
 PRE_SPEC_MAX_ROUNDS = 12
 NUDGE_AFTER_ROUNDS = 4
@@ -587,10 +594,10 @@ _AGENT_RULES = """你是工厂 ERP 后端的 CNC 编程 Agent。任务：根据�
 - **板类件即使有上百个孔也用普通 Board（`mode="plate"`）**：`holes`/`slots`/`side_holes` 是列表，可以放任意多个；`mode="table"`（表驱动）只用于带悬臂立板/多级台阶/非板类结构的复合件，不要因为「孔多」就改成 table。
 - **每轮必须调用工具，正文最多 2~3 句**：不要把单轮输出额度耗在长篇推演孔位对应/体积算式/自我辩论上（单轮上限 8192 tokens，写满即被截断、白跑一轮）；孔位直接照 STEP 实测清单写进 spec，对不对交给 run_cnc 的 STEP 核对与体积反算。每一轮（除最终 finish/fail）都必须带 tool_call。
 - **用最少步骤开工**：读完订单/图纸文字后，最多再 read_skill_file 看 1 个最相近的样例 spec，然后**必须立刻 write_spec 写一版初版**（写错 run_cnc 会报错，靠它迭代，不要靠继续翻文档）。`scripts/xlsx/*.py` 不用读（加工单由后端自动生成）。重复调用同一工具/参数第 2 次只回提示、连续第 3 次判定死循环中止；read_skill_file 实际读取累计超过 10 次或连续 12 轮仍没写 spec 也会中止。
-- **run_cnc 失败是正常迭代，不是回去翻文档的信号**：工具返回开头的【关键报错】就是原因，直接据此用 write_spec 改 spec 后重跑 run_cnc。失败后**不要**再 read_skill_file 重读已看过的文档/示例（会只回「已读过」并直接给回上次报错）。常见报错对应：`offset_via='macro'`/`coord` 冲突→改 `coord="G55"` 或 `offset_via="g52"`；`spec 自检不通过`→按 `-` 列出的字段改；**STEP 体积偏差**→ spec 的孔/槽/倒角/外形和客户 3D 不一致：偏小说明漏孔/孔径或孔深偏小（Hole 只能表示贯穿圆孔，盲孔/沉孔/沉头倒角要用 pockets/slots，图纸上的不通孔不能当通孔写），偏大说明多写孔或外形少减；`NC 检查`/`人工工步`→按列出条目改字段/参数；缺刀具→换 spec 支持的规格或用 table 模式。
-- **攻丝默认人工（厂规，skill 的 SKILL.md 同款规则；任意螺纹规格都支持人工）**：新写的 spec 只要存在螺纹孔（顶面 `Hole(thread=…)` 或端面 `SideHole(thread=…)`），必须把对应的攻丝工步写进 `manual`（顶面写 `tap_mN`，如 `tap_m3`/`tap_m6`/`tap_m5`，或用前缀 `"tap"` 汇总全部顶面攻丝；端面写 `side_tap`；只写本件实际存在的攻丝代号——**M3/M6 等任意规格都合法，不再受丝锥刀库 M4/M5/M8 限制**），程序只钻底孔、攻丝留给人工，加工单对应行标【人工】；底孔直径须在钻头表里（M3→Φ2.5、M4→Φ3.3、M5→Φ4.2、M6→Φ5.0、M8→Φ6.8）。除非用户当次明确要求机加工攻丝。若 run_cnc 报「刀库无 M… 丝锥」说明漏写了 manual，补上对应 `tap_mN` / `side_tap` 重跑即可。
+- **run_cnc 失败是正常迭代，不是回去翻文档的信号**：工具返回开头的【关键报错】就是原因，直接据此用 write_spec 改 spec 后重跑 run_cnc。失败后**不要**再 read_skill_file 重读已看过的文档/示例（会只回「已读过」并直接给回上次报错）。常见报错对应：`offset_via='macro'`/`coord` 冲突→改 `coord="G55"` 或 `offset_via="g52"`；`spec 自检不通过`→按 `-` 列出的字段改；**STEP 体积偏差**→ spec 的孔/槽/倒角/外形和客户 3D 不一致：偏小说明漏孔/孔径或孔深偏小（Hole 只能表示贯穿圆孔，盲孔/沉孔/沉头倒角要用 pockets/slots，图纸上的不通孔不能当通孔写），偏大说明多写孔或外形少减；`NC 检查`/`人工工步`→按列出条目改字段/参数；缺刀具/刀位冲突→刀库可调整：表外规格（Φ4.5 等）自动临时分配到本件未用刀位，若仍报刀位不足/冲突，把攻丝写 manual 或在 Board(custom_tools={...}) 指定/释放刀位，不要因为表外直径 fail。
+- **攻丝默认人工（厂规，skill 的 SKILL.md 同款规则；任意螺纹规格都支持人工）**：新写的 spec 只要存在螺纹孔（顶面 `Hole(thread=…)` 或端面 `SideHole(thread=…)`），必须把对应的攻丝工步写进 `manual`（顶面写 `tap_mN`，如 `tap_m3`/`tap_m6`/`tap_m5`，或用前缀 `"tap"` 汇总全部顶面攻丝；端面写 `side_tap`；只写本件实际存在的攻丝代号——**M3/M6 等任意规格都合法**），程序只钻底孔、攻丝留给人工，加工单对应行标【人工】。底孔直径若不在默认钻头表（M3→Φ2.5、M4→Φ3.3、M5→Φ4.2、M6→Φ5.0、M8→Φ6.8）也会自动临时装刀，不用 fail。除非用户当次明确要求机加工攻丝。
 - **判断适用性优先于找样例**：cnc_skill 只适用于**机加工板类件**（铣/钻/攻/镗的矩形板件，或表驱动复合件）。若图纸/文字出现「钣金、折弯、满焊、焊接、焊后酸洗、喷塑、铸造、注塑、橡胶/硅胶件」等非机加工特征，或 STEP 与图纸明显对不上，**立即调用 fail 说明原因**，不要翻示例 spec。
-- **先核对刀库/工步硬能力**（首条消息里有【刀库/工步硬能力】，来自 tools.py）：`Hole` 只能是顶面贯穿圆孔且直径必须在钻头表里（用底孔/孔径，不是螺纹规格）；攻丝默认人工（见上条，任意螺纹写 `tap_mN`/`side_tap` 即可，仅当明确要求机攻时才受丝锥表 M4/M5/M8 限制）；盲孔/沉孔用 `Pocket` 时铣刀直径=孔径且必须在平底刀表里。图纸若含表外特征（例如 **Φ246 这类大通孔、平底刀表外直径的盲孔/沉孔**），不要写 spec 硬凑、也不要改写法绕，**读完图纸第一轮就 fail**，原因写「超出 cnc_skill 当前刀库/工步能力：<具体特征>」。run_cnc 返回的报错含「刀库无 Φ… 钻头/平底刀」时，工具会直接判定超出能力并中止，不再重试。
+- **刀库只是默认常备表，可以调整（重要）**：首条消息里的【刀库/工步硬能力】只是 tools.py 的默认常备刀库，**不是硬限制**。`Hole` 是顶面贯穿圆孔（用底孔/孔径）；盲孔/沉孔用 `Pocket`（圆沉窝没有等径平底刀时程序会自动用最大可用小刀圈铣）。图纸需要表外规格（如 **Φ4.5 钻头、Φ11 平底刀、非标丝锥、Φ246 大孔**等）时**不要因此 fail、也不要避开**：`run_cnc` 生成前会自动把本单需要的表外刀临时分配到本件未使用的工位上（输出打印「[刀库] … → Txx，下机清回」，加工单刀号按该 T 号写）；若显式指定可用 `Board(custom_tools={"drill": {4.5: 19}, "flat": {11: (8, 9)}, "tap": {6: 20}})`（值为刀位 1..24）。只有 24 工位实在不够时才把部分攻丝写 manual 或 fail 说明。
 - **PDF 文字层只有零散数字/缺孔位坐标时不要直接 fail**：先看 STEP 几何摘要末尾的「竖直圆柱」实测孔位清单（客户 3D 是几何基准：中心 XY、直径、Z 深度/贯穿一目了然），按清单定位孔再对照图纸文字写 spec；图纸与 STEP 个别数值矛盾时以 STEP 为准，并在 write_job_sheet 的 notes 写明冲突。只有 STEP 也没有可用孔位（无圆柱清单/无孔）且图纸确实读不出时，才调用 fail 说明原因，不要硬套模板编数据。若图纸是曲面/五轴/明显超出 cnc_skill 能力，同样直接 fail。
 - 程序与加工单给车间前必须经编程员复核；finish 的 summary 要用中文说清产出了哪些程序、哪些工步人工、需确认项。
 """
@@ -893,12 +900,13 @@ class ProgramAgent:
         ] + [{"file": self.step_name or "model1.step", "kind": "step"}]
         parts.append("【输入文件】" + json.dumps(files_meta, ensure_ascii=False))
         parts.append(
-            "【刀库/工步硬能力（来自 tools.py，先核对）】" + _tool_capabilities()
-            + " Hole 只表示顶面贯穿圆孔（直径必须是钻头表里的底孔/孔径，不是螺纹规格）；"
-            "盲孔/沉孔用 Pocket 时铣刀直径=孔径且必须在平底刀表中。"
-            "螺纹（含 M3/M6 等任意规格）默认人工攻丝：把 tap_mN/side_tap 写进 manual，程序只钻底孔（底孔须在钻头表内）；"
-            "若图纸含表外特征（如 Φ246 这类大通孔、平底刀表外直径的盲孔/沉孔），"
-            "不要写 spec 硬凑，读完图纸第一轮就调用 fail 说明「超出 cnc_skill 当前刀库/工步能力：…」。"
+            "【刀库/工步能力（来自 tools.py，默认常备表可调整）】" + _tool_capabilities()
+            + " Hole 只表示顶面贯穿圆孔（直径用底孔/孔径，不是螺纹规格）；"
+            "盲孔/沉孔用 Pocket（圆沉窝无等径平底刀时程序自动用最大可用小刀圈铣）。"
+            "螺纹（含 M3/M6 等任意规格）默认人工攻丝：把 tap_mN/side_tap 写进 manual，程序只钻底孔。"
+            "**表外直径（如 Φ4.5 钻头、Φ11 平底刀）不是失败理由**：run_cnc 会自动临时分配到本件未用刀位"
+            "（输出 [刀库] 行给出 T 号，加工单刀号写该 T 号），也可用 Board(custom_tools={...}) 显式指定；"
+            "只有 24 工位不够才需要把攻丝写 manual 或调整。"
         )
         parts.append(
             "【STEP 几何摘要（chk_step.py 输出；末尾「竖直圆柱 / 水平圆柱 / 锥面」是客户 3D 实测特征清单："

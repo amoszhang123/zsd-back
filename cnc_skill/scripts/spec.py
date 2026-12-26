@@ -301,6 +301,9 @@ class Board:
     # 报 unexpected keyword argument（默认值与原 getattr 语义一致）。
     gen_view: bool = False
     outline2d: Optional[list] = None
+    # 刀库调整（tools.py 默认只是常备刀库）：缺规格默认会自动临时分配本件未用刀位；
+    # 需要指定刀位时写 {"drill": {4.5: 19}, "flat": {11: (8, 9)}, "tap": {6: 20}}。
+    custom_tools: Optional[dict] = None
 
     def _cover_err(self):
         """cover 条目的基础合法性（不读 STEP；与 STEP 对账在 chk_cover.verify）。"""
