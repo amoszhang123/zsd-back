@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func
 
@@ -831,3 +831,49 @@ def update_drawing(drawing_id: int, req: dict, db: Session = Depends(get_db)):
     row.match_by = drawing_match.MATCH_MANUAL
     db.commit()
     return _out(row)
+
+
+# ---- 编程页「3D 视图」：按资料记录直出 STEP 源文件 ----
+# occt-import-js（浏览器端 OpenCascade WASM）目前只吃 STEP/IGES 文本格式，
+# 其它 3D 族源文件（.sldprt/.x_t/.igs 等）不能交给它，否则会静默给出空模型。
+STEP_VIEW_EXTS = {".step", ".stp"}
+MAX_STEP_VIEW_BYTES = 40 * 1024 * 1024
+
+
+@router.get("/3d/{drawing_id}/content")
+def step_3d_content(drawing_id: int, db: Session = Depends(get_db)):
+    """给编程页新标签页的 3D 查看器读 STEP 源文件用。
+
+    不直接让前端拼 _out() 里的 local_url：合同结案会 purge_local 清掉本地热缓存，
+    而 drawing_files 记录与 OSS 档案仍在。_resolve_drawing 先查本地、再按 oss_key
+    回源到 _cache，跟图纸 PDF 打印是同一条路径，避免「列表里显示有 STEP、点开 404」。
+    路由挂在 drawings.router 上，登录态与 scoped 数据隔离沿用 include_router 的 AUTH。
+    """
+    row = (
+        db.query(DrawingFile)
+        .filter(scoped(db, DrawingFile), DrawingFile.id == drawing_id)
+        .first()
+    )
+    if not row:
+        raise HTTPException(404, "资料文件不存在")
+    if row.kind != KIND_3D:
+        raise HTTPException(400, "该文件不是 3D 源文件")
+    ext = Path(row.original_name or "").suffix.lower()
+    if ext not in STEP_VIEW_EXTS:
+        raise HTTPException(
+            400,
+            "3D 视图目前只支持 .step / .stp；IGES、SolidWorks 原生格式等暂不支持",
+        )
+    data = {**_out(row), "local_path": row.local_path or ""}
+    path = _resolve_drawing(data)
+    if not path or not path.exists():
+        raise HTTPException(404, "STEP 源文件本地与云端都取不到，请重新上传合同资料")
+    size = path.stat().st_size
+    if size > MAX_STEP_VIEW_BYTES:
+        raise HTTPException(413, "STEP 文件超过 40 MB，浏览器端解析会卡住，请先拆件或换小模型")
+    return FileResponse(
+        path,
+        media_type="application/octet-stream",
+        filename=row.original_name or path.name,
+        content_disposition_type="inline",
+    )
