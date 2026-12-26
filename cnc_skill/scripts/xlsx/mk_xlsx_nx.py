@@ -359,6 +359,9 @@ for _r in range(6, 10):
     ws.row_dimensions[_r].height = 22 if _r == 9 else 16
     for _c in range(1, NCOL + 1):
         ws.cell(_r, _c).border = B_ALL
+for _r in range(6, 10):
+    _autofit(_r, [13], base=12.2, min_h=16)
+ws.row_dimensions[9].height = max(ws.row_dimensions[9].height or 16, 22)
 
 # ================================================================ 视图区（行 10..25）
 V0, V1 = 10, 25
