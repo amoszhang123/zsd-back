@@ -28,6 +28,7 @@ _FONTS = [os.environ.get("CNC_FONT", ""),
           "/System/Library/Fonts/PingFang.ttc",
           "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
           "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+          "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
           "C:/Windows/Fonts/msyh.ttc"]
 
 
@@ -104,7 +105,7 @@ def _arrow(d, p0, p1, fill=(30, 30, 30), width=2, head=11):
 
 # ---------------------------------------------------------------- STEP → 轴测线框
 _FC_ISO = r'''
-import sys, json, math, Part, FreeCAD, TechDraw
+import sys, json, math, Part, FreeCAD
 sh = Part.Shape(); sh.read(sys.argv[-1])
 rot = sys.argv[-2] if len(sys.argv) >= 3 else "x-90"
 m = FreeCAD.Matrix()
@@ -113,16 +114,48 @@ if rot == "x-90":
 elif rot == "none":
     pass                            # 零件长轴本身就是 STEP Y（立板）：直接投影即竖放
 s2 = sh.transformGeometry(m)
-r = TechDraw.projectEx(s2, FreeCAD.Vector(1, 1, 1))
-es = []
-for idx in (0, 1, 2):                               # 可见锐边 / 光边 / 外轮廓
-    for e in r[idx].Edges:
+
+def _iso_all(shape):
+    # 后备：TechDraw HLR 不可用（老版 FreeCAD）时，直接等轴测投影全部边（线框）
+    dd = FreeCAD.Vector(1, 1, 1)
+    ln = math.sqrt(3.0)
+    d = FreeCAD.Vector(dd.x / ln, dd.y / ln, dd.z / ln)
+    upw = FreeCAD.Vector(0, 0, 1)
+    rt = d.cross(upw)               # 右方向
+    rt.normalize()
+    up = rt.cross(d)                # 上方向
+    up.normalize()
+    out = []
+    for e in shape.Edges:
         try:
             pts = e.discretize(0.2)
         except Exception:
             pts = [v.Point for v in e.Vertexes]
         if len(pts) >= 2:
-            es.append([[round(p.x, 3), round(p.y, 3)] for p in pts])
+            out.append([[round(float(p.dot(rt)), 3),
+                         round(float(p.dot(up)), 3)] for p in pts])
+    return out
+
+es = None
+try:
+    import TechDraw
+    r = TechDraw.projectEx(s2, FreeCAD.Vector(1, 1, 1))
+    es = []
+    for idx in (0, 1, 2):                               # 可见锐边 / 光边 / 外轮廓
+        for e in r[idx].Edges:
+            try:
+                pts = e.discretize(0.2)
+            except Exception:
+                pts = [v.Point for v in e.Vertexes]
+            if len(pts) >= 2:
+                es.append([[round(p.x, 3), round(p.y, 3)] for p in pts])
+except Exception:
+    es = None
+if not es:
+    try:
+        es = _iso_all(s2)
+    except Exception:
+        es = []
 print("ISOJSON:" + json.dumps(es))
 '''
 

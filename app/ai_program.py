@@ -172,6 +172,8 @@ def _clean_env(home: Path) -> dict:
         "PYTHONIOENCODING": "utf-8",
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONUNBUFFERED": "1",
+        # FreeCAD/TechDraw 在容器里无 X display：强制离屏，保证 freecadcmd 可用
+        "QT_QPA_PLATFORM": "offscreen",
     }
     font = os.environ.get("CNC_FONT")
     if not font:
@@ -413,6 +415,40 @@ def _dedicated_xlsx_script(model: str) -> Path | None:
         return None
     p = SCRIPTS / "xlsx" / ("mk_xlsx_%s.py" % Path(sample).stem)
     return p if p.is_file() else None
+
+
+def _skill_generic_xlsx_script() -> Path | None:
+    """skill 自带的通用表驱动加工单生成器（xlsx/mk_xlsx_gen.py，从 Board.jobs 反读工步/刀排）。"""
+    p = SCRIPTS / "xlsx" / "mk_xlsx_gen.py"
+    return p if p.is_file() else None
+
+
+def _spec_looks_table_mode(spec_path: Path) -> bool:
+    """spec 是否为表驱动（Board.jobs 工序表）——决定能否走 skill 自己的通用加工单生成器。"""
+    try:
+        text = spec_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return bool(re.search(r"\bjobs\s*=", text))
+
+
+def _xlsx_layout_issues(xlsx_path: Path, workdir: Path) -> str:
+    """用 skill 的 xlsx_preview.py 过版面（与本地 skill 交付前检查一致）。
+
+    返回空串 = 版面通过；否则返回问题摘要（只告警，不让整个 AI 出程序失败）。
+    """
+    try:
+        code, out = _run_cmd(
+            [sys.executable, str(SCRIPTS / "xlsx_preview.py"), str(xlsx_path),
+             "--out", str(workdir / "xlsx_preview"), "--scale", "1", "--quiet"],
+            workdir, _clean_env(workdir), 120,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return f"版面检查异常：{exc}"
+    if code == 0:
+        return ""
+    lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+    return "；".join(lines[-3:])[:300] or f"xlsx_preview 退出码 {code}"
 
 
 def _sheet_total_minutes(sheet: dict) -> float:
@@ -1192,6 +1228,16 @@ class ProgramAgent:
     def _error(self, message: str) -> AiJobError:
         return AiJobError(message, usage=self.usage)
 
+    def _seeded_summary(self) -> str:
+        ncs = sorted(p.name for p in self.out_dir.glob("*.nc"))
+        rows = (self.sheet_data or {}).get("rows") or []
+        total = _sheet_total_minutes(self.sheet_data or {})
+        return (
+            f"采用同图号内置工艺 {self.seeded_sample}（与本地 skill 同源同参，未改写 spec）："
+            f"产出 {'、'.join(ncs) or '无'}；加工单 {len(rows)} 行工步、合计程控 {total:g} 分钟；"
+            "人工工步与待确认项见加工单与备注。"
+        )
+
     # ------------------------------------------------------------ 主循环
     def run(self) -> dict:
         self.messages = [
@@ -1200,6 +1246,25 @@ class ProgramAgent:
         ]
         tools = _tools_schema()
         try:
+            # 同图号样例已就绪：按本地 skill 的方式直接执行（cnc.py run → 打包），不调用 LLM。
+            # 与本地 skill 完全同源同参，快且确定性一致；只有直跑失败才落入 AI 修复流程。
+            if self.seeded_spec and self.sheet_data:
+                self._set_step("按同图号内置工艺生成程序（与本地 skill 一致）…")
+                run_out = self._tool_run_cnc({"spec_filename": self.seeded_spec})
+                if run_out.startswith("退出码 0"):
+                    self.finished = True
+                    self.summary = self._seeded_summary()
+                    self.events.append({"round": 0, "mode": "seeded", "spec": self.seeded_spec})
+                    self._save_log()
+                    return self._pack_outputs()
+                log.warning("AI 出程序 %s：同图号样例直跑失败，转 AI 修复流程：%s",
+                            self.order_id, self.last_cnc_error[:300])
+                self.messages[-1]["content"] += (
+                    "\n\n【预跑失败】后端已直接对同图号样例 spec 跑了 run_cnc，未通过：\n"
+                    + self.last_cnc_error
+                    + "\n请先 read_skill_file(path='specs/" + self.seeded_spec
+                    + "') 看当前 spec，再针对性 write_spec 修改后重跑 run_cnc。"
+                )
             while not self.finished:
                 if self.rounds >= MAX_ROUNDS:
                     raise self._error(f"AI 超过最大轮数（{MAX_ROUNDS} 轮）仍未完成")
@@ -1411,34 +1476,56 @@ class ProgramAgent:
         xlsx_path = outputs_dir / xlsx_name
         sheet_view_png = outputs_dir / "img_sheet_view.png"
 
-        # 有同图号专用生成器（如 foot2 ↔ mk_xlsx_foot2.py）就按 skill 自己的版式出单；
-        # 生成失败/无专用脚本再回退通用版式，绝不让出单失败导致整单 AI 产出失败。
+        # 与本地 skill 执行顺序一致：
+        #   1) 同图号专用生成器（如 foot2 ↔ xlsx/mk_xlsx_foot2.py，产出 NX 范本四页 + 三视图）；
+        #   2) 无专用脚本但 spec 是表驱动（Board.jobs）→ skill 通用生成器 xlsx/mk_xlsx_gen.py；
+        #   3) 仍失败/板类骨架 spec → 后端通用版式 app.cnc_sheet。
+        # 每级失败都只降级，不让出单失败导致整单 AI 产出失败。
         total_minutes = 0.0
-        used_dedicated = False
-        dedicated = _dedicated_xlsx_script(getattr(order, "model", "") or "")
+        used_skill_xlsx = False
         spec_files = sorted(self.specs_dir.glob("*.py"),
                             key=lambda p: p.stat().st_mtime, reverse=True)
-        if dedicated and spec_files and self.step_path:
+        spec_path = spec_files[0] if spec_files else None
+        dedicated = _dedicated_xlsx_script(getattr(order, "model", "") or "")
+        if dedicated and spec_path and self.step_path:
             cmd = [
                 sys.executable, str(dedicated), str(xlsx_path),
-                "--spec", str(spec_files[0]),
+                "--spec", str(spec_path),
                 "--png", str(views_png),
                 "--step", str(self.step_path),
                 "--view", str(sheet_view_png),
             ]
             code, out = _run_cmd(cmd, SCRIPTS, _clean_env(self.workdir), 240)
             if code == 0 and xlsx_path.is_file() and xlsx_path.stat().st_size > 0:
-                used_dedicated = True
+                used_skill_xlsx = True
                 total_minutes = _sheet_total_minutes(self.sheet_data or {})
                 log.info("AI 出程序 %s：使用专用加工单生成器 %s", self.order_id, dedicated.name)
             else:
-                log.warning("AI 出程序 %s：专用生成器 %s 失败（exit=%s）%s，回退通用版式",
+                log.warning("AI 出程序 %s：专用生成器 %s 失败（exit=%s）%s，尝试 skill 通用生成器",
                             self.order_id, dedicated.name, code, (out or "")[-300:])
                 try:
                     xlsx_path.unlink()
                 except OSError:
                     pass
-        if not used_dedicated:
+        generic = _skill_generic_xlsx_script()
+        if not used_skill_xlsx and generic and spec_path and _spec_looks_table_mode(spec_path):
+            cmd = [
+                sys.executable, str(generic), str(spec_path), str(xlsx_path),
+                "--png", str(views_png),
+            ]
+            code, out = _run_cmd(cmd, SCRIPTS, _clean_env(self.workdir), 240)
+            if code == 0 and xlsx_path.is_file() and xlsx_path.stat().st_size > 0:
+                used_skill_xlsx = True
+                total_minutes = _sheet_total_minutes(self.sheet_data or {})
+                log.info("AI 出程序 %s：使用 skill 通用加工单生成器 %s", self.order_id, generic.name)
+            else:
+                log.warning("AI 出程序 %s：通用生成器 %s 失败（exit=%s）%s，回退后端版式",
+                            self.order_id, generic.name, code, (out or "")[-300:])
+                try:
+                    xlsx_path.unlink()
+                except OSError:
+                    pass
+        if not used_skill_xlsx:
             info = build_sheet_xlsx(
                 order, self.sheet_data or {},
                 views_png if views_png.exists() else None,
@@ -1447,6 +1534,11 @@ class ProgramAgent:
                 job_id=job_id,
             )
             total_minutes = float(info.get("total_minutes") or 0)
+
+        # 与 skill 交付前一致：用 xlsx_preview 过版面（文字溢出/图片异常），有问题记日志
+        layout_issues = _xlsx_layout_issues(xlsx_path, self.workdir)
+        if layout_issues:
+            log.warning("AI 出程序 %s：加工单版面自检有问题：%s", self.order_id, layout_issues)
 
         for nc in sorted(self.out_dir.glob("*.nc")):
             shutil.copy2(nc, outputs_dir / nc.name)

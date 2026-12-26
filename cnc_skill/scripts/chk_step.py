@@ -19,9 +19,12 @@ FREECAD_CANDIDATES = [
     os.environ.get("FREECAD_CMD", ""),
     "/Applications/FreeCAD.app/Contents/Resources/bin/freecadcmd",
     "/usr/bin/freecadcmd",
+    "/usr/bin/FreeCADCmd",
     "/usr/local/bin/freecadcmd",
     "/usr/lib/freecad/bin/freecadcmd",
+    "/usr/lib/freecad/bin/FreeCADCmd",
     "/usr/lib/freecad-python3/bin/freecadcmd",
+    "/usr/lib/freecad-python3/bin/FreeCADCmd",
     "C:/Program Files/FreeCAD/bin/freecadcmd.exe",
 ]
 
