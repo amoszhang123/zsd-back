@@ -423,6 +423,13 @@ def _skill_generic_xlsx_script() -> Path | None:
     return p if p.is_file() else None
 
 
+def _universal_xlsx_script() -> Path | None:
+    """通用 NX 范本加工单生成器（xlsx/mk_xlsx_nx.py）：任意 Board spec + sheet.json，
+    输出与本地 skill 交付范本同版式（程序加工单 + 附页 + 孔位图 + 刀具排布 + 三视图）。"""
+    p = SCRIPTS / "xlsx" / "mk_xlsx_nx.py"
+    return p if p.is_file() else None
+
+
 def _spec_looks_table_mode(spec_path: Path) -> bool:
     """spec 是否为表驱动（Board.jobs 工序表）——决定能否走 skill 自己的通用加工单生成器。"""
     try:
@@ -1478,8 +1485,9 @@ class ProgramAgent:
 
         # 与本地 skill 执行顺序一致：
         #   1) 同图号专用生成器（如 foot2 ↔ xlsx/mk_xlsx_foot2.py，产出 NX 范本四页 + 三视图）；
-        #   2) 无专用脚本但 spec 是表驱动（Board.jobs）→ skill 通用生成器 xlsx/mk_xlsx_gen.py；
-        #   3) 仍失败/板类骨架 spec → 后端通用版式 app.cnc_sheet。
+        #   2) 通用 NX 范本生成器 xlsx/mk_xlsx_nx.py（任意 spec + sheet.json + 三视图，新件也走模板）；
+        #   3) 表驱动 spec 再试 skill 通用生成器 xlsx/mk_xlsx_gen.py；
+        #   4) 最后兜底后端旧版式 app.cnc_sheet。
         # 每级失败都只降级，不让出单失败导致整单 AI 产出失败。
         total_minutes = 0.0
         used_skill_xlsx = False
@@ -1503,6 +1511,38 @@ class ProgramAgent:
             else:
                 log.warning("AI 出程序 %s：专用生成器 %s 失败（exit=%s）%s，尝试 skill 通用生成器",
                             self.order_id, dedicated.name, code, (out or "")[-300:])
+                try:
+                    xlsx_path.unlink()
+                except OSError:
+                    pass
+        # 2) 通用 NX 范本生成器（任意板类/表驱动 spec + 加工单数据 sheet.json）
+        universal = _universal_xlsx_script()
+        if not used_skill_xlsx and universal and spec_path and self.sheet_data:
+            sheet_json = self.workdir / "sheet.json"
+            try:
+                if not sheet_json.is_file():
+                    sheet_json.write_text(
+                        json.dumps(self.sheet_data, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+            except OSError:
+                pass
+            cmd = [
+                sys.executable, str(universal), str(xlsx_path),
+                "--spec", str(spec_path),
+                "--sheet", str(sheet_json),
+                "--png", str(views_png),
+            ]
+            if self.step_path:
+                cmd += ["--step", str(self.step_path), "--view", str(sheet_view_png)]
+            code, out = _run_cmd(cmd, SCRIPTS, _clean_env(self.workdir), 240)
+            if code == 0 and xlsx_path.is_file() and xlsx_path.stat().st_size > 0:
+                used_skill_xlsx = True
+                total_minutes = _sheet_total_minutes(self.sheet_data or {})
+                log.info("AI 出程序 %s：使用通用 NX 范本生成器 %s", self.order_id, universal.name)
+            else:
+                log.warning("AI 出程序 %s：通用 NX 生成器失败（exit=%s）%s，尝试表驱动生成器",
+                            self.order_id, code, (out or "")[-300:])
                 try:
                     xlsx_path.unlink()
                 except OSError:
