@@ -56,7 +56,10 @@ def main():
         sys.exit(1)
     if board.tabled and not nobuild:
         nobuild = True
-        print("!! 复合件（表驱动工序）：跳过自建件，几何以客户 STEP 为准")
+        if board.paneled:
+            print("!! 连板排版件（panel）：跳过自建件；几何基准=单件客户 STEP，整板按排版校验")
+        else:
+            print("!! 复合件（表驱动工序）：跳过自建件，几何以客户 STEP 为准")
     if board.stepped and not nobuild:
         nobuild = True
         print("!! 阶梯件：跳过自建件（mk_step 只支持等厚板），几何以客户 STEP 为准")
@@ -66,9 +69,19 @@ def main():
     tmpd = tempfile.mkdtemp(prefix="cncgate_")
     step_in = os.path.join(tmpd, board.name + ".step")
 
-    if nobuild:
+    if nobuild and board.paneled:
         print("=" * 64)
-        print("1/5  跳过自建件；用客户 STEP 做几何核对")
+        print("1/6  连板排版件：跳过客户 STEP 核对（无整板 STEP；排版校验已在 spec.check）")
+        _pp = board.panel
+        print("  连板 %d×%d = %d 件，零件 %.1f×%.1f×%.1f，板 %.1f×%.1f×%.1f，"
+              "节距 %.1f×%.1f，筋 %.1f×%.1f（齐边、X/Y 分中、Z 顶零）"
+              % (_pp["nx"], _pp["ny"], _pp["nx"] * _pp["ny"],
+                 _pp["part_l"], _pp["part_w"], board.T,
+                 board.L, board.W, board.T, _pp["pitch_x"], _pp["pitch_y"],
+                 _pp["pitch_x"] - _pp["part_l"], _pp["pitch_y"] - _pp["part_w"]))
+    elif nobuild:
+        print("=" * 64)
+        print("1/6  跳过自建件；用客户 STEP 做几何核对")
         if not ref:
             print("!! 阶梯件必须给 --ref 客户 STEP，否则没有任何几何校验")
             sys.exit(1)
@@ -93,11 +106,11 @@ def main():
             sys.exit(1)
     else:
         print("=" * 64)
-        print("1/5  几何自检件（内部用，不交付）")
+        print("1/6  几何自检件（内部用，不交付）")
         mk_step.build(board, step_in)
 
         print("=" * 64)
-        print("2/5  STEP 自检（拓扑 / 体积反算）")
+        print("2/6  STEP 自检（拓扑 / 体积反算）")
         r = chk_step.check(step_in, board.volume_analytic)
         if r["err"]:
             print("!! 拓扑错误，停止")
@@ -106,8 +119,39 @@ def main():
             print("!! 体积偏差 %.2f%% 超 0.5%%，停止" % r["dev"])
             sys.exit(1)
 
+    # ---- STEP 特征核销（2026-12-16 防漏机制）--------------------------
+    # 人看 STEP 容易「带着假设确认」，没写进工序的特征（台阶内角倒角、某层去料、
+    # 凸台顶边）就永远看不见。table/阶梯件强制建 spec.cover：STEP 枚举出的每个
+    # 特征（锥面/斜面/柱面/水平面/圆环/其他）都要登记 cut/manual/keep/confirm，
+    # 少一项直接停，不许「忘了」。
+    if ref and not board.paneled and chk_step.freecad_cmd() is None:
+        # 服务器容器没有 FreeCAD：特征核销要枚举 STEP 全部面（chk_cover 依赖 FreeCAD），
+        # 自动跳过并提示；有 FreeCAD 的本机/环境照常强制核销。
+        print("=" * 64)
+        print("（本机无 FreeCAD：跳过 STEP 特征核销，其余检查照常）")
+    elif ref and not board.paneled:
+        import chk_cover
+        _force = board.tabled or board.stepped
+        if _force and not board.cover:
+            print("=" * 64)
+            print("!! 本件缺 spec.cover（STEP 特征核销清单）：复合件/阶梯件必须先跑")
+            print("   python3 chk_cover.py --ref <客户 STEP>  列出全部特征，逐项登记处置后再编程序")
+            sys.exit(1)
+        if _force or board.cover:
+            cerr2, covinfo = chk_cover.verify(ref, board)
+            _got = chk_cover.features(ref)
+            print("=" * 64)
+            print("STEP 特征核销：%d 组（锥面/斜面/柱面/水平面/圆环/其他）" % len(_got))
+            for e in cerr2:
+                print("  !!", e)
+            for _disp, _kind, _sig, _note in covinfo:
+                print("  [%s] %-9s %-38s → %s" % (_disp, _kind, _sig, _note))
+            if cerr2:
+                print("!! STEP 特征核销未通过，停止（漏登记 = 可能漏加工/漏倒角）")
+                sys.exit(1)
+
     print("=" * 64)
-    print("3/5  NC 生成")
+    print("3/6  NC 生成")
     for k, v in mk_nc.gen(board).items():
         with open(os.path.join(outdir, k), "w", encoding="ascii") as fh:
             fh.write(v)
@@ -120,7 +164,7 @@ def main():
     print("  %-10s %dx%d" % ("img_views.png", sz[0], sz[1]))
 
     print("=" * 64)
-    print("4/5  NC 检查")
+    print("4/6  NC 检查")
     lim = chk_nc._lim(board)
     bad = 0
     for fn in sorted(f for f in os.listdir(outdir) if f.endswith(".nc")):
@@ -146,7 +190,7 @@ def main():
         sys.exit(1)
 
     print("=" * 64)
-    print("5/5  人工工步终检")
+    print("5/6  人工工步终检")
     merr, mhit = chk_nc.audit_manual(board, outdir)
     for e in merr:
         print("  !! " + e)
@@ -154,9 +198,22 @@ def main():
         print("!! 人工工步自检不通过，停止")
         sys.exit(1)
 
+    # ---- 6/6 仿真验证（2026-12-21 用户要求）：高度场去除材料 + 撞刀 + 遗漏/过切 ----
+    # 每支程序按 G0/G1/G2/G3/G41/G42/G81/G83 仿真；撞刀检查（快速穿料/快速下刀入料/
+    # 切底板/越程）所有程序必过；spec.sim 配了 target 的再与客户 STEP 栅格目标逐格比对
+    # （残留=遗漏、过切），有错直接停，不带病交付。
+    print("=" * 64)
+    print("6/6  仿真验证（材料去除 / 撞刀 / 加工遗漏·过切）")
+    import sim as nc_sim
+    serr = nc_sim.verify(board, outdir, verbose=True)
+    if serr:
+        print("!! 仿真验证不通过（%d 项），停止交付" % len(serr))
+        sys.exit(1)
+
     over, badimg = [], []
     for f in os.listdir(outdir):
-        if f.endswith(".xlsx") and not f.startswith("~"):
+        # 跳过 Excel/WPS 打开工单时生成的锁文件（.~xxx.xlsx / ~$xxx.xlsx），不是工单本身
+        if (f.endswith(".xlsx") and not f.startswith(("~", "."))):
             print("=" * 64)
             print("附加  xlsx 版面检查：%s" % f)
             # 预览图放系统临时目录：交付目录只留 NC + 工单 + 孔位图，不放检查副产物

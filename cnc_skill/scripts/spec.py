@@ -4,7 +4,6 @@
 单位 mm。坐标系：原点在零件左下角，X 向右、Y 向上、Z 向上，顶面 Z=T。
 （客户 SolidWorks 件常把原点放左上角、Y 向下，属于镜像/平移，比对脚本会自动判定。）
 """
-import re
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
@@ -20,9 +19,8 @@ from typing import List, Optional, Tuple
 #   4. `chk_nc.audit_manual()` 逐条复核：该段确实没执行、没漏标、上下游不打架
 #
 # 匹配规则（`Board.manual_hit`）：
-#   "tap_m5"     精确命中 M5 攻丝（M3/M6/任意规格同理，写 `tap_mN` 即可，
-#                无需丝锥刀库：人工攻丝时程序只钻底孔、整段攻丝裁掉）
-#   "tap"        前缀命中全部顶面攻丝（以 `tap_` 开头）
+#   "tap_m5"     精确命中 M5 攻丝
+#   "tap"        前缀命中 tap_m5 / tap_m4（以 `tap_` 开头）
 #   "side_tap"   命中所有端面攻丝；"side_R_tap" 只命中 R 面
 #   "spot"/"drill"/"chamfer" 这类动作名同时命中顶面与端面同类段
 #   "*"          全部工步人工（等于不出程序）
@@ -76,40 +74,6 @@ MANUAL_DEPS = {
     "slot":       ("seat_drill",),
 }
 
-# 任意螺纹规格的人工工步代号：tap_m3 / drill_m6 / cham_m10 ...
-# M4/M5/M8 之外（如 M3/M6）不再受丝锥刀库限制：写进 manual 后程序只钻底孔，
-# 攻丝整段裁成 REN GONG 留痕，交给人工。底孔直径仍需在钻头表里。
-_THREAD_MANUAL_RE = re.compile(r"^(tap|drill|cham)_m(\d+(?:\.\d+)?)$")
-
-
-def manual_label(key: str) -> str:
-    """人工工步代号 → 加工单/审计显示用中文名（任意螺纹规格动态生成）。"""
-    key = (key or "").strip()
-    if key in MANUAL_LABEL:
-        return MANUAL_LABEL[key]
-    m = _THREAD_MANUAL_RE.match(key)
-    if m:
-        act, num = m.group(1), m.group(2)
-        if num.endswith(".0"):
-            num = num[:-2]
-        if act == "tap":
-            return f"M{num} 攻丝（顶面）"
-        if act == "drill":
-            return f"M{num} 底孔（顶面）"
-        return f"M{num} 孔口倒角"
-    return key
-
-
-def manual_deps(key: str) -> Tuple[str, ...]:
-    """人工工步上下游依赖（任意 tap_mN / cham_mN 都依赖 drill_mN）。"""
-    key = (key or "").strip()
-    if key in MANUAL_DEPS:
-        return MANUAL_DEPS[key]
-    m = _THREAD_MANUAL_RE.match(key)
-    if m and m.group(1) in ("tap", "cham"):
-        return (f"drill_m{m.group(2)}",)
-    return ()
-
 
 # ======================================================================
 # 表驱动工序通道（2026-12-15 新增，用于超出板类骨架的复合件）
@@ -140,6 +104,7 @@ class Op:
     cutter: str = ""               # 刀具/刃具描述（加工单刀排）
     holder: str = ""               # 夹持器
     note: str = ""                 # 工步备注
+    stock: str = ""                # 余量（侧/底）如 "0.20/0.15"；加工单余量列，空则 "—"
     tag_en: str = ""               # 段头注释（NC 必须纯 ASCII，中文写不进程序）
 
 
@@ -306,10 +271,56 @@ class Board:
     features: list = field(default_factory=list)
     # 图纸与客户 3D 的冲突/报警，加工单备注区要显式列出
     conflicts: List[str] = field(default_factory=list)
+    # STEP 特征核销清单（2026-12-16 新增，防漏特征）：chk_cover 从 --ref 客户 STEP 枚举
+    # 全部面特征分组（cone/cham_plane/cyl/plane_z/torus/other），每项必须在此登记处置：
+    #   (kind, signature, disp, note)
+    #   disp: "cut" 机加工(note=工步代号) / "manual" 人工(note=工步代号) /
+    #         "keep" 保留不加工(note=原因) / "confirm" 待现场确认(note=说明)
+    # run_all 对 --ref 且 table/stepped 的件强制核销，少登记一项即停车。
+    # 签名由 `cnc cover <spec> --ref <step>` 列出后原样抄入。
+    cover: list = field(default_factory=list)
+    # 连板排版（2026-12-16 新增，mode="panel"）：24 件 6×4 一次装夹。
+    # dict 字段：part_l, part_w, nx, ny, pitch_x, pitch_y（首件左下角由对称公式算，
+    # 板中心 = G54 X/Y 0，Z 顶面 = 0；排版必须与 L×W 正好齐边，不留边距）。
+    panel: Optional[dict] = None
+    # 连板孔位图数据（views.draw_panel 消费）：outline 折线 / circles [(x,y,r)] /
+    # rects [(x0,y0,x1,y1)] / title / subtitle / detail_lines / notes；空则用旧硬编码图。
+    panel_view: Optional[dict] = None
+    # NC 仿真验证配置（sim.py 消费，2026-12-21 新增）：grid / d_table / floor_allow /
+    # jobs{prog: {stock, xfer, target}}；为空则 run_all 只跑撞刀检查（不比对几何）。
+    sim: Optional[dict] = None
+
+    def _cover_err(self):
+        """cover 条目的基础合法性（不读 STEP；与 STEP 对账在 chk_cover.verify）。"""
+        err = []
+        seen = set()
+        keys = {o.key for j in (self.jobs or []) for o in j.ops}
+        for i, e in enumerate(self.cover or []):
+            if not isinstance(e, (tuple, list)) or len(e) != 4:
+                err.append("cover[%d] 必须是 (kind, signature, disp, note) 四元组：%r" % (i, e))
+                continue
+            kind, sig, disp, note = [str(x) for x in e]
+            if kind not in ("cone", "cham_plane", "cyl", "plane_z", "torus", "other"):
+                err.append("cover[%d] kind=%r 非法" % (i, kind))
+            if disp not in ("cut", "manual", "keep", "confirm"):
+                err.append("cover[%d] disp=%r 非法（cut/manual/keep/confirm）" % (i, disp))
+            if not sig.strip() or not note.strip():
+                err.append("cover[%d] signature/note 不能为空" % i)
+            if (kind, sig) in seen:
+                err.append("cover 重复登记：%s %s" % (kind, sig))
+            seen.add((kind, sig))
+            if self.tabled and disp in ("cut", "manual") and note not in keys:
+                err.append("cover %s %s 处置 %s 指向的工步 %r 不在 jobs 里"
+                           % (kind, sig, disp, note))
+        return err
 
     @property
     def tabled(self) -> bool:
-        return self.mode == "table"
+        return self.mode in ("table", "panel")
+
+    @property
+    def paneled(self) -> bool:
+        return self.mode == "panel"
 
     @property
     def stepped(self) -> bool:
@@ -555,13 +566,45 @@ class Board:
                 ok = any(m == k or k.startswith(m + "_") for k in keys)
                 if not ok and m.startswith("side_") and len(m) > 8 and m[6] == "_":
                     ok = m[5] in "LRFB" and m[7:] in acts      # side_L_tap 这类面级写法
-                if not ok and _THREAD_MANUAL_RE.match(m):
-                    ok = True      # 任意螺纹规格：M3/M6/... 写 tap_mN 即人工攻丝
                 if not ok:
                     err.append("manual 里的「%s」不是有效工步代号（可用：%s）"
                                % (m, " / ".join(sorted(keys))))
             if not self.manual_entries():
                 err.append("manual 写了但一个工步都没命中")
+        err += self._cover_err()
+        return err
+
+    def _check_panel(self):
+        """连板排版校验：阵列必须与板尺寸齐边、节距大于零件、分中 G54 直接可用。"""
+        err = []
+        p = self.panel or {}
+        need = ("part_l", "part_w", "nx", "ny", "pitch_x", "pitch_y")
+        for k in need:
+            if k not in p:
+                err.append("panel 缺字段 %s" % k)
+        if err:
+            return err
+        pl, pw = float(p["part_l"]), float(p["part_w"])
+        nx, ny = int(p["nx"]), int(p["ny"])
+        px, py = float(p["pitch_x"]), float(p["pitch_y"])
+        if pl <= 0 or pw <= 0 or nx < 1 or ny < 1:
+            err.append("panel 尺寸/数量非法")
+            return err
+        if abs(px - pl) <= 1e-9 and nx > 1:
+            err.append("panel 列节距必须大于零件宽（槽/轮廓会相撞）")
+        if abs(py - pw) <= 1e-9 and ny > 1:
+            err.append("panel 行节距必须大于零件高")
+        # 3 列 + 5 列数：nx*pl + (nx-1)*(px-pl) 必须等于 L（齐边排版）
+        span_x = nx * pl + (nx - 1) * (px - pl)
+        span_y = ny * pw + (ny - 1) * (py - pw)
+        if abs(span_x - self.L) > 1e-6:
+            err.append("panel 横向排不满/超出：%d件×%.1f + %d筋×%.1f = %.3f ≠ L %.3f"
+                       % (nx, pl, nx - 1, px - pl, span_x, self.L))
+        if abs(span_y - self.W) > 1e-6:
+            err.append("panel 纵向排不满/超出：%d件×%.1f + %d筋×%.1f = %.3f ≠ W %.3f"
+                       % (ny, pw, ny - 1, py - pw, span_y, self.W))
+        if (self.offset_via or "").strip().lower() == "macro":
+            err.append("panel 件坐标系是 X/Y 分中直接 G54，不要用宏偏置")
         return err
 
     def _check_table(self):
@@ -574,7 +617,7 @@ class Board:
         if not _re.match(r"^G5[4-9]$", (self.coord or "").strip().upper()):
             err.append("coord = %r 非法（只支持 G54~G59）" % self.coord)
         ov = (self.offset_via or "").strip().lower()
-        if ov not in ("macro", "g52"):
+        if ov not in ("macro", "g52", "direct"):
             err.append("offset_via = %r 非法" % self.offset_via)
         elif ov == "macro" and (self.coord or "G54").strip().upper() == "G54":
             err.append("offset_via='macro' 但 coord=G54：同号宏会每跑一次自加偏移")
@@ -582,6 +625,8 @@ class Board:
             err.append("table 模式必须给 volume_ref（客户 STEP 的 FreeCAD 复核体积）")
         if not self.jobs:
             err.append("table 模式必须给 jobs（至少一支程序/一次装夹）")
+        if self.paneled:
+            err += self._check_panel()
         progs, keys = set(), set()
         for j in self.jobs:
             if not _re.match(r"^O\d{4}$", j.prog):
@@ -605,6 +650,9 @@ class Board:
                     err.append("%s / %s 没有 NC 正文" % (j.prog, o.key))
                 if o.time < 0:
                     err.append("%s / %s 工时为负" % (j.prog, o.key))
+                if o.stock and not _re.match(r"^\d+\.\d{2}/\d+\.\d{2}$", o.stock):
+                    err.append("%s / %s 余量格式应为「侧/底」如 0.20/0.15，实为 %r"
+                               % (j.prog, o.key, o.stock))
         for m in self.manual:
             m = m.strip()
             if not m or m == "*":
@@ -612,6 +660,7 @@ class Board:
             if m not in keys and not any(k.startswith(m + "_") for k in keys):
                 err.append("manual 里的「%s」不是工序表里的工步代号（可用：%s）"
                            % (m, " / ".join(sorted(keys))))
+        err += self._cover_err()
         return err
 
     # ---------------------------------------------------------------- 派生量

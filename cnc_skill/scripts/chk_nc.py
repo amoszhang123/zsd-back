@@ -15,6 +15,14 @@ def _lim(board):
     b = board.blank or (board.L + 5, board.W + 5, board.T + 2)
     m = 20.0
     zlo = -(board.T + 4)
+    if getattr(board, "paneled", False):
+        # 连板件 X/Y 分中：坐标以板中心为 0，范围 ±L/2、±W/2
+        return ((-board.L / 2 - m, board.L / 2 + m),
+                (-board.W / 2 - m, board.W / 2 + m), (zlo, 80.0))
+    if getattr(board, "tabled", False):
+        # 表驱动复合件：翻面后坐标可负（x=-Xp）、清边/环线刀心可伸出毛坯外，按最大尺寸对称放行
+        big = max(b[0], b[1], board.L, board.W) + m + 15.0
+        return ((-big, big), (-big, big), (zlo, 80.0))
     # 端面孔/通孔的钻尖会深于板厚：下限按 spec 里最深的孔放，不要一刀切 -T-4
     if board.side_holes:
         zlo = min(zlo, -max(h.axis_len for h in board.side_holes) - 2.0)
@@ -143,7 +151,7 @@ def audit_manual(board, src, verbose=True):
     src 可以是输出目录，也可以是 {文件名: 内容}（selftest 用）。
     返回 (错误列表, 实际人工工步代号列表)。有错误就该停下，不许交付。
     """
-    from spec import manual_label, manual_deps
+    from spec import MANUAL_LABEL, MANUAL_DEPS
     if isinstance(src, dict):
         files = dict(src)
     else:
@@ -175,13 +183,13 @@ def audit_manual(board, src, verbose=True):
         if f and f not in files:
             continue                      # 整支程序没生成 = 已经改人工
         errs.append("[%s] 标为人工，但程序里找不到 REN GONG 留痕 —— 该段可能仍在执行"
-                    % manual_label(k))
+                    % MANUAL_LABEL.get(k, k))
 
     # ② 不该裁的：程序里出现留痕但 spec 没写（防误裁，那是软件 bug）
     for k in marks:
         if k not in hits:
             errs.append("[%s] 程序里被裁成人工（见 %s），但 spec.manual 没写这一项"
-                        % (manual_label(k), "/".join(marks[k])))
+                        % (MANUAL_LABEL.get(k, k), "/".join(marks[k])))
 
     # ③ 唯一指令：裁了就必须彻底没有
     for k, (pat, human) in _UNIQUE.items():
@@ -192,22 +200,24 @@ def audit_manual(board, src, verbose=True):
         for fn in scope:
             if fn in files and re.search(pat, files[fn]):
                 errs.append("[%s] 已改人工，但 %s 里仍有 %s —— 没裁干净"
-                            % (manual_label(k), fn, human))
+                            % (MANUAL_LABEL.get(k, k), fn, human))
 
     # ④ 上下游都人工：只是提示（机钻+手攻 是常规做法，不拦），但必须交代顺序
-    for k in hits:
-        for u in manual_deps(k):
+    for k, ups in MANUAL_DEPS.items():
+        if k not in hits:
+            continue
+        for u in ups:
             if u in hits:
                 tips.append("%s → %s 两道都人工，注意人工顺序（先 %s，再 %s）"
-                            % (manual_label(u), manual_label(k),
-                               manual_label(u), manual_label(k)))
+                            % (MANUAL_LABEL.get(u, u), MANUAL_LABEL.get(k, k),
+                               MANUAL_LABEL.get(u, u), MANUAL_LABEL.get(k, k)))
 
     if verbose:
         if hits:
             print("  人工工步 %d 项：" % len(hits))
             for k in hits:
                 print("    - %-12s %s（程序 %s）"
-                      % (k, manual_label(k), "/".join(marks.get(k, ["—"]))))
+                      % (k, MANUAL_LABEL.get(k, "?"), "/".join(marks.get(k, ["—"]))))
         else:
             print("  本件全部机加工（spec.manual 为空）")
         for t in tips:
@@ -302,7 +312,7 @@ def audit_frame(board, src, verbose=True):
             seg = codes[max(0, i - 1):i + 4]
             if not (len(seg) == 5 and seg[0] == "G91 G28 Z0."
                     and seg[2] == "G90 G00 " + coord
-                    and seg[3] == "S5000 M03"
+                    and re.match(r"^S\d+ M03$", seg[3])
                     and seg[4].startswith("G90 G00 G43 Z70. H")):
                 errs.append("%s：%s 的「开始前 5 行」模板不全"
                             % (fn, codes[i]))

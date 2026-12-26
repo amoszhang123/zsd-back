@@ -114,6 +114,11 @@ def _origin(A, board, dx, dy, what):
     """
     coord = (board.coord or "G54").strip().upper()
     mode = (getattr(board, "offset_via", "macro") or "macro").strip().lower()
+    if mode == "direct":
+        # 连板/分中件：G54 原点就是 X/Y 分中 + Z 顶零，无偏移、无宏、无 G52
+        A("(%s X0 Y0 = X/Y FEN ZHONG, Z DING LING -- G54 ZHI JIE)" % coord)
+        A("G90 %s" % coord)
+        return
     b = _wp(coord)
     # 0 就写 0（别写成 0./0.），现场一眼能看出这一步有没有偏移
     px = n(dx, 2) if abs(dx) > 1e-9 else "0"
@@ -141,7 +146,7 @@ def _origin(A, board, dx, dy, what):
 def _tail_offset(A, board):
     """g52 模式才要取消局部偏置；macro 模式没 G52，什么都不出。"""
     mode = (getattr(board, "offset_via", "macro") or "macro").strip().lower()
-    if mode != "macro":
+    if mode == "g52":
         A("G52 X0. Y0.")
 
 
@@ -209,12 +214,11 @@ def _tool_frame(code, board):
         out.append("G91 G28 Z0.")
         out.append("M06 T%d" % t)
         out.append("G90 G00 %s" % coord)
-        out.append("S5000 M03")
+        # 每把刀只出一个工艺 S（专家 2026-12-24：不要先 S5000 再覆盖 —— 程序单
+        # 只写工艺转速，程序里出现两条 S 会被判"程序单与程序不一致"，主轴也会先
+        # 起转到 5000 再落回。无 s_real 时才用 5000 兜底。）
+        out.append("S%d M03" % (s_real if s_real is not None else 5000))
         out.append("G90 G00 G43 Z70. H%d" % t)
-        # 模板 S5000 是换刀后先起转的安全行；各刀工艺转速在其后覆盖生效，
-        # 否则攻丝 S400→5000 会与 F=S×P 的刚性攻丝进给不匹配、乱牙断丝锥。
-        if s_real is not None and s_real != 5000:
-            out.append("S%d M03" % s_real)
         out.append("M8")
         out.extend(body)
         while out and not out[-1].strip():
@@ -239,8 +243,8 @@ def _post(code, board):
       ③ 注释压平成单层括号：FANUC 的圆括号注释不嵌套，外层遇到第一个 ')' 就闭合，
          后面的内容变成非法代码（如 (A (B) C) → 注释只到「(A (B)」，余下「C)」报警）。
       ④ 刀段框架：每把刀开始前 5 行（G91 G28 Z0. / M06 Txx / G90 G00 G5x /
-         S5000 M03 / G90 G00 G43 Z70. Hxx + M8），执行完 5 行（G0 Z50. / M05 /
-         M09 / G80 / M00）。结束段用 M00 无条件停，出厂程序不出 M01。
+         S<工艺转速> M03 / G90 G00 G43 Z70. Hxx + M8），执行完 5 行（G0 Z50. /
+         M05 / M09 / G80 / M00）。结束段用 M00 无条件停，出厂程序不出 M01。
     """
     import re
     coord = (board.coord or "G54").strip().upper()
@@ -478,30 +482,22 @@ def op10(board, prog="O0010"):
 
             thr = hs[0].thread
             if thr > 0:
-                _tap_key = "tap_m%d" % int(round(thr))
+                tb_tp = tools.tap(thr)
+                p = PITCH.get(float(thr), 0.8)                # 粗牙螺距
+                f_ = tap_feed(thr)
                 A("")
-                if board.manual_hit(_tap_key):
-                    # 人工攻丝：不查丝锥刀库（任意螺纹规格都支持），只留带 [K:] 的
-                    # 占位段；_strip_manual 会整段裁掉并留 REN GONG 留痕，底孔照钻。
-                    A("(=== REN GONG  M%g  GANG XING GONG SI  TONG  (SHOU GONG) ===)  [K:%s]"
-                      % (thr, _tap_key))
-                    A("G0 Z50.")
-                else:
-                    tb_tp = tools.tap(thr)
-                    p = PITCH.get(float(thr), 0.8)            # 粗牙螺距
-                    f_ = tap_feed(thr)
-                    A("(=== T%d  M%g X %s  GANG XING GONG SI  TONG  (M29) ===)  [K:%s]"
-                      % (tb_tp, thr, n(p, 1), _tap_key))
-                    A("T%d M6" % tb_tp)
-                    A("S400 M3")
-                    A("G43 H%d Z50. M8" % tb_tp)
-                    A("M29 S400")
-                    A("G0 X%s Y%s" % (n(hs[0].cx), n(hs[0].cy)))
-                    A("G99 G84 Z%s R3. F%d." % (n(-(T + 2.0)), f_))
-                    for h in hs[1:]:
-                        A("X%s Y%s" % (n(h.cx), n(h.cy)))
-                    A("G80")
-                    A("G0 Z50.")
+                A("(=== T%d  M%g X %s  GANG XING GONG SI  TONG  (M29) ===)  [K:tap_m%d]"
+                  % (tb_tp, thr, n(p, 1), int(round(thr))))
+                A("T%d M6" % tb_tp)
+                A("S400 M3")
+                A("G43 H%d Z50. M8" % tb_tp)
+                A("M29 S400")
+                A("G0 X%s Y%s" % (n(hs[0].cx), n(hs[0].cy)))
+                A("G99 G84 Z%s R3. F%d." % (n(-(T + 2.0)), f_))
+                for h in hs[1:]:
+                    A("X%s Y%s" % (n(h.cx), n(h.cy)))
+                A("G80")
+                A("G0 Z50.")
 
     # ---------------- 沉窝
     if cb:
@@ -738,6 +734,7 @@ def op_end(board, face, prog, tag, note):
     fw = board.W if face in ("L", "R") else board.L
     tb_spot, tb_dr = tools.SPOT, tools.drill(round(2 * r, 2))
     tr = hs[0].thread or 5.0          # 螺纹规格（spec 未标按 M5，兼容旧件）
+    tb_tap = tools.tap(tr)
 
     L_ = []
     A = _mkapp(L_)
@@ -799,25 +796,18 @@ def op_end(board, face, prog, tag, note):
         A("G0 Z50.")
 
     A("")
-    if board.manual_hit("side_tap", face):
-        # 人工端面攻丝：任意螺纹规格都不查丝锥刀库，裁段留痕交给人工
-        A("(=== REN GONG  M%g  GANG XING GONG SI  DUAN MIAN  SHEN %s  (SHOU GONG) ===)  [K:side_tap]"
-          % (tr, n(tap_d, 1)))
-        A("G0 Z50.")
-    else:
-        tb_tap = tools.tap(tr)
-        A("(=== T%d  M%g X %.1f  GANG XING GONG SI  SHEN %s  (M29) ===)  [K:side_tap]"
-          % (tb_tap, tr, PITCH.get(float(tr), 0.8), n(tap_d, 1)))
-        A("T%d M6" % tb_tap)
-        A("S400 M3")
-        A("G43 H%d Z50. M8" % tb_tap)
-        A("M29 S400")
-        A("G0 X%s Y%s" % (n(hs[0].y), n(hs[0].z)))
-        A("G99 G84 Z%s R3. F%d." % (n(-tap_d), tap_feed(tr)))
-        for h in hs[1:]:
-            A("X%s Y%s" % (n(h.y), n(h.z)))
-        A("G80")
-        A("G0 Z50.")
+    A("(=== T%d  M%g X %.1f  GANG XING GONG SI  SHEN %s  (M29) ===)  [K:side_tap]"
+      % (tb_tap, tr, PITCH.get(float(tr), 0.8), n(tap_d, 1)))
+    A("T%d M6" % tb_tap)
+    A("S400 M3")
+    A("G43 H%d Z50. M8" % tb_tap)
+    A("M29 S400")
+    A("G0 X%s Y%s" % (n(hs[0].y), n(hs[0].z)))
+    A("G99 G84 Z%s R3. F%d." % (n(-tap_d), tap_feed(tr)))
+    for h in hs[1:]:
+        A("X%s Y%s" % (n(h.y), n(h.z)))
+    A("G80")
+    A("G0 Z50.")
     A("")
     A("M9")
     A("G91 G28 Z0.")
@@ -1188,27 +1178,20 @@ def op10_step(board, prog="O0010"):
             A("G0 Z3.")
             A("G0 Z50.")
         if h.thread > 0:
-            _tap_key = "tap_m%d" % int(round(h.thread))
+            tb_tp = tools.tap(h.thread)
+            p = PITCH.get(float(h.thread), 0.7)
+            f_ = tap_feed(h.thread)
             A("")
-            if board.manual_hit(_tap_key):
-                # 人工攻丝：不查丝锥刀库（任意螺纹规格都支持）
-                A("(=== REN GONG  M%g  GANG XING GONG SI  TONG  (SHOU GONG) ===)  [K:%s]"
-                  % (h.thread, _tap_key))
-                A("G0 Z50.")
-            else:
-                tb_tp = tools.tap(h.thread)
-                p = PITCH.get(float(h.thread), 0.7)
-                f_ = tap_feed(h.thread)
-                A("(=== T%d  M%g X %s  GANG XING GONG SI  TONG  (M29) ===)  [K:%s]"
-                  % (tb_tp, h.thread, n(p, 2), _tap_key))
-                A("T%d M6" % tb_tp)
-                A("S400 M3")
-                A("G43 H%d Z50. M8" % tb_tp)
-                A("M29 S400")
-                A("G0 X%s Y%s" % (n(h.cx), n(h.cy)))
-                A("G99 G84 Z%s R3. F%d." % (n(-(T + 2.0)), f_))
-                A("G80")
-                A("G0 Z50.")
+            A("(=== T%d  M%g X %s  GANG XING GONG SI  TONG  (M29) ===)  [K:tap_m%d]"
+              % (tb_tp, h.thread, n(p, 2), int(round(h.thread))))
+            A("T%d M6" % tb_tp)
+            A("S400 M3")
+            A("G43 H%d Z50. M8" % tb_tp)
+            A("M29 S400")
+            A("G0 X%s Y%s" % (n(h.cx), n(h.cy)))
+            A("G99 G84 Z%s R3. F%d." % (n(-(T + 2.0)), f_))
+            A("G80")
+            A("G0 Z50.")
 
     # ---------------- 凸台顶边倒角
     if dia > 0:

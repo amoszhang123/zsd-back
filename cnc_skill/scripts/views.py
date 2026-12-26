@@ -134,6 +134,10 @@ def draw(board, out_png):
     （Y=18 六个通孔 + 厚度中线八个盲孔），同一套代码都能出。
     复合件（mode="table"）的几何不在板类特征里，走 draw_table。
     """
+    if getattr(board, "paneled", False):
+        return draw_panel(board, out_png)
+    if getattr(board, "gen_view", False):
+        return _draw_generic_plate(board, out_png)
     if getattr(board, "tabled", False):
         return draw_table(board, out_png)
     L, W, T, C = board.L, board.W, board.T, board.corner
@@ -492,6 +496,266 @@ def draw(board, out_png):
     return img.size
 
 
+
+def _draw_panel_view(board, pv, out_png):
+    """通用连板孔位图：几何/文字全部来自 board.panel_view（spec 提供）。
+
+    左侧整板俯视（逐件画 outline / circles / rects），右侧单件详图（同一套局部
+    几何放大），下方说明用 pv["notes"]。仍过 _AuditDraw 的文字越界 / 尺寸重叠自检。
+    """
+    p = board.panel
+    pl, pw, nx, ny = p["part_l"], p["part_w"], int(p["nx"]), int(p["ny"])
+    px_, py_ = p["pitch_x"], p["pitch_y"]
+    BL, BW = board.L, board.W
+    S = min(1.55, 720.0 / BW, 760.0 / BL)
+    left_x, top_y = 118.0, 124.0
+    x0 = left_x + BL / 2.0 * S
+    y0 = top_y
+    X = lambda x: x0 + x * S
+    Y = lambda y: y0 + (BW / 2.0 - y) * S
+
+    Wd = 1540
+    H = int(top_y + BW * S + 220)
+    img = Image.new("RGB", (Wd, H), "white")
+    d = _AuditDraw(ImageDraw.Draw(img), Wd, H)
+    f9, f10, f11, f12, f14, f16 = fd(9), fd(10), fd(11), fd(12), fd(14), fd(16)
+
+    d.text((24, 14), pv.get("title") or ("%s %s — 孔位图" % (board.name, board.title)),
+           font=f16, fill=BLACK)
+    if pv.get("subtitle"):
+        d.text((24, 42), pv["subtitle"], font=f11, fill=GREY)
+
+    # 整板外框
+    d.rectangle([X(-BL / 2), Y(BW / 2), X(BL / 2), Y(-BW / 2)], outline=BLACK, width=2)
+
+    outline = pv.get("outline") or []
+    circles = pv.get("circles") or []
+    rects = pv.get("rects") or []
+    oxs = [-BL / 2 + i * px_ for i in range(nx)]
+    oys = [-BW / 2 + j * py_ for j in range(ny)]
+
+    for ox in oxs:
+        for oy in oys:
+            if outline:
+                d.line([(X(ox + a), Y(oy + b)) for a, b in outline] +
+                       [(X(ox + outline[0][0]), Y(oy + outline[0][1]))],
+                       fill=BLACK, width=1, joint="curve")
+            for r_ in rects:
+                d.line([(X(ox + r_[0]), Y(oy + r_[1])), (X(ox + r_[2]), Y(oy + r_[1]))],
+                       fill=THIN, width=1)
+                d.line([(X(ox + r_[0]), Y(oy + r_[3])), (X(ox + r_[2]), Y(oy + r_[3]))],
+                       fill=THIN, width=1)
+            for cx_, cy_, cr_ in circles:
+                rp = max(cr_ * S, 1.0)
+                px, py = X(ox + cx_), Y(oy + cy_)
+                d.ellipse([px - rp, py - rp, px + rp, py + rp], outline=RED, width=1)
+
+    # 板中心 G54 原点与坐标轴
+    ox_, oy_ = X(0), Y(0)
+    axl = min(70.0, BL * 0.16)
+    d.line([(ox_, oy_), (X(axl), oy_)], fill=RED, width=1)
+    arrow(d, X(axl), oy_, 1, 0, 7, RED)
+    d.line([(ox_, oy_), (ox_, Y(axl))], fill=RED, width=1)
+    arrow(d, ox_, Y(axl), 0, -1, 7, RED)
+    d.text((X(axl) + 4, oy_ - 14), "X", font=f12, fill=RED)
+    d.text((ox_ + 6, Y(axl) - 12), "Y", font=f12, fill=RED)
+    d.text((ox_ + 5, oy_ + 4), "G54 (0,0)", font=f9, fill=RED)
+
+    # 总尺寸
+    hdim(d, f12, X(-BL / 2), X(BL / 2), Y(-BW / 2) + 46, fmt(BL), fs=12, above=False)
+    vdim(d, f12, Y(-BW / 2), Y(BW / 2), X(-BL / 2) - 58, fmt(BW), fs=12)
+
+    # 列原点（底部）与行原点（左侧）
+    for ox in oxs:
+        s_ = fmt(ox)
+        tw = d.textlength(s_, font=f9)
+        d.line([(X(ox), Y(-BW / 2) + 6), (X(ox), Y(-BW / 2) + 12)], fill=GREY, width=1)
+        d.text((X(ox) - tw / 2, Y(-BW / 2) + 15), s_, font=f9, fill=GREY)
+    for oy in oys:
+        s_ = fmt(oy)
+        tw = d.textlength(s_, font=f9)
+        d.line([(X(-BL / 2) - 8, Y(oy)), (X(-BL / 2) - 2, Y(oy))], fill=GREY, width=1)
+        d.text((X(-BL / 2) - 12 - tw, Y(oy) - 5), s_, font=f9, fill=GREY)
+
+    # ---------------------------------------------------------------- 单件详图
+    bx, by = left_x + BL * S + 46.0, 100.0
+    S2 = min(3.5, (Wd - bx - 90.0) / max(pl, 1.0))
+    PX = lambda x: bx + x * S2
+    PY = lambda y: by + (pw - y) * S2
+    d.rectangle([bx - 12, by - 26, bx + pl * S2 + 14, by + pw * S2 + 12],
+                outline=THIN, width=1)
+    d.text((bx, by - 22), "单件详图（局部坐标，左下角 0,0）", font=f11, fill=BLACK)
+    if outline:
+        d.line([(PX(a), PY(b)) for a, b in outline] +
+               [(PX(outline[0][0]), PY(outline[0][1]))],
+               fill=BLACK, width=2, joint="curve")
+    for r_ in rects:
+        d.line([(PX(r_[0]), PY(r_[1])), (PX(r_[2]), PY(r_[1]))], fill=THIN, width=1)
+        d.line([(PX(r_[0]), PY(r_[3])), (PX(r_[2]), PY(r_[3]))], fill=THIN, width=1)
+    for cx_, cy_, cr_ in circles:
+        rp = max(cr_ * S2, 1.5)
+        px, py = PX(cx_), PY(cy_)
+        d.ellipse([px - rp, py - rp, px + rp, py + rp], outline=RED, width=1)
+        d.line([(px - rp - 3, py), (px + rp + 3, py)], fill=RED, width=1)
+        d.line([(px, py - rp - 3), (px, py + rp + 3)], fill=RED, width=1)
+
+    ty2 = by + pw * S2 + 22
+    for i, t in enumerate(pv.get("detail_lines") or []):
+        d.text((bx - 12, ty2 + i * 20), t, font=f10, fill=BLACK if i < 6 else GREY)
+
+    # ---------------------------------------------------------------- 说明
+    ty = Y(-BW / 2) + 88
+    notes = pv.get("notes") or []
+    for i, t in enumerate(notes):
+        d.text((24, ty + i * 21), t, font=f10,
+               fill=BLACK if i < len(notes) - 1 else GREY)
+
+    foot = ("红色 = 孔；黑色 = 轮廓；S=%.2f px/mm（约 1:%d）；尺寸单位 mm；"
+            "A4 按 100%% 打印勿缩放；几何基准：客户 STEP"
+            % (S, max(1, int(round(3.7795 / S)))))
+    d.text((24, ty + len(notes) * 21 + 8), foot, font=f10, fill=GREY)
+
+    img.save(out_png)
+    bad = d.audit()
+    if bad:
+        print("!! 孔位图排版自检失败 %d 处：" % len(bad))
+        for b in bad:
+            print("   -", b)
+        sys.exit(2)
+    print("   视图自检：文字 %d 行均在画布内，尺寸文字无重叠" % getattr(d, "nd", 0))
+    return img.size
+
+
+def draw_panel(board, out_png):
+    """连板排版孔位图：6×4 整板俯视 + 单件局部详图 + 坐标说明。"""
+    if getattr(board, "panel_view", None):
+        return _draw_panel_view(board, board.panel_view, out_png)
+    W, H = 1240, 760
+    img = Image.new("RGB", (W, H), "white")
+    d = _AuditDraw(ImageDraw.Draw(img), W, H)
+    f9, f10, f11, f12, f14, f16 = fd(9), fd(10), fd(11), fd(12), fd(14), fd(16)
+    p = board.panel
+    pl, pw, nx, ny = p["part_l"], p["part_w"], int(p["nx"]), int(p["ny"])
+    px_, py_ = p["pitch_x"], p["pitch_y"]
+    BL, BW = board.L, board.W
+    S = 2.70
+    x0, y0 = 110.0, 118.0
+    X = lambda x: x0 + (x + BL / 2.0) * S
+    Y = lambda y: y0 + (BW / 2.0 - y) * S
+
+    d.text((24, 14), "%s %s — 孔位图（%d×%d 连板）"
+           % (board.name, board.title, nx, ny), font=f16, fill=BLACK)
+    d.text((24, 40), "整板 %.0f×%.0f×%.0f　G54 X/Y 分中（板中心 0,0）　Z 顶零（顶面 Z0 / 底面 Z-15）　一次装夹"
+           % (BL, BW, board.T), font=f11, fill=GREY)
+
+    # 整板外框
+    d.rectangle([X(-BL / 2), Y(BW / 2), X(BL / 2), Y(-BW / 2)], outline=BLACK, width=2)
+
+    # 局部轮廓（与 spec 一致）
+    B = [(3, 0), (37, 0), (40, 3), (40, 20), (37, 23), (3, 23), (0, 20), (0, 3)]
+    G = [(3, 0), (9, 0), (12, 3), (12, 20), (9, 23), (3, 23), (0, 20), (0, 3)]
+    cols = [-(BL / 2) + pl / 2 + i * px_ for i in range(nx)]
+    rows = [-(BW / 2) + pw / 2 + j * py_ for j in range(ny)]
+
+    def _stadium(cx, cy, half, r):
+        pts = []
+        for k in range(0, 19):
+            a = -math.pi / 2 + math.pi * k / 18.0
+            pts.append((cx + half + r * math.cos(a), cy + r * math.sin(a)))
+        for k in range(0, 19):
+            a = math.pi / 2 + math.pi * k / 18.0
+            pts.append((cx - half + r * math.cos(a), cy + r * math.sin(a)))
+        return pts + [pts[0]]
+
+    for cy in rows:
+        for cx in cols:
+            ox, oy = cx - pl / 2, cy - pw / 2
+            d.line([(X(ox + a), Y(oy + b)) for a, b in B], fill=BLACK, width=1)
+            d.line([(X(ox + a), Y(oy + b)) for a, b in G], fill=GREY, width=1)
+            # M8 底孔
+            hx, hy, hr = ox + 6.0, oy + 11.5, 3.4
+            d.ellipse([X(hx - hr), Y(hy + hr), X(hx + hr), Y(hy - hr)],
+                      outline=BLACK, width=1)
+            # 2 条槽 4.5×17.5（半直边 6.5、端 R2.25）
+            for sy in (6.0, 17.0):
+                pts = _stadium(ox + 26.0, oy + sy, 6.5, 2.25)
+                d.line([(X(a), Y(b)) for a, b in pts], fill=BLACK, width=1)
+
+    # 中心原点与坐标轴（板中心正好落在 12mm 十字筋上）
+    ox_, oy_ = X(0), Y(0)
+    d.line([(ox_, oy_), (X(23.0), oy_)], fill=RED, width=1)
+    arrow(d, X(23.0), oy_, 1, 0, 7, RED)
+    d.line([(ox_, oy_), (ox_, Y(22.0))], fill=RED, width=1)
+    arrow(d, ox_, Y(22.0), 0, -1, 7, RED)
+    d.text((X(24.0), oy_ - 14), "X", font=f12, fill=RED)
+    d.text((ox_ + 6, Y(22.0) - 10), "Y", font=f12, fill=RED)
+    d.text((ox_ + 5, oy_ + 4), "G54 (0,0)", font=f9, fill=RED)
+
+    # 尺寸：总宽/总高
+    hdim(d, f12, X(-BL / 2), X(BL / 2), Y(-BW / 2) + 44, "300", fs=12)
+    vdim(d, f12, Y(-BW / 2), Y(BW / 2), X(-BL / 2) - 40, "128", fs=12)
+
+    # 列中心与行中心标注
+    for i, cxx in enumerate(cols):
+        d.line([(X(cxx), Y(-BW / 2) + 8), (X(cxx), Y(-BW / 2) + 14)], fill=GREY, width=1)
+        s_ = ("%g" % cxx)
+        tw = d.textlength(s_, font=f9)
+        d.text((X(cxx) - tw / 2, Y(-BW / 2) + 16), s_, font=f9, fill=GREY)
+    for cy in rows:
+        s_ = ("%g" % cy)
+        d.line([(X(-BL / 2) - 8, Y(cy)), (X(-BL / 2) - 2, Y(cy))], fill=GREY, width=1)
+        tw = d.textlength(s_, font=f9)
+        d.text((X(-BL / 2) - 12 - tw, Y(cy) - 5), s_, font=f9, fill=GREY)
+
+    # ---------------------------------------------------------------- 单件详图
+    bx, by = 950.0, 96.0
+    S2 = 4.2
+    PX = lambda x: bx + x * S2
+    PY = lambda y: by + (23.0 - y) * S2
+    d.rectangle([bx - 12, by - 26, bx + 282, by + 300], outline=THIN, width=1)
+    d.text((bx, by - 22), "单件详图（局部坐标，左下角 0,0）", font=f11, fill=BLACK)
+    d.line([(PX(0), PY(0)), (PX(0), PY(0))], fill=BLACK)
+    d.line([(PX(a), PY(b)) for a, b in B], fill=BLACK, width=2)
+    d.line([(PX(a), PY(b)) for a, b in G], fill=GREY, width=1)
+    d.ellipse([PX(6.0 - 3.4), PY(11.5 + 3.4), PX(6.0 + 3.4), PY(11.5 - 3.4)],
+              outline=BLACK, width=2)
+    d.line([(PX(6.0 - 3.4), PY(11.5)), (PX(6.0 + 3.4), PY(11.5))], fill=RED, width=1)
+    d.line([(PX(6.0), PY(11.5 - 3.4)), (PX(6.0), PY(11.5 + 3.4))], fill=RED, width=1)
+    for sy in (6.0, 17.0):
+        pts = _stadium(26.0, sy, 6.5, 2.25)
+        d.line([(PX(a), PY(b)) for a, b in pts], fill=BLACK, width=2)
+    # 详图文字（放在空白区，避免压轮廓）
+    d.text((bx, by + 126), "M8 底孔 Φ6.8：(6, 11.5) 贯穿", font=f10, fill=BLACK)
+    d.text((bx, by + 146), "2×槽 4.5×17.5：(26, 6) / (26, 17)", font=f10, fill=BLACK)
+    d.text((bx, by + 166), "槽/外形切到 Z-14.80，留 0.20 底膜", font=f10, fill=GREY)
+    d.text((bx, by + 186), "凸台 12×23 高 7；台阶面 Z-7", font=f10, fill=BLACK)
+    d.text((bx, by + 206), "外形 40×23，四角 C3；底板厚 8", font=f10, fill=BLACK)
+    d.text((bx, by + 226), "倒角 C0.5：凸台顶边/孔口/台阶外沿", font=f10, fill=BLACK)
+    d.text((bx, by + 246), "M8 攻丝 24 处人工（拆件后手攻）", font=f10, fill=GREY)
+    d.text((bx, by + 266), "端面 2×M4 不在连板工序内（另做）", font=f10, fill=GREY)
+
+    # ---------------------------------------------------------------- 说明
+    ty = Y(-BW / 2) + 86
+    notes = [
+        "① 排板：6 列 × 4 行 = 24 件同向；板 300×128×15，单件 40×23×15；边距 0（最外缘即板边）",
+        "② 节距：X 52（40+12 筋）/ Y 35（23+12 筋）；列中心 −130 / −78 / −26 / 26 / 78 / 130，行中心 ±17.5 / ±52.5",
+        "③ 每件：Φ6.8 通孔 (6,11.5) + 2×槽 4.5×17.5 (26,6)/(26,17) + 台阶 Z-7 + 凸台 12×23；全部同向",
+        "④ 全程序 G54：X/Y 分中（板中心）、Z 顶零；槽/外形留 0.20 底膜保持整板连接，拆件后去膜去毛刺",
+        "⑤ 槽口倒角人工修；S=2.70 px/mm，单位 mm；A4 按 100% 打印勿缩放；几何基准：单件客户 STEP",
+    ]
+    for i, t in enumerate(notes):
+        d.text((24, ty + i * 21), t, font=f10, fill=BLACK if i < 4 else GREY)
+
+    img.save(out_png)
+    bad = d.audit()
+    if bad:
+        print("!! 孔位图排版自检失败 %d 处：" % len(bad))
+        for b in bad:
+            print("   -", b)
+        sys.exit(2)
+    print("   视图自检：文字 %d 行均在画布内，尺寸文字无重叠" % getattr(d, "nd", 0))
+    return img.size
+
 def draw_table(board, out_png):
     """复合件（表驱动工序）孔位图：主视图 + F-F 厚度链 + 孔位表。
 
@@ -657,3 +921,132 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def _draw_generic_plate(board, out_png):
+    """通用板/导轨初稿孔位图（prt 几何自动生成件，gen_view=True）：
+    只画 bbox 外形 + 全部顶面孔（d 与 d2）+ 名称/尺寸/孔规格统计/页脚，文字互不重叠、画布内。"""
+    W, H = 940, 690
+    img = Image.new("RGB", (W, H), "white")
+    d = _AuditDraw(ImageDraw.Draw(img), W, H)
+    f9, f10, f11, f12, f14 = fd(9), fd(10), fd(11), fd(12), fd(14)
+    L, Wd, T = board.L, board.W, board.T
+    # 画图区域：左 70..620，上 120..560
+    bx0, by0, bw, bh = 70.0, 120.0, 540.0, 430.0
+    S = min(bw / max(L, 1e-6), bh / max(Wd, 1e-6))   # 按画区放大（小件 29×18 也能看清孔位）
+    ox = bx0 + (bw - L * S) / 2.0
+    oy = by0 + (bh - Wd * S) / 2.0
+    X = lambda xp: ox + (xp - (-L / 2.0)) * S
+    Y = lambda yp: oy + (Wd / 2.0 - yp) * S
+    d.text((24, 14), "%s %s — 孔位图" % (board.name, board.title),
+           font=f14, fill=BLACK)
+    d.text((24, 40), "外形 %.1f×%.1f×%.1f  S=%.2f px/mm（STEP 坐标，原点为 bbox 中心）"
+           % (L, Wd, T, S), font=f10, fill=GREY)
+    # 外形：board.outline2d 给出异形轮廓折线（居中坐标）时按实际轮廓画，否则画 bbox 矩形
+    _ol = getattr(board, "outline2d", None)
+    if _ol:
+        d.line([(X(px), Y(py)) for px, py in _ol] + [(X(_ol[0][0]), Y(_ol[0][1]))],
+               fill=BLACK, width=2)
+    else:
+        d.line([(X(-L / 2), Y(-Wd / 2)), (X(L / 2), Y(-Wd / 2)), (X(L / 2), Y(Wd / 2)),
+                (X(-L / 2), Y(Wd / 2)), (X(-L / 2), Y(-Wd / 2))], fill=BLACK, width=2)
+    feats = board.features or []
+    def _rect_dash(x0, y0, x1, y1, col=GREY):
+        """顶视投影虚线矩形（水平孔/不可见轮廓）。"""
+        def dline(ax, ay, bx, by):
+            L_ = math.hypot(bx - ax, by - ay)
+            if L_ < 1e-6:
+                return
+            n = max(1, int(L_ / 8))
+            for i in range(0, n):
+                t0, t1 = i / float(n), (i + 0.55) / float(n)
+                d.line([(ax + (bx - ax) * t0, ay + (by - ay) * t0),
+                        (ax + (bx - ax) * t1, ay + (by - ay) * t1)], fill=col, width=1)
+        dline(x0, y0, x1, y0)
+        dline(x1, y0, x1, y1)
+        dline(x1, y1, x0, y1)
+        dline(x0, y1, x0, y0)
+    for g in feats:
+        k = g.get('kind')
+        if k == 'rect':
+            _rect_dash(X(g['x0']), Y(g['y1']), X(g['x1']), Y(g['y0']))
+        elif k in ('hole', 'cbore', 'circle'):
+            r = g['d'] / 2.0 * S
+            rx, ry = X(g['x']), Y(g['y'])
+            if k == 'cbore':
+                d.ellipse([rx - g['d'] / 2.0 * S, ry - g['d'] / 2.0 * S,
+                           rx + g['d'] / 2.0 * S, ry + g['d'] / 2.0 * S], outline=BLACK, width=1)
+                r2 = g.get('d2', 0) / 2.0 * S
+                if r2 > 0.4:
+                    d.ellipse([rx - r2, ry - r2, rx + r2, ry + r2], outline=BLACK, width=1)
+            elif r >= 0.8:
+                d.ellipse([rx - r, ry - r, rx + r, ry + r], outline=BLACK, width=1)
+            else:
+                d.line([(rx - 2, ry), (rx + 2, ry)], fill=RED, width=1)
+                d.line([(rx, ry - 2), (rx, ry + 2)], fill=RED, width=1)
+    # 右侧文字：尺寸与孔规格统计
+    tx = 650
+    d.text((tx, 120), "尺寸：L %.1f × W %.1f × T %.1f" % (L, Wd, T), font=f11, fill=BLACK)
+    d.text((tx, 142), "外形/孔位取自 STEP（x,y 中心对称）", font=f9, fill=GREY)
+    grp = {}
+    for g in feats:
+        k = g.get('kind')
+        if k == 'cbore':
+            key = "沉孔 Φ%.1f / Φ%.1f" % (g['d'], g.get('d2', 0))
+        elif k in ('hole', 'circle'):
+            key = "孔 Φ%.1f" % g['d']
+        else:
+            continue
+        grp[key] = grp.get(key, 0) + 1
+    yy = 176
+    d.text((tx, yy), "孔规格（%d 处）：" % len([g for g in feats if g.get('kind') in ('hole', 'cbore')]),
+           font=f11, fill=BLACK)
+    yy += 24
+    for k in sorted(grp):
+        if yy > 600:
+            d.text((tx, yy), "…（余 %d 类，详见工单/孔位表）" % max(0, len(grp)), font=f9, fill=GREY)
+            break
+        d.text((tx, yy), "%s × %d" % (k, grp[k]), font=f10, fill=BLACK)
+        yy += 18
+        # 逐孔坐标（G54 分中坐标）
+        _cs = ["(%.2f, %.2f)" % (g["x"], g["y"]) for g in feats
+               if g.get("kind") in ("hole", "cbore", "circle")
+               and (("沉孔 Φ%.1f / Φ%.1f" % (g["d"], g.get("d2", 0))) if g["kind"] == "cbore"
+                    else ("孔 Φ%.1f" % g["d"])) == k]
+        _line = ""
+        for _c in _cs:
+            if _line and len(_line) + len(_c) + 2 > 30:
+                d.text((tx + 10, yy), _line, font=f9, fill=GREY)
+                yy += 15
+                _line = _c
+            else:
+                _line = (_line + " " + _c) if _line else _c
+        if _line:
+            d.text((tx + 10, yy), _line, font=f9, fill=GREY)
+            yy += 15
+    yy += 10
+    sides = [g for g in feats if g.get('kind') == 'side']
+    rects = [g for g in feats if g.get('kind') == 'rect']
+    if sides:
+        d.text((tx, yy), "水平孔 / 侧孔（非顶视，需翻面加工）：", font=f10, fill=BLACK)
+        yy += 22
+        for g in sides:
+            d.text((tx, yy), "%s 面  Φ%.1f 深 %.1f" % (g.get('face', ''), g['d'],
+                                                       g.get('depth', 0.0)),
+                   font=f10, fill=BLACK)
+            yy += 18
+            d.text((tx, yy), "   X%.1f  高向 Z%.1f（居中）" % (g['x'], g.get('z', 0.0)),
+                   font=f9, fill=GREY)
+            yy += 18
+    if rects and yy < 600:
+        d.text((tx, yy), "虚线带 = 水平孔顶视投影", font=f9, fill=GREY)
+    d.text((24, 636), "注：水平孔/侧孔见右侧列表（三装夹）；螺纹攻丝列人工工步；"
+           "红色十字 = 小孔中心。单位 mm。", font=f9, fill=GREY)
+    d.text((24, 656), "红色十字 = 小孔中心标记；双圆 = 沉孔（大圆沉孔/小圆底孔）。",
+           font=f9, fill=GREY)
+    img.save(out_png)
+    bad = d.audit()
+    if bad:
+        raise SystemExit("孔位图（通用）排版自检失败 %d 处：\n  - %s"
+                         % (len(bad), "\n  - ".join(bad[:12])))
+    return (W, H)

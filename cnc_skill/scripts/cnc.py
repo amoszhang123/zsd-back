@@ -114,6 +114,15 @@ def cmd_views(a):
     return _run("views.py", [a.spec, a.outdir])
 
 
+def cmd_cover(a):
+    """STEP 特征核销：列出全部面特征并对照 spec.cover 核销（防漏倒角/漏去料）。"""
+    args = []
+    if getattr(a, "spec", None):
+        args.append(a.spec)
+    args += ["--ref", a.ref]
+    return _run("chk_cover.py", args)
+
+
 def cmd_preview(a):
     args = [a.xlsx]
     if a.out:
@@ -352,6 +361,11 @@ def main():
     p.add_argument("spec")
     p.add_argument("outdir")
     p.set_defaults(fn=cmd_views)
+
+    p = sub.add_parser("cover", help="STEP 特征核销（列出全部特征，对照 spec.cover，防漏）")
+    p.add_argument("spec", nargs="?")
+    p.add_argument("--ref", required=True, help="客户标准件 STEP")
+    p.set_defaults(fn=cmd_cover)
 
     p = sub.add_parser("preview", help="xlsx 版面预览/溢出检查")
     p.add_argument("xlsx")
