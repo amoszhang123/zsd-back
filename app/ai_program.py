@@ -355,7 +355,7 @@ _AGENT_RULES = """你是工厂 ERP 后端的 CNC 编程 Agent。任务：根据�
 
 工作流程（必须遵守）：
 1. 先通读首条消息里的图纸文字与 STEP 几何摘要；需要规范时用 read_skill_file 读 references/spec-reference.md、references/process-rules.md、scripts/specs/_template.py 和与结构最接近的样例（如 scripts/specs/c06.py、c05014.py、0e26604217.py）。
-2. 把图纸读成参数表，用 write_spec 写一份 spec（SPEC = Board(...)）；尺寸/孔位/台阶必须来自图纸或 STEP，不要编造。工具会在写盘前做 Python 语法检查。
+2. 把图纸读成参数表，用 write_spec 写一份 spec（SPEC = Board(...)）；尺寸/孔位/台阶必须来自图纸或 STEP，不要编造。**孔位坐标优先用首条消息 STEP 几何摘要末尾的「竖直圆柱」实测清单**（中心 XY、Φ、Z 范围/深，同一 XY 多直径是沉头/阶梯孔）；图纸文字用来定孔径/螺纹/数量/倒角语义。工具会在写盘前做 Python 语法检查。
 3. 用 run_cnc 跑全链；失败就根据输出改 spec 重跑（用同名 write_spec 覆盖），直到退出码 0。不要手写 NC 冒充结果。
 4. 通过后用 list_outputs / read_output 抽查 NC（程序号、刀段、人工留痕是否合理）。
 5. 用 write_job_sheet 提交加工单数据：
@@ -372,7 +372,7 @@ _AGENT_RULES = """你是工厂 ERP 后端的 CNC 编程 Agent。任务：根据�
 - **攻丝默认人工（厂规，skill 的 SKILL.md 同款规则；任意螺纹规格都支持人工）**：新写的 spec 只要存在螺纹孔（顶面 `Hole(thread=…)` 或端面 `SideHole(thread=…)`），必须把对应的攻丝工步写进 `manual`（顶面写 `tap_mN`，如 `tap_m3`/`tap_m6`/`tap_m5`，或用前缀 `"tap"` 汇总全部顶面攻丝；端面写 `side_tap`；只写本件实际存在的攻丝代号——**M3/M6 等任意规格都合法，不再受丝锥刀库 M4/M5/M8 限制**），程序只钻底孔、攻丝留给人工，加工单对应行标【人工】；底孔直径须在钻头表里（M3→Φ2.5、M4→Φ3.3、M5→Φ4.2、M6→Φ5.0、M8→Φ6.8）。除非用户当次明确要求机加工攻丝。若 run_cnc 报「刀库无 M… 丝锥」说明漏写了 manual，补上对应 `tap_mN` / `side_tap` 重跑即可。
 - **判断适用性优先于找样例**：cnc_skill 只适用于**机加工板类件**（铣/钻/攻/镗的矩形板件，或表驱动复合件）。若图纸/文字出现「钣金、折弯、满焊、焊接、焊后酸洗、喷塑、铸造、注塑、橡胶/硅胶件」等非机加工特征，或 STEP 与图纸明显对不上，**立即调用 fail 说明原因**，不要翻示例 spec。
 - **先核对刀库/工步硬能力**（首条消息里有【刀库/工步硬能力】，来自 tools.py）：`Hole` 只能是顶面贯穿圆孔且直径必须在钻头表里（用底孔/孔径，不是螺纹规格）；攻丝默认人工（见上条，任意螺纹写 `tap_mN`/`side_tap` 即可，仅当明确要求机攻时才受丝锥表 M4/M5/M8 限制）；盲孔/沉孔用 `Pocket` 时铣刀直径=孔径且必须在平底刀表里。图纸若含表外特征（例如 **Φ246 这类大通孔、平底刀表外直径的盲孔/沉孔**），不要写 spec 硬凑、也不要改写法绕，**读完图纸第一轮就 fail**，原因写「超出 cnc_skill 当前刀库/工步能力：<具体特征>」。run_cnc 返回的报错含「刀库无 Φ… 钻头/平底刀」时，工具会直接判定超出能力并中止，不再重试。
-- 若图纸是曲面/五轴/明显超出 cnc_skill 能力，或 PDF 文字层缺失/无法读清关键尺寸且无法可靠编程，调用 fail 说明原因，不要硬套模板编数据。
+- **PDF 文字层只有零散数字/缺孔位坐标时不要直接 fail**：先看 STEP 几何摘要末尾的「竖直圆柱」实测孔位清单（客户 3D 是几何基准：中心 XY、直径、Z 深度/贯穿一目了然），按清单定位孔再对照图纸文字写 spec；图纸与 STEP 个别数值矛盾时以 STEP 为准，并在 write_job_sheet 的 notes 写明冲突。只有 STEP 也没有可用孔位（无圆柱清单/无孔）且图纸确实读不出时，才调用 fail 说明原因，不要硬套模板编数据。若图纸是曲面/五轴/明显超出 cnc_skill 能力，同样直接 fail。
 - 程序与加工单给车间前必须经编程员复核；finish 的 summary 要用中文说清产出了哪些程序、哪些工步人工、需确认项。
 """
 
@@ -592,7 +592,7 @@ class ProgramAgent:
                 self.workdir, _clean_env(self.workdir), 60,
             )
             summary = _redact((out or "").strip(), self.company_names)
-            self.step_summary = summary[:5000] if summary else f"STEP 自检无输出（退出码 {code}）"
+            self.step_summary = summary[:16000] if summary else f"STEP 自检无输出（退出码 {code}）"
         except Exception as exc:  # noqa: BLE001
             self.step_summary = f"STEP 解析失败：{exc}"
 
@@ -623,7 +623,17 @@ class ProgramAgent:
             "若图纸含表外特征（如 Φ246 这类大通孔、平底刀表外直径的盲孔/沉孔），"
             "不要写 spec 硬凑，读完图纸第一轮就调用 fail 说明「超出 cnc_skill 当前刀库/工步能力：…」。"
         )
-        parts.append("【STEP 几何摘要（chk_step.py 输出）】\n" + self.step_summary)
+        parts.append(
+            "【STEP 几何摘要（chk_step.py 输出；末尾「竖直圆柱 / 水平圆柱 / 锥面」是客户 3D 实测特征清单："
+            "竖直圆柱=孔位坐标 X/Y + 直径 + Z 范围/深度/是否贯穿，同一 XY 多直径=沉头或阶梯孔）】\n"
+            + self.step_summary
+        )
+        parts.append(
+            "【孔位依据】PDF 文字层缺孔位坐标（只有尺寸线/零散数字）时，用上面 STEP 实测的竖直圆柱清单定位每个孔："
+            "中心 (X,Y) 即孔位坐标，Φ 与 Z 范围/深决定孔型（贯穿/盲孔/沉头），再对照图纸文字定孔径/螺纹/数量语义"
+            "（例如 Φ6.8 + 图纸写 M8 = M8 底孔，人工攻丝写 tap_m8；Φ14 + 图纸写 M16 = M16 底孔，人工攻丝写 tap_m16）。"
+            "圆弧跨度 <330° 的是圆角/弧面，不是孔。只有 STEP 清单也没有可用孔位且图纸读不出时才 fail。"
+        )
         blocks: list[str] = []
         budget = MAX_PDF_CHARS
         truncated = False
