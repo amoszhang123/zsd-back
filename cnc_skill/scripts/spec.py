@@ -296,6 +296,11 @@ class Board:
     # NC 仿真验证配置（sim.py 消费，2026-12-21 新增）：grid / d_table / floor_allow /
     # jobs{prog: {stock, xfer, target}}；为空则 run_all 只跑撞刀检查（不比对几何）。
     sim: Optional[dict] = None
+    # 以下两项样例 spec 习惯在 Board(...) 之后用 `SPEC.gen_view = True` / `SPEC.outline2d = ...`
+    # 动态赋值；同时声明为字段，避免 AI 按样例写法直接写进 Board(gen_view=True, ...) 构造参数时
+    # 报 unexpected keyword argument（默认值与原 getattr 语义一致）。
+    gen_view: bool = False
+    outline2d: Optional[list] = None
 
     def _cover_err(self):
         """cover 条目的基础合法性（不读 STEP；与 STEP 对账在 chk_cover.verify）。"""

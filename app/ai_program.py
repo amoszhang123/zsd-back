@@ -257,6 +257,150 @@ def _sample_for_model(model: str) -> str:
     return ""
 
 
+_STEP_ASSIGN_RE = re.compile(r'^(STEP\s*=\s*)(["\']).*?\2', re.M)
+
+
+def _seed_spec_from_sample(sample_path: Path, dest: Path, step_path: Path) -> bool:
+    """把同图号内置样例 spec 原样复制成任务初始 spec，并把写死的 STEP 路径换成本工单的。
+
+    样例是同一图号打磨过的既定工艺（几百行程序化刀路：偏置轮廓/螺旋下刀/仿真目标），
+    让模型照着重写必然走样；直接复制起步，AI 只需 run_cnc 验证即可。
+    """
+    try:
+        text = sample_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    new_text, n = _STEP_ASSIGN_RE.subn(
+        lambda m: '%sr"%s"' % (m.group(1), str(step_path)), text, count=1
+    )
+    if n == 0:
+        new_text = text
+    try:
+        dest.write_text(new_text, encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
+_DERIVE_SHEET_CODE = r'''
+import importlib.util, json, sys
+scripts, spec_path = sys.argv[1], sys.argv[2]
+sys.path.insert(0, scripts)
+ms = importlib.util.spec_from_file_location("seeded_spec", spec_path)
+mod = importlib.util.module_from_spec(ms)
+ms.loader.exec_module(mod)
+B = mod.SPEC
+rows = []
+for j in getattr(B, "jobs", []) or []:
+    for o in getattr(j, "ops", []) or []:
+        key = getattr(o, "key", "") or ""
+        try:
+            man = bool(B.manual_hit(key)) if key and hasattr(B, "manual_hit") else False
+        except Exception:
+            man = False
+        rows.append({
+            "prog": getattr(j, "prog", "") or "",
+            "step": getattr(o, "name", "") or "",
+            "tool": getattr(o, "cutter", "") or ("T%s" % getattr(o, "tool", "")),
+            "t": getattr(o, "tool", None),
+            "s": getattr(o, "s", None),
+            "f": getattr(o, "f", None),
+            "minutes": getattr(o, "time", 0) or 0,
+            "manual": man,
+            "note": getattr(o, "note", "") or "",
+        })
+jobs = getattr(B, "jobs", []) or []
+blank = getattr(B, "blank", None)
+try:
+    blank_s = ("%g×%g×%g" % tuple(blank)) if blank else ""
+except Exception:
+    blank_s = ""
+sheet = {
+    "material": getattr(B, "material", "") or "",
+    "blank": blank_s,
+    "setup": getattr(jobs[0], "setup", "") if jobs else "",
+    "z0": getattr(jobs[0], "z0", "") if jobs else "",
+    "rows": rows,
+    "notes": list(getattr(B, "conflicts", []) or []),
+}
+print("<<<SHEET_JSON>>>" + json.dumps(sheet, ensure_ascii=False))
+'''
+
+
+def _derive_sheet_from_spec(spec_path: Path, workdir: Path) -> dict | None:
+    """从 table 模式 spec（Board.jobs/ops）导出加工单原始数据；不支持的 spec 返回 None。"""
+    try:
+        code, out = _run_cmd(
+            [sys.executable, "-c", _DERIVE_SHEET_CODE, str(SCRIPTS), str(spec_path)],
+            workdir, _clean_env(workdir), 30,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("从 spec 导出加工单数据异常：%s", exc)
+        return None
+    if code != 0:
+        log.warning("从 spec 导出加工单数据失败（exit=%s）：%s", code, (out or "")[-300:])
+        return None
+    marker = "<<<SHEET_JSON>>>"
+    pos = (out or "").find(marker)
+    if pos < 0:
+        return None
+    try:
+        return json.loads(out[pos + len(marker):].splitlines()[0])
+    except (ValueError, IndexError):
+        return None
+
+
+def _clean_sheet(sheet: dict) -> tuple[dict | None, float, str]:
+    """规范化 write_job_sheet / 自动提取的 sheet 数据，返回 (clean, total, error)。"""
+    if not isinstance(sheet, dict):
+        return None, 0.0, "错误：sheet 必须是对象"
+    rows = sheet.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return None, 0.0, "错误：rows 必须是非空数组"
+    clean_rows: list[dict] = []
+    total = 0.0
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            return None, 0.0, f"错误：rows[{i}] 不是对象"
+        step = _clean(row.get("step") or row.get("name"), 80)
+        if not step:
+            return None, 0.0, f"错误：rows[{i}].step 不能为空"
+        manual = bool(row.get("manual"))
+        try:
+            minutes = float(row.get("minutes") or 0)
+        except (TypeError, ValueError):
+            return None, 0.0, f"错误：rows[{i}].minutes 必须是数字"
+        if minutes < 0:
+            return None, 0.0, f"错误：rows[{i}].minutes 不能为负"
+        if manual:
+            minutes = 0.0
+        else:
+            total += minutes
+        item = {
+            "prog": _clean(row.get("prog"), 20),
+            "step": step,
+            "tool": _clean(row.get("tool"), 80),
+            "t": row.get("t") if isinstance(row.get("t"), (int, float)) else None,
+            "s": row.get("s") if isinstance(row.get("s"), (int, float)) else None,
+            "f": row.get("f") if isinstance(row.get("f"), (int, float)) else None,
+            "minutes": round(minutes, 2),
+            "manual": manual,
+            "note": _clean(row.get("note"), 160),
+        }
+        clean_rows.append(item)
+    if total <= 0:
+        return None, 0.0, "错误：合计程控切削用时必须大于 0（至少一行非人工工步 minutes>0）"
+    clean = {
+        "blank": _clean(sheet.get("blank"), 100),
+        "material": _clean(sheet.get("material"), 60),
+        "setup": _clean(sheet.get("setup"), 300),
+        "z0": _clean(sheet.get("z0"), 200),
+        "rows": clean_rows,
+        "notes": [_clean(n, 240) for n in (sheet.get("notes") or []) if _clean(n)][:12],
+    }
+    return clean, round(total, 2), ""
+
+
 def _dedicated_xlsx_script(model: str) -> Path | None:
     """与该图号内置样例配套的专用加工单生成器（cnc_skill/scripts/xlsx/mk_xlsx_<stem>.py）。
 
@@ -384,6 +528,7 @@ _AGENT_RULES = """你是工厂 ERP 后端的 CNC 编程 Agent。任务：根据�
 - finish：成功结束；fail：图纸不适用或信息不足、无法可靠编程时如实失败
 
 工作流程（必须遵守）：
+0. **若首条消息说「同图号样例 spec 已就绪」**：spec 已按本工单图号的内置样例复制好（STEP 已指向本工单），加工单数据也已自动提取；**直接 `run_cnc(spec_filename=…)` 验证 → `list_outputs`/`read_output` 抽查 → `finish`**，不要重写 spec、不要读参考文档。只有 run_cnc 报错时，先 read_skill_file(path="specs/该文件名") 看内容再针对性 write_spec 修改。
 1. 先通读首条消息里的图纸文字与 STEP 几何摘要；需要规范时用 read_skill_file 读 references/spec-reference.md、references/process-rules.md、scripts/specs/_template.py 和与结构最接近的样例（如 scripts/specs/c06.py、c05014.py、0e26604217.py）。
 2. 把图纸读成参数表，用 write_spec 写一份 spec（SPEC = Board(...)）；尺寸/孔位/台阶必须来自图纸或 STEP，不要编造。**孔位坐标优先用首条消息 STEP 几何摘要末尾的「竖直圆柱」实测清单**（中心 XY、Φ、Z 范围/深，同一 XY 多直径是沉头/阶梯孔）；图纸文字用来定孔径/螺纹/数量/倒角语义。工具会在写盘前做 Python 语法检查。
 3. 用 run_cnc 跑全链；失败就根据输出改 spec 重跑（用同名 write_spec 覆盖），直到退出码 0。不要手写 NC 冒充结果。
@@ -539,6 +684,8 @@ class ProgramAgent:
         self.read_skill_calls = 0
         self.blocked_read_streak = 0
         self.wrote_spec = False
+        self.seeded_spec = ""        # 同图号样例已复制成的初始 spec 文件名
+        self.seeded_sample = ""      # 对应的内置样例文件名（脚本说明用）
         self.nudged_after_reads = False
         self.included_pdf_pages: set[tuple[str, int]] = set()
         self.start = time.time()
@@ -628,6 +775,39 @@ class ProgramAgent:
         except Exception as exc:  # noqa: BLE001
             self.step_summary = f"STEP 解析失败：{exc}"
 
+        self._seed_spec_if_sample()
+
+    def _seed_spec_if_sample(self) -> None:
+        """图号命中内置样例 spec 时，直接把样例复制为初始 spec（改好 STEP 路径）并导出加工单。
+
+        模型照样例手写几百行程序化 spec 极易走样（字段幻觉、混入别件孔位），
+        直接以同图号既定工艺起步，AI 只剩验证与核对。
+        """
+        sample = _sample_for_model(str(self.order_info.get("model") or ""))
+        if not sample or not self.step_path:
+            return
+        src = SCRIPTS / "specs" / sample
+        dst = self.specs_dir / sample
+        if not _seed_spec_from_sample(src, dst, self.step_path):
+            return
+        self.seeded_spec = sample
+        self.seeded_sample = sample
+        self.wrote_spec = True
+        raw = _derive_sheet_from_spec(dst, self.workdir)
+        if raw:
+            clean, total, err = _clean_sheet(raw)
+            if clean and not err:
+                self.sheet_data = clean
+                (self.workdir / "sheet.json").write_text(
+                    json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                log.info("AI 出程序 %s：同图号样例 %s 已复制为初始 spec，自动提取加工单 %d 行 / %s 分钟",
+                         self.order_id, sample, len(clean["rows"]), total)
+            else:
+                log.warning("AI 出程序 %s：从样例 %s 导出加工单失败：%s", self.order_id, sample, err)
+        else:
+            log.warning("AI 出程序 %s：同图号样例 %s 已复制但未能自动导出加工单", self.order_id, sample)
+
     def _set_step(self, text: str) -> None:
         try:
             self.job.step = text[:200]
@@ -637,11 +817,33 @@ class ProgramAgent:
 
     # ------------------------------------------------------------ 提示词
     def _user_message(self) -> str:
-        parts = [
-            "请在当前工单上完成 CNC 编程：读图纸与 STEP → 写 spec → run_cnc 跑通 → "
-            "write_job_sheet → finish。",
-            "【工单】" + json.dumps(self.order_info, ensure_ascii=False),
-        ]
+        if self.seeded_spec:
+            seeded_total = _sheet_total_minutes(self.sheet_data or {})
+            sheet_note = (
+                f"加工单数据已按 spec 的工步自动提取（{len((self.sheet_data or {}).get('rows') or [])} 行，"
+                f"合计程控 {seeded_total:g} 分钟）"
+                if self.sheet_data else
+                "加工单数据需你按 spec 工步用 write_job_sheet 提交"
+            )
+            parts = [
+                "请在当前工单上完成 CNC 编程：同图号样例 spec 已就绪 → run_cnc 跑通 → "
+                "list_outputs / read_output 抽查 → finish。",
+                "【工单】" + json.dumps(self.order_info, ensure_ascii=False),
+                "【已就绪 spec —— 不要重写】本工单图号与本技能内置样例 scripts/specs/%s 的 Board.name "
+                "完全一致：后端已把该样例原样复制为 specs/%s，并把其中写死的 STEP 路径改为本工单的 %s。"
+                "这是同图号的既定工艺，**第一步直接调用 run_cnc(spec_filename=\"%s\")**；"
+                "退出码 0 后 list_outputs / read_output 抽查 NC 即可 finish（%s）。"
+                "只有 run_cnc 报错时才针对报错修改：先 read_skill_file(path=\"specs/%s\") 看当前内容，"
+                "再用 write_spec 整份写回；不要套用其它样例的孔位/视图，也不要重写整份 spec。"
+                % (self.seeded_sample, self.seeded_spec, self.step_name,
+                   self.seeded_spec, sheet_note, self.seeded_spec),
+            ]
+        else:
+            parts = [
+                "请在当前工单上完成 CNC 编程：读图纸与 STEP → 写 spec → run_cnc 跑通 → "
+                "write_job_sheet → finish。",
+                "【工单】" + json.dumps(self.order_info, ensure_ascii=False),
+            ]
         files_meta = [
             {"file": name, "kind": "pdf", "pages": pages[0]["total"] if pages else 0}
             for name, pages in self.pdf_pages.items()
@@ -706,33 +908,43 @@ class ProgramAgent:
                 "不要仅凭这几个字 fail。",
             )
         # 把字段参考与模板直接预附，省掉模型反复 read_skill_file 摸文档的轮次
-        for label, rel, cap in (
-            ("spec 字段参考（已附，无需 read_skill_file）", "references/spec-reference.md", 14000),
-            ("新件模板（已附，无需 read_skill_file）", "scripts/specs/_template.py", 12000),
-        ):
-            try:
-                text = (CNC_DIR / rel).read_text(encoding="utf-8")
-                if len(text) > cap:
-                    text = text[:cap] + f"\n…（截断，共 {len(text)} 字符）"
-                parts.append(f"【{label}】\n{text}")
-            except OSError:
-                pass
+        # （同图号 spec 已就绪时不需要：不写新 spec，省掉 2 万多字符参考文档）
+        if not self.seeded_spec:
+            for label, rel, cap in (
+                ("spec 字段参考（已附，无需 read_skill_file）", "references/spec-reference.md", 14000),
+                ("新件模板（已附，无需 read_skill_file）", "scripts/specs/_template.py", 12000),
+            ):
+                try:
+                    text = (CNC_DIR / rel).read_text(encoding="utf-8")
+                    if len(text) > cap:
+                        text = text[:cap] + f"\n…（截断，共 {len(text)} 字符）"
+                    parts.append(f"【{label}】\n{text}")
+                except OSError:
+                    pass
         sample = _sample_for_model(str(self.order_info.get("model") or ""))
         sample_hint = ""
-        if sample:
+        if sample and not self.seeded_spec:
             sample_hint = (
                 f"【同图号样例】工单图号与本技能内置样例 scripts/specs/{sample} 的 Board.name 完全一致："
                 f"先 read_skill_file 读它作写法参考（其中沉窝/槽/侧孔等结构可直接对照），"
                 "再按本页图纸文字与 STEP 核对后写 spec；不要因为 STEP 体积比外形方料小就判无法编程"
                 "（沉窝/槽/侧孔都会减体积）。"
             )
-        parts.append(
-            "字段参考与模板已在上方给出：**不要再调用 read_skill_file 读 references/spec-reference.md "
-            "或 scripts/specs/_template.py**，已附过的 PDF 页也不要重读。最多再 read_skill_file 看 1 个最相近的"
-            "样例 spec（普通板 scripts/specs/c06.py、带外形/侧孔 c05014.py、复合件 0e26604217.py）"
-            + ("；本次优先读同图号样例 " + sample if sample else "")
-            + "，然后**立刻 write_spec → run_cnc**；3 轮内没开始写 spec 会按过度探索处理。"
-        )
+        if self.seeded_spec:
+            parts.append(
+                "【执行顺序】1) run_cnc(spec_filename=\"%s\")；2) list_outputs / read_output 抽查 NC；"
+                "3) finish（加工单已自动提取，无需再 write_job_sheet，除非你要修正内容）；"
+                "不要 read_skill_file 读其它样例/参考文档，也不要只输出文字不调工具。"
+                % self.seeded_spec
+            )
+        else:
+            parts.append(
+                "字段参考与模板已在上方给出：**不要再调用 read_skill_file 读 references/spec-reference.md "
+                "或 scripts/specs/_template.py**，已附过的 PDF 页也不要重读。最多再 read_skill_file 看 1 个最相近的"
+                "样例 spec（普通板 scripts/specs/c06.py、带外形/侧孔 c05014.py、复合件 0e26604217.py）"
+                + ("；本次优先读同图号样例 " + sample if sample else "")
+                + "，然后**立刻 write_spec → run_cnc**；3 轮内没开始写 spec 会按过度探索处理。"
+            )
         if sample_hint:
             parts.append(sample_hint)
         parts.append(
@@ -746,6 +958,12 @@ class ProgramAgent:
         if name == "read_skill_file":
             rel = os.path.normpath(str(args.get("path") or "").strip().lstrip("/"))
             if rel in _PREFILLED_SKILL_FILES:
+                if self.seeded_spec:
+                    return (
+                        "提示：本次同图号样例 spec 已复制就绪（specs/%s），无需读字段参考/模板；"
+                        "请直接 run_cnc(spec_filename=\"%s\") 验证。"
+                        % (self.seeded_spec, self.seeded_spec)
+                    )
                 return (
                     "提示：references/spec-reference.md 与 scripts/specs/_template.py 已完整附在首条消息里，"
                     "无需再读；请直接使用已有内容 write_spec，最多再看 1 个相近样例，不适用就 fail。"
@@ -768,6 +986,16 @@ class ProgramAgent:
         rel = str(args.get("path") or "").strip().lstrip("/")
         if not rel or ".." in Path(rel).parts:
             return "错误：path 非法"
+        if self.seeded_spec and rel in (f"specs/{self.seeded_spec}", self.seeded_spec):
+            p_seed = self.specs_dir / self.seeded_spec
+            if p_seed.is_file():
+                try:
+                    text = p_seed.read_text(encoding="utf-8", errors="replace")
+                except OSError as exc:
+                    return f"错误：读取失败 {exc}"
+                if len(text) > SKILL_FILE_MAX_CHARS * 2:
+                    text = text[:SKILL_FILE_MAX_CHARS * 2] + f"\n…（截断，共 {len(text)} 字符）"
+                return text
         if rel.startswith("scripts/xlsx/"):
             return (
                 "提示：程序加工单 xlsx 由后端自动生成，不需要读 scripts/xlsx/*.py；"
@@ -900,59 +1128,15 @@ class ProgramAgent:
         return text
 
     def _tool_write_job_sheet(self, args: dict) -> str:
-        sheet = args.get("sheet")
-        if not isinstance(sheet, dict):
-            return "错误：sheet 必须是对象"
-        rows = sheet.get("rows")
-        if not isinstance(rows, list) or not rows:
-            return "错误：rows 必须是非空数组"
-        clean_rows: list[dict] = []
-        total = 0.0
-        for i, row in enumerate(rows):
-            if not isinstance(row, dict):
-                return f"错误：rows[{i}] 不是对象"
-            step = _clean(row.get("step") or row.get("name"), 80)
-            if not step:
-                return f"错误：rows[{i}].step 不能为空"
-            manual = bool(row.get("manual"))
-            try:
-                minutes = float(row.get("minutes") or 0)
-            except (TypeError, ValueError):
-                return f"错误：rows[{i}].minutes 必须是数字"
-            if minutes < 0:
-                return f"错误：rows[{i}].minutes 不能为负"
-            if manual:
-                minutes = 0.0
-            else:
-                total += minutes
-            item = {
-                "prog": _clean(row.get("prog"), 20),
-                "step": step,
-                "tool": _clean(row.get("tool"), 80),
-                "t": row.get("t") if isinstance(row.get("t"), (int, float)) else None,
-                "s": row.get("s") if isinstance(row.get("s"), (int, float)) else None,
-                "f": row.get("f") if isinstance(row.get("f"), (int, float)) else None,
-                "minutes": round(minutes, 2),
-                "manual": manual,
-                "note": _clean(row.get("note"), 160),
-            }
-            clean_rows.append(item)
-        if total <= 0:
-            return "错误：合计程控切削用时必须大于 0（至少一行非人工工步 minutes>0）"
-        clean = {
-            "blank": _clean(sheet.get("blank"), 100),
-            "material": _clean(sheet.get("material"), 60),
-            "setup": _clean(sheet.get("setup"), 300),
-            "z0": _clean(sheet.get("z0"), 200),
-            "rows": clean_rows,
-            "notes": [_clean(n, 240) for n in (sheet.get("notes") or []) if _clean(n)][:12],
-        }
+        clean, total, err = _clean_sheet(args.get("sheet"))
+        if err:
+            return err
         self.sheet_data = clean
         (self.workdir / "sheet.json").write_text(
             json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         self._set_step("已提交加工单数据，等待收尾…")
-        return f"已提交加工单：{len(clean_rows)} 行工步，合计程控切削用时 {round(total, 2)} 分钟"
+        return f"已提交加工单：{len(clean['rows'])} 行工步，合计程控切削用时 {total} 分钟"
 
     def _tool_finish(self, args: dict) -> str:
         if not self.out_dir.exists() or not any(self.out_dir.glob("*.nc")):
