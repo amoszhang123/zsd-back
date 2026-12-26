@@ -973,3 +973,46 @@ def _render_label_page(job) -> str:
         raise HTTPException(500, f"第 {idx} 张（{oid}）标签渲染失败：{e}") from e
     return "data:image/png;base64," + base64.b64encode(png).decode()
 
+
+
+@router.get("/{order_id}/nc-files")
+def get_order_nc_files(order_id: str, db: Session = Depends(get_db)):
+    """该工单最近一次已完成的 AI 程序任务里的 NC 程序文本（供 3D 视图做程序仿真）。
+
+    只取 outputs/*.nc，按文件名排序返回内容；没有程序/文件已清理时返回空列表，
+    由前端提示「该工单还没有 NC 程序」。文件正文最多 500KB/个，防止异常大文件拖垮页面。
+    """
+    from pathlib import Path
+
+    from app.invoice_storage import ensure_root
+    from app.models.ai import AiJob
+
+    order = db.query(Order.id).filter(Order.id == order_id).first()
+    if not order:
+        raise HTTPException(404, "工单不存在")
+    job = (
+        db.query(AiJob)
+        .filter(
+            AiJob.kind == "program",
+            AiJob.target_id == order_id,
+            AiJob.status == "done",
+        )
+        .order_by(AiJob.id.desc())
+        .first()
+    )
+    if not job:
+        return {"job_id": None, "files": []}
+    out_dir: Path = ensure_root() / "ai" / "jobs" / str(job.id) / "outputs"
+    files: list[dict] = []
+    if out_dir.is_dir():
+        for p in sorted(out_dir.glob("*.nc")):
+            try:
+                text = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            files.append({
+                "name": p.name,
+                "size": p.stat().st_size,
+                "content": text[:500_000],
+            })
+    return {"job_id": job.id, "files": files}
