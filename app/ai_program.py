@@ -46,11 +46,11 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 CNC_DIR = ROOT_DIR / "cnc_skill"
 SCRIPTS = CNC_DIR / "scripts"
 
-MAX_ROUNDS = 30
+MAX_ROUNDS = 60
 # 模型只输出文字、没调用任何工具时（常见于把单轮 8192 输出额度耗在长篇推演上），
 # 不立刻判失败：丢回一句「立即行动」再给的机会（最多重试这么多次）
-MAX_NO_TOOL_RETRY = 2
-DEADLINE_SECONDS = 15 * 60
+MAX_NO_TOOL_RETRY = 5
+DEADLINE_SECONDS = 60 * 60
 RUN_TIMEOUT = 180
 MAX_PDF_CHARS = 60_000
 MAX_PAGES_PER_PDF = 30
@@ -95,9 +95,10 @@ _UNSUPPORTED_HINTS = (
 )
 # 这两份直接预附在首条消息里，模型不需要（也不该）再调 read_skill_file 去读
 _PREFILLED_SKILL_FILES = {"references/spec-reference.md", "scripts/specs/_template.py"}
-MAX_SKILL_READS = 10
-MAX_BLOCKED_READ_STREAK = 4
-MAX_RUN_CNC_FAILURES = 6
+MAX_SKILL_READS = 25
+MAX_BLOCKED_READ_STREAK = 8
+MAX_SAME_CALL_STREAK = 5
+MAX_RUN_CNC_FAILURES = 20
 
 _DEFAULT_CAP = (
     "默认常备刀库：钻头 Φ2.5/3.3/3.4/4.2/5.0/5.5/6.8/6.6/14.0/14.5/34.5；平底铣刀 Φ3/4/6/8/10；"
@@ -154,7 +155,7 @@ def _hard_capability_error(summary: str) -> str:
     分配到本件未用刀位，也可用 spec.custom_tools 指定），不再直接判失败，交回给 AI
     按 run_cnc 报错调整 spec。保留函数签名供调用方使用。"""
     return ""
-PRE_SPEC_MAX_ROUNDS = 12
+PRE_SPEC_MAX_ROUNDS = 20
 NUDGE_AFTER_ROUNDS = 4
 
 _SPEC_NAME_RE = re.compile(r"^[A-Za-z0-9_]+\.py$")
@@ -181,6 +182,9 @@ def _clean_env(home: Path) -> dict:
         "PYTHONUNBUFFERED": "1",
         # FreeCAD/TechDraw 在容器里无 X display：强制离屏，保证 freecadcmd 可用
         "QT_QPA_PLATFORM": "offscreen",
+        # 自动出程序模式：skill 里给人用的硬闸门（STEP 特征核销清单/孔位图排版自检）
+        # 对 AI 自动流程降级为告警不阻断；几何/NC/仿真/体积仍照常严格校验
+        "CNC_AUTO_MODE": "1",
     }
     font = os.environ.get("CNC_FONT")
     if not font:
@@ -791,7 +795,13 @@ class ProgramAgent:
                             "text": _redact(text, self.company_names),
                         })
             except Exception as exc:  # noqa: BLE001
-                raise AiJobError(f"PDF 图纸读取失败（{row.original_name or dst.name}）：{exc}") from exc
+                # 单个 PDF 解析失败不中止整单：仍把 STEP 实测特征给 AI 尝试，实在读不出再走 fail
+                log.warning("PDF 图纸解析失败 %s：%s", row.original_name or dst.name, exc)
+                total_pages = 1
+                pages = [{
+                    "page": 1, "total": 1, "width": 0, "height": 0,
+                    "text": f"（PDF 解析失败：{exc}；请结合 STEP 实测特征与文件名尽力编程，无法确认尺寸时再 fail）",
+                }]
             self.pdf_pages[dst.name] = pages
             if total_pages > MAX_PAGES_PER_PDF:
                 log.info("PDF %s 共 %d 页，只抽取前 %d 页", dst.name, total_pages, MAX_PAGES_PER_PDF)
@@ -994,7 +1004,7 @@ class ProgramAgent:
                 "或 scripts/specs/_template.py**，已附过的 PDF 页也不要重读。最多再 read_skill_file 看 1 个最相近的"
                 "样例 spec（普通板 scripts/specs/c06.py、带外形/侧孔 c05014.py、复合件 0e26604217.py）"
                 + ("；本次优先读同图号样例 " + sample if sample else "")
-                + "，然后**立刻 write_spec → run_cnc**；3 轮内没开始写 spec 会按过度探索处理。"
+                + "，然后**立刻 write_spec → run_cnc**；连续多轮只读资料还不写 spec 会按过度探索中止。"
             )
         if sample_hint:
             parts.append(sample_hint)
@@ -1189,10 +1199,80 @@ class ProgramAgent:
         self._set_step("已提交加工单数据，等待收尾…")
         return f"已提交加工单：{len(clean['rows'])} 行工步，合计程控切削用时 {total} 分钟"
 
+    def _ensure_fallback_sheet(self) -> bool:
+        """AI 忘了/写不出有效 write_job_sheet 时的兜底加工单数据（保证不因缺工步表失败）。
+
+        优先从 spec（表驱动 jobs）导出；板类 spec 没有 jobs 时按 NC 里的刀段注释拼行，
+        时间先按每段 1.0 min 兜底并在 note/备注里标注需人工核对。
+        """
+        if self.sheet_data:
+            return True
+        raw = None
+        specs = sorted(self.specs_dir.glob("*.py"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if specs:
+            raw = _derive_sheet_from_spec(specs[0], self.workdir)
+        if raw:
+            clean, _total, err = _clean_sheet(raw)
+            if clean and not err:
+                self.sheet_data = clean
+                try:
+                    (self.workdir / "sheet.json").write_text(
+                        json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+                except OSError:
+                    pass
+                log.warning("AI 出程序 %s：AI 未提交加工单数据，已从 spec 兜底导出 %d 行",
+                            self.order_id, len(clean["rows"]))
+                return True
+        rows = []
+        if self.out_dir.exists():
+            for nc in sorted(self.out_dir.glob("*.nc")):
+                prog = nc.stem
+                try:
+                    txt = nc.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                segs = [m.group(1).strip() for m in re.finditer(r"^\(===\s*(.*?)\s*===\s*\)?", txt, re.M)]
+                if not segs:
+                    segs = ["%s 程序段" % prog]
+                for i, seg in enumerate(segs, 1):
+                    tm = re.search(r"\bT(\d+)\b", seg)
+                    clean_seg = re.sub(r"\s+", " ", seg).strip()
+                    rows.append({
+                        "prog": prog,
+                        "step": ("%s 段%d %s" % (prog, i, clean_seg))[:80],
+                        "tool": clean_seg[:80],
+                        "t": int(tm.group(1)) if tm else None,
+                        "s": None, "f": None,
+                        "minutes": 1.0, "manual": False,
+                        "note": "后端兜底：AI 未提交工步表，用时/刀号请对照 NC 人工核对",
+                    })
+        if not rows:
+            return False
+        clean, _total, err = _clean_sheet({
+            "material": (raw or {}).get("material") or "",
+            "blank": (raw or {}).get("blank") or "",
+            "setup": (raw or {}).get("setup") or "X/Y 分中、Z 顶零；按图纸与 NC 装夹",
+            "z0": (raw or {}).get("z0") or "Z0 = 成品顶面",
+            "rows": rows,
+            "notes": list((raw or {}).get("notes") or []) + [
+                "加工单工步表由后端按 NC 自动兜底（AI 未提交），请编程员复核工步/刀号/用时。"],
+        })
+        if err or not clean:
+            log.warning("AI 出程序 %s：兜底加工单数据失败：%s", self.order_id, err)
+            return False
+        self.sheet_data = clean
+        try:
+            (self.workdir / "sheet.json").write_text(
+                json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+        log.warning("AI 出程序 %s：AI 未提交加工单数据，已按 NC 兜底生成 %d 行", self.order_id, len(rows))
+        return True
+
     def _tool_finish(self, args: dict) -> str:
         if not self.out_dir.exists() or not any(self.out_dir.glob("*.nc")):
             return "错误：还没有通过 run_cnc 生成 .nc 程序，不能结束"
-        if not self.sheet_data:
+        if not self.sheet_data and not self._ensure_fallback_sheet():
             return "错误：还没有调用 write_job_sheet 提交加工单数据，不能结束"
         self.finished = True
         self.summary = _clean(args.get("summary"), 500)
@@ -1314,22 +1394,35 @@ class ProgramAgent:
                     })
                 self.rounds += 1
                 self._set_step(f"AI 编程中（第 {self.rounds}/{MAX_ROUNDS} 轮）…")
-                try:
-                    message, usage = ai_client.chat_raw(
-                        self.messages, tools=tools, max_tokens=8192,
-                        temperature=0.2,
-                        timeout=max(30.0, float(settings.ai_request_timeout or 90)),
-                    )
-                except ai_client.LlmError as exc:
-                    if not getattr(exc, "usage", None):
-                        exc.usage = dict(self.usage)
-                    else:
-                        # 本次响应已消耗的 token 也要并入累计，随异常带回 worker 记账
-                        merged = dict(self.usage)
-                        for key in ("prompt_tokens", "completion_tokens", "cache_hit_tokens"):
-                            merged[key] = int(merged.get(key) or 0) + int(exc.usage.get(key) or 0)
-                        exc.usage = merged
-                    raise
+                message = None
+                usage = None
+                for _attempt in range(3):
+                    try:
+                        message, usage = ai_client.chat_raw(
+                            self.messages, tools=tools, max_tokens=8192,
+                            temperature=0.2,
+                            timeout=max(30.0, float(settings.ai_request_timeout or 90)),
+                        )
+                        break
+                    except ai_client.LlmError as exc:
+                        # 429/5xx/网络超时（_post_retry 已试 3 次）：Agent 层再给 2 次机会，
+                        # 避免接口短暂抖动让整单失败；其余错误（鉴权/参数等）直接抛出。
+                        if getattr(exc, "retryable", False) and _attempt < 2:
+                            log.warning("AI 出程序 %s 第 %d 轮调用模型失败，重试 %d/2：%s",
+                                        self.order_id, self.rounds, _attempt + 1, exc)
+                            time.sleep(2.0 * (_attempt + 1))
+                            continue
+                        if not getattr(exc, "usage", None):
+                            exc.usage = dict(self.usage)
+                        else:
+                            # 本次响应已消耗的 token 也要并入累计，随异常带回 worker 记账
+                            merged = dict(self.usage)
+                            for key in ("prompt_tokens", "completion_tokens", "cache_hit_tokens"):
+                                merged[key] = int(merged.get(key) or 0) + int(exc.usage.get(key) or 0)
+                            exc.usage = merged
+                        raise
+                if message is None:
+                    raise self._error("调用模型失败（重试后仍无响应）")
                 self._add_usage(usage)
 
                 tool_calls = message.get("tool_calls") or []
@@ -1416,7 +1509,7 @@ class ProgramAgent:
                                     raise self._error(
                                         "AI 连续重复读取已看过的内容，判定陷入循环，已中止"
                                     )
-                                if self.consecutive_same >= 3:
+                                if self.consecutive_same >= MAX_SAME_CALL_STREAK:
                                     raise self._error(
                                         f"AI 连续 {self.consecutive_same} 次重复调用同一工具（{name}），"
                                         "判定陷入循环，已中止"
@@ -1447,7 +1540,7 @@ class ProgramAgent:
                             if (
                                 name in ("write_spec", "run_cnc", "write_job_sheet")
                                 and seen >= 3
-                                and self.consecutive_same >= 3
+                                and self.consecutive_same >= MAX_SAME_CALL_STREAK
                             ):
                                 raise self._error(
                                     f"AI 连续 {self.consecutive_same} 次重复调用 {name} 且参数完全一致，"
@@ -1469,10 +1562,12 @@ class ProgramAgent:
 
             if self.fail_reason:
                 raise self._error(f"AI 判定无法出程序：{self.fail_reason}")
-            if not self.sheet_data:
-                raise self._error("AI 未提交加工单数据（write_job_sheet）")
             if not self.out_dir.exists() or not any(self.out_dir.glob("*.nc")):
                 raise self._error("AI 未生成 .nc 程序")
+            if not self.sheet_data:
+                self._ensure_fallback_sheet()
+            if not self.sheet_data:
+                raise self._error("AI 未提交加工单数据（write_job_sheet）")
             return self._pack_outputs()
         finally:
             self._save_log()

@@ -102,7 +102,9 @@ def _post_retry(payload: dict, timeout: float) -> dict:
             if attempt < 2:
                 time.sleep(1.5 * (attempt + 1))
                 continue
-            raise LlmError(str(exc)) from exc
+            err = LlmError(str(exc))
+            err.retryable = True     # 网络/429/5xx：上层 Agent 可再重试
+            raise err from exc
     raise LlmError("调用模型失败")
 
 

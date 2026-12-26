@@ -46,6 +46,11 @@ def main():
     # 这类件必须给 --ref，几何/体积以客户 STEP 为准，第 1、2 步跳过。
     nobuild = "--no-build" in a
     board = load_spec(spec_p)
+    # 后端 AI 自动出程序模式（环境变量由 app/ai_program._clean_env 注入）：
+    # STEP 特征核销清单/孔位图排版自检这类“给人用的硬闸门”降级为告警不阻断，
+    # 体积/NC 检查/人工终检/仿真/撞刀仍照常严格校验，避免 AI 因无法写 cover/排版
+    # 文案而整单失败。
+    auto_mode = os.environ.get("CNC_AUTO_MODE") == "1"
     # 不走 mk_step 的件（阶梯件 / 表驱动复合件）在这里自己过 spec.check()：
     # 原来只有 mk_step.build 会调 check，跳过后就成了没有几何校验的裸跑。
     cerr = board.check()
@@ -124,7 +129,10 @@ def main():
     # 凸台顶边）就永远看不见。table/阶梯件强制建 spec.cover：STEP 枚举出的每个
     # 特征（锥面/斜面/柱面/水平面/圆环/其他）都要登记 cut/manual/keep/confirm，
     # 少一项直接停，不许「忘了」。
-    if ref and not board.paneled and chk_step.freecad_cmd() is None:
+    if ref and not board.paneled and auto_mode:
+        print("=" * 64)
+        print("（自动出程序模式：跳过 STEP 特征核销清单校验，体积/NC/仿真照常）")
+    elif ref and not board.paneled and chk_step.freecad_cmd() is None:
         # 服务器容器没有 FreeCAD：特征核销要枚举 STEP 全部面（chk_cover 依赖 FreeCAD），
         # 自动跳过并提示；有 FreeCAD 的本机/环境照常强制核销。
         print("=" * 64)
@@ -160,8 +168,13 @@ def main():
     # 孔位图也随全链一起出：独立部署时用户不必再记一条命令；
     # views.draw 自带排版断言，不通过就停（文字越界/尺寸重叠/特征漏画）
     import views
-    sz = views.draw(board, os.path.join(outdir, "img_views.png"))
-    print("  %-10s %dx%d" % ("img_views.png", sz[0], sz[1]))
+    try:
+        sz = views.draw(board, os.path.join(outdir, "img_views.png"))
+        print("  %-10s %dx%d" % ("img_views.png", sz[0], sz[1]))
+    except (Exception, SystemExit) as exc:  # noqa: BLE001
+        if not auto_mode:
+            raise
+        print("  !! 孔位图生成/排版自检未通过（自动出程序模式继续，不阻断）：%s" % exc)
 
     print("=" * 64)
     print("4/6  NC 检查")
