@@ -28,8 +28,11 @@ import sys
 
 import openpyxl
 from openpyxl.drawing.image import Image as XImage
+from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, OneCellAnchor
+from openpyxl.drawing.xdr import XDRPositiveSize2D
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter as _gcl
+from openpyxl.utils.units import pixels_to_EMU
 from openpyxl.worksheet.page import PageMargins
 from PIL import Image as _Img, ImageDraw as _IDraw
 
@@ -367,12 +370,23 @@ ws.row_dimensions[9].height = max(ws.row_dimensions[9].height or 16, 22)
 V0, V1 = 10, 25
 TOTPX = sum(_colpx(v) for v in COLW.values())
 if os.path.exists(_view_png):
-    img = XImage(_view_png)
     w0, h0 = _Img.open(_view_png).size
-    img.width = TOTPX
-    img.height = int(round(TOTPX * float(h0) / float(w0)))
-    ws.add_image(img, "A%d" % V0)
-    _vh = img.height * 0.75 / float(V1 - V0 + 1)
+    # 三视图按紧凑尺寸等比显示：宽度不超过整表宽，高度封顶 340px（原来强行拉满整表宽
+    # 会把小零件视图区撑成整页大块）；不占满整表宽时水平居中。
+    VIEW_MAX_H = 340.0
+    _scale = min(TOTPX / float(w0), VIEW_MAX_H / float(h0))
+    disp_w = max(1, int(round(w0 * _scale)))
+    disp_h = max(1, int(round(h0 * _scale)))
+    _off_px = max(0, int(round((TOTPX - disp_w) / 2.0)))
+    img = XImage(_view_png)
+    img.width = disp_w
+    img.height = disp_h
+    img.anchor = OneCellAnchor(
+        _from=AnchorMarker(col=0, colOff=pixels_to_EMU(_off_px), row=V0 - 1, rowOff=0),
+        ext=XDRPositiveSize2D(pixels_to_EMU(disp_w), pixels_to_EMU(disp_h)),
+    )
+    ws.add_image(img)
+    _vh = disp_h * 0.75 / float(V1 - V0 + 1)
     for _r in range(V0, V1 + 1):
         ws.row_dimensions[_r].height = round(_vh, 1)
 else:

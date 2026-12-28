@@ -680,31 +680,95 @@ def _outline_poly_generic(board):
     return [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)]
 
 
-def make_sheet_view_generic(board, step_path, out_png, W=800, H=470,
+def make_sheet_view_generic(board, step_path, out_png, W=None, H=None,
                             front_cap="", top_cap=""):
-    """任意板件 spec 的品字三视图（俯视 + 前视 + 轴测），不依赖具体零件文案。
+    """任意板件/块类 spec 的三视图（俯视 + 前视 + 轴测），不依赖具体零件文案。
 
-    画布 800×470 px（嵌入加工单约 737 px 宽）。俯视画 holes / slots / pockets /
-    side_holes（或 table 模式 features），前视投影厚度向虚线，轴测用 STEP HLR。
+    布局自适应：三张图用同一 mm→px 比例（轴测只在放不下时缩小，绝不放大于正投影），
+    画布按实际内容裁剪到紧凑尺寸，避免小零件被固定大画布包住、各视图大小失衡。
+    俯视画 holes / slots / pockets / side_holes（或 table 模式 features），
+    前视投影厚度向虚线，轴测用 STEP HLR。
     """
-    L, W_, T = float(board.L), float(board.W), float(board.T)
+    L, W_, T = max(float(board.L), 1e-6), max(float(board.W), 1e-6), max(float(board.T), 1e-6)
     feats = _generic_features(board)
     poly = _outline_poly_generic(board)
-    img = Image.new("RGB", (W, H), "white")
-    d = ImageDraw.Draw(img)
     BK, GY, DK = (0, 0, 0), (90, 90, 90), (30, 30, 30)
 
-    # ---------------- 俯视（+Z 面，X-Y）：左上
-    tx, ty = 62.0, 76.0
-    S1 = min(2.45, 520.0 / max(L, 1e-6), 238.0 / max(W_, 1e-6))
-    S1 = max(S1, 0.3)
-    tw, th = L * S1, W_ * S1
+    # ---------------- 统一比例：三张图共用 S（px/mm），小零件自动放大、大零件自动缩小
+    MARGIN_L = 12.0
+    LABEL_W = 42.0          # 左侧尺寸标注留白
+    LEFT_MAX_W = 430.0
+    TOP_MAX_H = 150.0
+    FRONT_MAX_H = 170.0
+    S = min(8.0, LEFT_MAX_W / L, TOP_MAX_H / W_, FRONT_MAX_H / T)
+    S = max(S, 0.05)
 
+    tw, th = L * S, W_ * S
+    fw = L * S
+    # 薄件前视厚度若太薄看不清孔投影，按需放大（只放大不缩小；厚件保持真实比例）
+    raw_fh = T * S
+    SZ = 1.0 if raw_fh >= 60.0 else min(3.0, 60.0 / max(raw_fh, 1e-6))
+    SZ = max(SZ, 1.0)
+    fh = raw_fh * SZ
+
+    x0 = MARGIN_L + LABEL_W
+    top_y = 62.0
+    tx, ty = x0, top_y
+    gap_tf = 78.0
+    fx, fy = x0, ty + th + gap_tf
+
+    # ---------------- 轴测图几何（mm）：与正投影同比例，放不下时才等比缩小
+    edges = iso_edges(step_path, rot="none") if step_path else None
+    iso = None
+    if edges:
+        us = [p[0] for e in edges for p in e]
+        vs = [p[1] for e in edges for p in e]
+        if us and vs:
+            umin, umax, vmin, vmax = min(us), max(us), min(vs), max(vs)
+            uw = max(umax - umin, 1e-6)
+            vh = max(vmax - vmin, 1e-6)
+            S_iso = max(min(S, 230.0 / uw, 190.0 / vh), 0.03)
+            iso = {
+                "edges": edges, "umin": umin, "umax": umax, "vmin": vmin, "vmax": vmax,
+                "S": S_iso, "iw": uw * S_iso, "ih": vh * S_iso,
+            }
+
+    iso_x0 = x0 + max(tw, fw) + 58.0
+    left_bottom = fy + fh + 26.0
+    iso_cap = "轴测（参考）＋ XYZ 轴　Z 顶面 = 0.00"
+    iso_bottom = 0.0
+    iso_y = top_y
+    if iso:
+        block_h = iso["ih"] + 56.0
+        iso_y = top_y + max(0.0, ((fy + fh) - top_y - block_h) / 2.0)
+        iso_bottom = iso_y + block_h
+
+    footer1 = "核对程序单后再加工，有疑问及时沟通；首件试切确认 S/F/刀补/孔深"
+    footer2 = "俯视=顶面轮廓与孔位；前视虚线=孔/沉窝投影；红十=孔中心；mm"
+
+    # 先量文字宽度再定画布（紧凑但保证文字/视图不被裁掉）
+    _probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+    footer_w = max(_probe.textlength(footer1, font=_font(9)),
+                   _probe.textlength(footer2, font=_font(9)))
+    iso_cap_w = _probe.textlength(iso_cap, font=_font(10)) if iso else 0.0
+    if iso:
+        right_edge = max(iso_x0 + iso["iw"], iso_x0 + iso_cap_w, iso_x0 + 64.0)
+    else:
+        right_edge = x0 + max(tw, fw) + 52.0
+    Wc = int(round(max(380.0, right_edge + 16.0, footer_w + 28.0)))
+    content_bottom = max(left_bottom, iso_bottom)
+    Hc = int(round(max(280.0, content_bottom + 46.0)))
+    W, H = Wc, Hc
+
+    img = Image.new("RGB", (W, H), "white")
+    d = ImageDraw.Draw(img)
+
+    # ---------------- 俯视（+Z 面，X-Y）：左上
     def TX(xp):
-        return tx + (xp + L / 2.0) * S1
+        return tx + (xp + L / 2.0) * S
 
     def TY(yp):
-        return ty + (W_ / 2.0 - yp) * S1
+        return ty + (W_ / 2.0 - yp) * S
 
     pts = [(TX(px), TY(py)) for px, py in poly]
     d.line(pts + [pts[0]], fill=BK, width=2)
@@ -712,64 +776,62 @@ def make_sheet_view_generic(board, step_path, out_png, W=800, H=470,
         k = g.get("kind")
         if k in ("hole", "cbore"):
             cx, cy = TX(g["x"]), TY(g["y"])
-            r1 = max(1.0, g["d"] / 2.0 * S1)
+            r1 = max(1.0, g["d"] / 2.0 * S)
             d.ellipse([cx - r1, cy - r1, cx + r1, cy + r1], outline=BK, width=2)
             if k == "cbore" and g.get("d2", 0) > 0:
-                r2 = max(0.8, g["d2"] / 2.0 * S1)
+                r2 = max(0.8, g["d2"] / 2.0 * S)
                 d.ellipse([cx - r2, cy - r2, cx + r2, cy + r2], outline=BK, width=1)
-            # 孔中心十字
             d.line([(cx - 4, cy), (cx + 4, cy)], fill=(200, 60, 60), width=1)
             d.line([(cx, cy - 4), (cx, cy + 4)], fill=(200, 60, 60), width=1)
         elif k in ("slot", "pocket", "rect"):
             if k == "rect":
-                x0, x1 = sorted((g.get("x0", g["x"]), g.get("x1", g["x"])))
-                y0, y1 = sorted((g.get("y0", g["y"]), g.get("y1", g["y"])))
-                d.rectangle([TX(x0), TY(y1), TX(x1), TY(y0)], outline=BK, width=2)
+                x0r, x1r = sorted((g.get("x0", g["x"]), g.get("x1", g["x"])))
+                y0r, y1r = sorted((g.get("y0", g["y"]), g.get("y1", g["y"])))
+                d.rectangle([TX(x0r), TY(y1r), TX(x1r), TY(y0r)], outline=BK, width=2)
             else:
-                w = max(2.0, g.get("w", 0.0) * S1)
-                l = max(w, g.get("l", g.get("w", 0.0)) * S1)
+                w = max(2.0, g.get("w", 0.0) * S)
+                l = max(w, g.get("l", g.get("w", 0.0)) * S)
                 cx, cy = TX(g["x"]), TY(g["y"])
                 rad = w / 2.0
                 d.rounded_rectangle([cx - l / 2.0, cy - rad, cx + l / 2.0, cy + rad],
                                     radius=rad, outline=BK, width=2)
         elif k == "side":
             cx, cy = TX(g["x"]), TY(0.0 if g.get("face") in ("L", "R") else g.get("y", 0.0))
-            rr = max(1.0, g.get("d", 0.0) / 2.0 * S1)
+            rr = max(1.0, g.get("d", 0.0) / 2.0 * S)
             _dashed_circle(d, cx, cy, rr, fill=GY, width=1)
     # 轴与尺寸
     tcx, tcy = TX(0.0), TY(0.0)
-    _arrow(d, (tcx, tcy), (tx + tw + 30, tcy), fill=DK, width=1, head=8)
-    _arrow(d, (tcx, tcy), (tcx, ty - 22), fill=DK, width=1, head=8)
-    d.text((tx + tw + 34, tcy - 9), "X", font=_font(15), fill=BK)
-    d.text((tcx + 6, ty - 44), "Y", font=_font(15), fill=BK)
+    _arrow(d, (tcx, tcy), (tx + tw + 24, tcy), fill=DK, width=1, head=8)
+    _arrow(d, (tcx, tcy), (tcx, ty - 20), fill=DK, width=1, head=8)
+    d.text((tx + tw + 28, tcy - 9), "X", font=_font(14), fill=BK)
+    d.text((tcx + 6, ty - 38), "Y", font=_font(14), fill=BK)
     for lab, yy in (("+%.1f" % (W_ / 2), ty), ("0.00", tcy), ("-%.1f" % (W_ / 2), ty + th)):
-        d.line([(tx - 10, yy), (tx, yy)], fill=GY, width=1)
-        d.text((tx - 13 - d.textlength(lab, font=_font(10)), yy - 6),
+        d.line([(tx - 8, yy), (tx, yy)], fill=GY, width=1)
+        d.text((tx - 11 - d.textlength(lab, font=_font(10)), yy - 6),
                lab, font=_font(10), fill=BK)
     for lab, xx in (("-%.1f" % (L / 2), tx), ("0.00", tcx), ("+%.1f" % (L / 2), tx + tw)):
         d.line([(xx, ty + th), (xx, ty + th + 6)], fill=GY, width=1)
         wl = d.textlength(lab, font=_font(10))
         d.text((xx - wl / 2.0, ty + th + 8), lab, font=_font(10), fill=BK)
-    d.text((14, 8), "俯视（+Z 顶面）X-Y　S=%.2fpx/mm" % S1, font=_font(11), fill=GY)
+    top_title = top_cap or ("俯视（+Z 顶面）X-Y　S=%.2fpx/mm" % S)
+    d.text((12, 6), "俯视（+Z 顶面）X-Y　S=%.2fpx/mm" % S, font=_font(10), fill=GY)
+    if top_cap:
+        d.text((12, 20), top_cap, font=_font(9), fill=GY)
 
-    # ---------------- 前视（X-Z，-Y 面看）：左下
-    S2 = S1
-    SZ = min(3.0, 68.0 / max(T * S2, 1e-6))
-    fx, fy = tx, 372.0
-    fw, fh = L * S2, T * S2 * SZ
+    # ---------------- 前视（X-Z，-Y 面看）：左下，与俯视同 X 比例、左右对齐
     d.rectangle([fx, fy, fx + fw, fy + fh], outline=BK, width=2)
 
     def FX(xp):
-        return fx + (xp + L / 2.0) * S2
+        return fx + (xp + L / 2.0) * S
 
     for g in feats:
         k = g.get("kind")
         if k in ("hole", "cbore", "pocket", "slot"):
             cx = FX(g["x"])
             if k in ("hole", "cbore"):
-                r = max(0.8, g["d"] / 2.0 * S2)
+                r = max(0.8, g["d"] / 2.0 * S)
                 if k == "cbore" and g.get("d2", 0) > 0:
-                    r2 = max(0.6, g["d2"] / 2.0 * S2)
+                    r2 = max(0.6, g["d2"] / 2.0 * S)
                     zc = fy + fh * 0.5
                     for sgn in (-1, 1):
                         _dash(d, (cx + sgn * r, fy), (cx + sgn * r, zc), fill=GY, width=1, dash=4, gap=2)
@@ -778,57 +840,51 @@ def make_sheet_view_generic(board, step_path, out_png, W=800, H=470,
                 else:
                     for sgn in (-1, 1):
                         _dash(d, (cx + sgn * r, fy), (cx + sgn * r, fy + fh), fill=GY, width=1, dash=4, gap=2)
-                _dashdot(d, (cx, fy - 4), (cx, fy + fh + 4), fill=GY, width=1)
+                _dashdot(d, (cx, max(fy - 4, 22)), (cx, fy + fh + 4), fill=GY, width=1)
             else:
-                half = max(1.0, g.get("l", g.get("w", 0.0)) / 2.0 * S2)
+                half = max(1.0, g.get("l", g.get("w", 0.0)) / 2.0 * S)
                 for sgn in (-1, 1):
                     _dash(d, (cx + sgn * half, fy), (cx + sgn * half, fy + fh), fill=GY, width=1, dash=4, gap=2)
-                _dashdot(d, (cx, fy - 4), (cx, fy + fh + 4), fill=GY, width=1)
+                _dashdot(d, (cx, max(fy - 4, 22)), (cx, fy + fh + 4), fill=GY, width=1)
         elif k == "side" and abs(g.get("d", 0)) > 0:
-            rr = max(1.0, g["d"] / 2.0 * S2)
-            _dashed_circle(d, FX(g["x"]), fy + min(max(g.get("z", 0.0) * S2 * SZ, 2), fh - 2), rr,
-                           fill=GY, width=1)
+            rr = max(1.0, g["d"] / 2.0 * S)
+            zc_px = fy + min(max(g.get("z", 0.0) * S * SZ, 2), max(fh - 2, 2))
+            _dashed_circle(d, FX(g["x"]), zc_px, rr, fill=GY, width=1)
     fcx, fcy = FX(0.0), fy + fh / 2.0
     _arrow(d, (fcx, fcy), (fx + fw + 14, fcy), fill=DK, width=1, head=8)
-    _arrow(d, (fcx, fcy), (fcx, fy - 20), fill=DK, width=1, head=8)
+    _arrow(d, (fcx, fcy), (fcx, fy - 18), fill=DK, width=1, head=8)
     d.text((fx + fw + 18, fcy - 9), "X", font=_font(14), fill=BK)
-    d.text((fcx + 8, fy - 38), "Z", font=_font(14), fill=BK)
+    d.text((fcx + 7, fy - 34), "Z", font=_font(14), fill=BK)
     for lab, yy in (("0.00", fy), ("-%.1f" % T, fy + fh)):
-        d.line([(fx - 10, yy), (fx, yy)], fill=GY, width=1)
-        d.text((fx - 13 - d.textlength(lab, font=_font(10)), yy - 6),
+        d.line([(fx - 8, yy), (fx, yy)], fill=GY, width=1)
+        d.text((fx - 11 - d.textlength(lab, font=_font(10)), yy - 6),
                lab, font=_font(10), fill=BK)
-    d.text((14, fy - 20), "前视（-Y 面）X-Z（厚度向放大 %.1f× 示意）" % SZ, font=_font(10), fill=GY)
+    front_title = "前视（-Y 面）X-Z"
+    if SZ > 1.02:
+        front_title += "（厚度向放大 %.1f× 示意）" % SZ
+    d.text((12, fy - 46), front_title, font=_font(10), fill=GY)
+    if front_cap:
+        d.text((12, fy - 32), front_cap, font=_font(9), fill=GY)
 
-    # ---------------- 轴测（STEP HLR）+ XYZ 轴：右上
-    box = (600.0, 42.0, 792.0, 258.0)
-    edges = iso_edges(step_path, rot="none") if step_path else None
-    if edges:
-        us = [p[0] for e in edges for p in e]
-        vs = [p[1] for e in edges for p in e]
-        if us and vs:
-            umin, umax, vmin, vmax = min(us), max(us), min(vs), max(vs)
-            bx0, by0, bx1, by1 = box
-            sc = min((bx1 - bx0 - 10) / max(umax - umin, 1e-6),
-                     (by1 - by0 - 10) / max(vmax - vmin, 1e-6))
-            ocx, ocy = (umin + umax) / 2.0, (vmin + vmax) / 2.0
-            pcx, pcy = (bx0 + bx1) / 2.0, (by0 + by1) / 2.0
+    # ---------------- 轴测（STEP HLR）+ XYZ 轴：右上（与正投影同比例，不单独放大）
+    if iso:
+        umin, vmin, vmax, S_iso = iso["umin"], iso["vmin"], iso["vmax"], iso["S"]
 
-            def U(u, v):
-                return (pcx + (u - ocx) * sc, pcy - (v - ocy) * sc)
+        def U(u, v):
+            return (iso_x0 + (u - umin) * S_iso, iso_y + (vmax - v) * S_iso)
 
-            for e in edges:
-                if len(e) >= 2:
-                    d.line([U(p[0], p[1]) for p in e], fill=BK, width=1, joint="curve")
-            lx0, ly0, LA = 648.0, 306.0, 30.0
-            for dv, nm in (((0.707, -0.408), "X"), ((0.707, 0.408), "Y"), ((0.0, 1.0), "Z")):
-                ex, ey = lx0 + dv[0] * LA, ly0 - dv[1] * LA
-                _arrow(d, (lx0, ly0), (ex, ey), fill=DK, width=2, head=8)
-                d.text((ex + (4 if dv[0] > 0.3 else -3), ey - 8), nm, font=_font(13), fill=BK)
-            d.text((604.0, 328.0), "轴测（参考）＋ XYZ 轴　Z 顶面 = 0.00", font=_font(10), fill=GY)
+        for e in iso["edges"]:
+            if len(e) >= 2:
+                d.line([U(p[0], p[1]) for p in e], fill=BK, width=1, joint="curve")
+        ax_x, ax_y, LA = iso_x0 + 12.0, iso_y + iso["ih"] + 26.0, 20.0
+        for dv, nm in (((0.707, -0.408), "X"), ((0.707, 0.408), "Y"), ((0.0, 1.0), "Z")):
+            ex, ey = ax_x + dv[0] * LA, ax_y - dv[1] * LA
+            _arrow(d, (ax_x, ax_y), (ex, ey), fill=DK, width=2, head=7)
+            d.text((ex + (4 if dv[0] > 0.3 else -3), ey - 8), nm, font=_font(11), fill=BK)
+        d.text((iso_x0, iso_y + iso["ih"] + 44.0), iso_cap, font=_font(10), fill=GY)
 
-    d.text((12, H - 20),
-           "核对程序单后再加工，有疑问及时沟通；首件试切确认 S/F/刀补/孔深　｜　"
-           "俯视=顶面轮廓与孔位；前视虚线=孔/沉窝投影；红十=孔中心；mm",
-           font=_font(9), fill=(40, 40, 40))
+    # ---------------- 底部核对提示（两行，紧凑画布也不会被裁）
+    d.text((12, H - 30), footer1, font=_font(9), fill=(40, 40, 40))
+    d.text((12, H - 16), footer2, font=_font(9), fill=(40, 40, 40))
     img.save(out_png)
     return (W, H)
