@@ -224,6 +224,7 @@ def get_status(db: Session) -> dict:
     )
     now = datetime.now()
     return {
+        "enabled": bool(settings.baidu_pan_enabled),
         "configured": baidu_pan.configured(),
         "authorized": authorized,
         "root_path": paths[0] if paths else "",
@@ -342,6 +343,8 @@ def ensure_contract_folder(
     contract_id: str, *, db: Session | None = None
 ) -> tuple[bool, str]:
     """在授权根目录下创建 <合同号> 文件夹（幂等）。"""
+    if not settings.baidu_pan_enabled:
+        return False, "百度网盘功能暂未开放（API 权限审批中）"
     if not baidu_pan.configured():
         return False, "未配置百度网盘应用"
     s = db or SessionLocal()
@@ -800,6 +803,8 @@ def _do_pull(db: Session, contract_id: str | None) -> dict:
 
 def pull(db: Session, contract_id: str | None = None, triggered_by: str = "manual") -> dict:
     """执行一次拉取（手动/定时共用）。失败抛 PanError（给路由转 400/409/502）。"""
+    if not settings.baidu_pan_enabled:
+        raise PanError("百度网盘功能暂未开放（API 权限审批中）")
     if not baidu_pan.configured():
         raise PanError("未配置百度网盘应用（服务器 .env 需填写 BAIDU_PAN_APP_KEY / BAIDU_PAN_SECRET_KEY）")
     db.info["is_test"] = False
@@ -830,6 +835,8 @@ def pull(db: Session, contract_id: str | None = None, triggered_by: str = "manua
 
 def run_if_due(db: Session) -> bool:
     """worker 定时入口：到了间隔才拉一次，失败也不影响 worker 其它任务。"""
+    if not settings.baidu_pan_enabled:
+        return False
     if not baidu_pan.configured():
         return False
     try:

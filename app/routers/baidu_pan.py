@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from app import audit, baidu_pan, baidu_pan_sync
 from app.baidu_pan import PanError
+from app.config import settings
 from app.database import get_db
 from app.routers.auth import get_current_user
 
@@ -54,6 +55,12 @@ def oauth_callback(
     db: Session = Depends(get_db),
 ):
     """百度 OAuth 回调：校验 state → code 换 token → 落库授权表。"""
+    if not settings.baidu_pan_enabled:
+        return _callback_page(
+            "功能暂未开放",
+            "百度网盘功能暂未开放（API 权限审批中），审批通过后再授权。",
+            False,
+        )
     if error:
         return _callback_page(
             "授权未完成",
@@ -99,6 +106,8 @@ def pan_status(db: Session = Depends(get_db)):
 
 @router.post("/oauth/url")
 def pan_oauth_url(user: dict = Depends(get_current_user)):
+    if not settings.baidu_pan_enabled:
+        raise HTTPException(403, "百度网盘功能暂未开放（API 权限审批中）")
     try:
         url = baidu_pan.build_authorize_url(
             str(user.get("username") or user.get("name") or "web")

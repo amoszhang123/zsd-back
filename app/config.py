@@ -124,6 +124,10 @@ class Settings(BaseSettings):
     # 官方开放平台 OAuth 目录授权。AppKey/SecretKey 在百度网盘开放平台控制台创建应用后获得；
     # 回调地址必须与开放平台「授权回调地址」里登记的一致（不能是 localhost，生产填公网域名）。
     # 两项留空时所有网盘接口返回「未配置」，导入合同/其它业务不受影响。
+    # 功能总开关：百度网盘 API 权限还在审批时保持 false —— 后台入口置灰不可用、worker
+    # 不跑定时同步、手动拉取/授权/合同导入自动建目录全部禁用；审批通过后改 true 并
+    # docker compose up -d 重建容器生效。
+    baidu_pan_enabled: bool = False
     baidu_pan_app_key: str = ""
     baidu_pan_secret_key: str = ""
     baidu_pan_redirect_uri: str = "https://zsd-fab.com/api/baidu-pan/oauth/callback"
