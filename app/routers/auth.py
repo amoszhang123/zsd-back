@@ -90,7 +90,9 @@ def _get_token(token: str, db: Session | None = None) -> dict | None:
     # 升级前签发的老 token 没有 kind，靠 role 兜底识别（小程序恒为 employee）。
     kind = info.get("kind")
     if kind == "mp" or (kind is None and info.get("role") == "employee"):
-        return info
+        # 小程序会话已迁到数据库 mp_sessions（30 天滑动续期、按员工吊销、部署不丢）；
+        # 旧文件里的 mp token 一律作废，上线后重新授权一次即可绑定 openid 静默登录。
+        return None
 
     pv = info.get("pv")
     if not pv:
@@ -120,6 +122,118 @@ def _delete_token(token: str) -> None:
         data = _load_tokens()
         data.pop(token, None)
         _save_tokens(data)
+
+
+# ---- 小程序会话（数据库 mp_sessions）----
+# 30 天滑动有效期：每次带 token 的请求都会检查，剩余不足 29 天就续到 now+30 天。
+# 这样天天用的员工相当于永不过期（每天最多回写一次），连续 30 天没打开才失效；
+# 而「退出登录」或员工离职会立刻删掉会话，不会等自然过期。
+MP_SESSION_DAYS = 30
+MP_SESSION_RENEW_BELOW_DAYS = 29
+
+
+def _mp_employee_active(emp) -> bool:
+    """员工是否仍在职。历史空状态等同于在职（与前端「(status||'在职')==='在职'」同口径）。"""
+    return bool(emp) and (emp.status or "在职") == "在职"
+
+
+def _issue_mp_session(
+    db: Session,
+    *,
+    phone: str,
+    name: str,
+    employee_id: str = "",
+    is_test: bool = False,
+    openid: str = "",
+) -> str:
+    """签发一条小程序会话并返回 token（同时顺手清理已过期的会话行）。"""
+    from app.models.production import MpSession
+
+    now = datetime.now()
+    token = secrets.token_hex(24)
+    db.query(MpSession).filter(MpSession.expires_at < now).delete(synchronize_session=False)
+    db.add(
+        MpSession(
+            token=token,
+            employee_id=employee_id or "",
+            phone=phone or "",
+            name=name or phone or "",
+            openid=openid or "",
+            is_test=bool(is_test),
+            created_at=now,
+            last_used_at=now,
+            expires_at=now + timedelta(days=MP_SESSION_DAYS),
+        )
+    )
+    db.commit()
+    return token
+
+
+def _revoke_mp_sessions(db: Session, *, employee_id: str = "", phone: str = "") -> int:
+    """吊销某员工（或某手机号）名下全部小程序会话，返回删除条数。"""
+    from app.models.production import MpSession
+
+    if employee_id:
+        q = db.query(MpSession).filter(MpSession.employee_id == employee_id)
+    elif phone:
+        q = db.query(MpSession).filter(MpSession.phone == phone)
+    else:
+        return 0
+    return q.delete(synchronize_session=False)
+
+
+def _get_mp_session(db: Session, token: str) -> dict | None:
+    """校验小程序会话并滑动续期。
+
+    返回与旧文件 token 同构的 info 字典（phone/name/is_test/kind…），
+    并且每次都会确认员工仍在职：离职/停用/已删除的员工连同其全部会话一起吊销，
+    避免离职后旧 token 还能用满 30 天。
+    """
+    from app.models.production import Employee, MpSession
+
+    token = (token or "").strip()
+    if not token:
+        return None
+    row = db.query(MpSession).filter(MpSession.token == token).first()
+    if not row:
+        return None
+    now = datetime.now()
+    if row.expires_at <= now:
+        db.delete(row)
+        db.commit()
+        return None
+
+    emp = None
+    if row.employee_id:
+        emp = db.query(Employee).filter(Employee.id == row.employee_id).first()
+    if emp is None and row.phone:
+        emp = db.query(Employee).filter(Employee.phone == row.phone).first()
+    if not _mp_employee_active(emp):
+        _revoke_mp_sessions(db, employee_id=row.employee_id, phone=row.phone)
+        db.commit()
+        return None
+
+    changed = False
+    if row.expires_at - now < timedelta(days=MP_SESSION_RENEW_BELOW_DAYS):
+        row.expires_at = now + timedelta(days=MP_SESSION_DAYS)
+        changed = True
+    if row.last_used_at is None or (now - row.last_used_at).total_seconds() > 300:
+        row.last_used_at = now
+        changed = True
+    if changed:
+        db.commit()
+
+    return {
+        "kind": "mp",
+        "username": row.phone,
+        "name": emp.name or row.name or row.phone,
+        "role": "employee",
+        "phone": emp.phone or row.phone,
+        "employee_id": emp.id,
+        "is_test": bool(row.is_test),
+        "openid": row.openid or "",
+        "expires": row.expires_at.isoformat(),
+    }
 
 
 class LoginRequest(BaseModel):

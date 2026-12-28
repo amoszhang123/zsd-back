@@ -62,6 +62,38 @@ class Employee(TenantScoped, Base):
     # 不能直接把人岗位改成「超级管理员」—— position 只有一个值，改了工种就丢了
     # 小程序里操作工/质检该有的权限。这是个叠加的授权，不是身份替换。
     is_super_admin: Mapped[bool] = mapped_column(Boolean, default=False)
+    # ---- 小程序 openid 静默登录 ----
+    # 员工在微信里用「手机号快捷登录」成功后写入自己的 openid；之后 token 过期时
+    # 小程序调 wx.login 拿 code，后端换到 openid 命中这一列即可静默签发会话，
+    # 不用每天再点一次手机号授权。一个 openid 只挂在一个人身上：同一微信换绑
+    # 到别的员工时会先把旧员工上的清掉；「退出登录」也会清空这一列。
+    wx_openid: Mapped[str] = mapped_column(String(64), default="", index=True)
+
+
+class MpSession(Base):
+    """小程序登录会话（token 落库）。
+
+    以前小程序 token 和 web 共用容器里 /tmp/zsd_tokens.json：有效期写死 24 小时，
+    而且每次重建容器 /tmp 就清空，全员被踢回登录页。现在单独落表：
+      * 30 天滑动有效期：每次请求检查，剩余不足 29 天时续到 now+30 天；
+      * 重建容器/部署不丢；退出登录可按当前 token 精确吊销；
+      * 显式带 is_test（不继承 TenantScoped）：会话校验发生在数据域判定之前，
+        不能让全局 is_test 过滤器把自己的会话行过滤掉。
+    """
+
+    __tablename__ = "mp_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    token: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    employee_id: Mapped[str] = mapped_column(String(10), default="", index=True)
+    phone: Mapped[str] = mapped_column(String(20), default="", index=True)
+    name: Mapped[str] = mapped_column(String(50), default="")
+    # 签发/绑定时用的微信 openid（无则空串）：退出登录只解除这一个微信的绑定
+    openid: Mapped[str] = mapped_column(String(64), default="")
+    is_test: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    last_used_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
 
 
 class Machine(TenantScoped, Base):

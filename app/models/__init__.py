@@ -2,6 +2,7 @@ from app.models.order import Order, OrderStep, OrderMaterial, QualityResult
 from app.models.production import (
     Employee,
     Machine,
+    MpSession,
     OrderContribution,
     WorkOrder,
     WorkOrderEmployee,
@@ -45,7 +46,7 @@ from app.models.ai import AiJob
 
 __all__ = [
     "Order", "OrderStep", "OrderMaterial", "QualityResult",
-    "Employee", "Machine", "WorkOrder", "WorkOrderEmployee", "WorkOrderItem",
+    "Employee", "Machine", "MpSession", "WorkOrder", "WorkOrderEmployee", "WorkOrderItem",
     "OrderContribution",
     "ReworkOrder", "ScrapOrder", "RepairOrder", "QcInspection", "DispositionOwner",
     "Contract", "ContractItem", "ContractTemplate",

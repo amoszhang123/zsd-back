@@ -88,7 +88,22 @@ def _token_is_test(authorization: str) -> bool:
     from app.routers.auth import _get_token  # 局部导入，避免 database ↔ auth 循环
 
     info = _get_token(token) or {}
-    return bool(info.get("is_test"))
+    if info:
+        return bool(info.get("is_test"))
+    # 小程序会话落在 mp_sessions 表里（不在文件 token 中）：单独查一次数据域标记。
+    # 查不到/查询失败一律按生产域处理（与上面「拿不准就当生产」一致）。
+    try:
+        from app.models.production import MpSession
+
+        with SessionLocal() as s:
+            row = (
+                s.query(MpSession.is_test)
+                .filter(MpSession.token == token)
+                .first()
+            )
+            return bool(row[0]) if row else False
+    except Exception:
+        return False
 
 
 def get_db(authorization: str = Header("")):

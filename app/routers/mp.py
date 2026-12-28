@@ -68,8 +68,10 @@ from app.program_sheet import ProgramSheetError, parse_program_sheet
 from app.qr_image import render_qr_data_uri
 from app.quote_excel import XLSX_MIME, QuoteExportError, build_quote_xlsx, quote_filename
 from app.routers.auth import (
-    _get_token,
-    _set_token,
+    _get_mp_session,
+    _issue_mp_session,
+    _mp_employee_active,
+    _revoke_mp_sessions,
     cancel_qr_login,
     confirm_qr_login,
     scan_qr_login,
@@ -214,6 +216,13 @@ _access_token_cache: dict[str, object] = {"token": "", "expires_at": 0.0}
 
 class WxLoginRequest(BaseModel):
     code: str
+    # wx.login() 的 js_code：用于 jscode2session 换 openid 并绑定到员工，
+    # 供后续 openid 静默登录。老版本小程序不发这个字段，留空则不绑定。
+    login_code: str = ""
+
+
+class WxSilentLoginRequest(BaseModel):
+    code: str
 
 
 class WxLoginResponse(BaseModel):
@@ -266,9 +275,9 @@ def _get_mp_user(
     db: Session = Depends(get_db),
 ):
     token = authorization.replace("Bearer ", "")
-    info = _get_token(token)
+    info = _get_mp_session(db, token)
     if not info:
-        raise HTTPException(401, "未登录")
+        raise HTTPException(401, "未登录或已过期")
     # 小程序的写操作同样要留痕：谁在手机上改了完工数量、报了损耗、批了假
     from app.routers.auth import _remember_actor
 
@@ -331,6 +340,33 @@ def _resolve_wx_phone(code: str) -> str:
     return phone
 
 
+WX_SESSION_URL = "https://api.weixin.qq.com/sns/jscode2session"
+
+
+def _resolve_wx_openid(login_code: str) -> str:
+    """用 wx.login() 的 js_code 换 openid（jscode2session）。
+
+    失败一律返回空串而不是抛异常：openid 绑定只是「以后免手机号授权」的加速项，
+    换不到不应该把本次手机号登录整个挡掉（旧版微信/网络抖动/阶段配置问题时仍能登录）。
+    """
+    if not (login_code and settings.wx_appid and settings.wx_app_secret):
+        return ""
+    qs = urllib.parse.urlencode({
+        "appid": settings.wx_appid,
+        "secret": settings.wx_app_secret,
+        "js_code": login_code,
+        "grant_type": "authorization_code",
+    })
+    try:
+        with urllib.request.urlopen(f"{WX_SESSION_URL}?{qs}", timeout=10) as resp:
+            data = json.loads(resp.read().decode())
+    except Exception:
+        return ""
+    if not isinstance(data, dict) or data.get("errcode"):
+        return ""
+    return str(data.get("openid") or "")
+
+
 @router.post("/wx-login", response_model=WxLoginResponse)
 def wx_login(req: WxLoginRequest, db: Session = Depends(get_db)):
     # 配了 AppID/Secret 就走真实 code2session；没配时用 .env 的 MP_MOCK_PHONE 兜底，
@@ -349,19 +385,61 @@ def wx_login(req: WxLoginRequest, db: Session = Depends(get_db)):
     # token 里的 name 要放**姓名**：审计日志、界面问候语都读它。
     # 以前直接写 phone，导致操作记录的操作人是一串手机号。
     emp = db.query(Employee).filter(Employee.phone == phone).first()
+    if emp and not _mp_employee_active(emp):
+        raise HTTPException(403, "员工账号已停用，请联系管理员")
     display = emp.name if emp and emp.name else phone
 
-    token = secrets.token_hex(24)
-    _set_token(token, {               # 原来 TOKENS[token] = {...}
-        # kind=mp：小程序会话没有密码的概念，不能套用 web 的密码指纹校验
-        "kind": "mp",
-        "username": phone,
-        "name": display,
-        "role": "employee",
-        "phone": phone,
-        "expires": (datetime.now() + timedelta(hours=24)).isoformat(),
-    })
+    # 顺手把这次微信的 openid 绑到员工身上（供以后静默登录）。
+    # 一个 openid 只能挂一个人：同一微信换绑到另一员工时先清掉旧员工上的。
+    openid = _resolve_wx_openid(req.login_code) if req.login_code else ""
+    if emp and openid:
+        db.query(Employee).filter(
+            Employee.wx_openid == openid, Employee.id != emp.id
+        ).update({Employee.wx_openid: ""}, synchronize_session=False)
+        if (emp.wx_openid or "") != openid:
+            emp.wx_openid = openid
+        db.commit()
+
+    token = _issue_mp_session(
+        db,
+        phone=phone,
+        name=display,
+        employee_id=emp.id if emp else "",
+        is_test=False,
+        openid=openid if emp else "",
+    )
     return WxLoginResponse(token=token, phone=phone)
+
+
+@router.post("/wx-silent-login", response_model=WxLoginResponse)
+def wx_silent_login(req: WxSilentLoginRequest, db: Session = Depends(get_db)):
+    """openid 静默登录：wx.login() 的 code → openid → 已绑定的在职员工直接签发会话。
+
+    失败用 400/403/404 而**不用 401**：小程序 request 拦截到 401 会立刻 reLaunch
+    登录页，而静默登录本身就是登录页发起的探测，失败时应该由登录页静默回落到
+    手机号授权，不能再触发跳转。
+    """
+    if not (settings.wx_appid and settings.wx_app_secret):
+        raise HTTPException(400, "未配置微信登录")
+    openid = _resolve_wx_openid(req.code)
+    if not openid:
+        raise HTTPException(400, "微信登录凭证无效")
+    emp = db.query(Employee).filter(Employee.wx_openid == openid).first()
+    if not emp:
+        raise HTTPException(404, "当前微信未绑定员工")
+    if not _mp_employee_active(emp):
+        _revoke_mp_sessions(db, employee_id=emp.id, phone=emp.phone)
+        db.commit()
+        raise HTTPException(403, "员工账号已停用")
+    token = _issue_mp_session(
+        db,
+        phone=emp.phone,
+        name=emp.name,
+        employee_id=emp.id,
+        is_test=bool(emp.is_test),
+        openid=openid,
+    )
+    return WxLoginResponse(token=token, phone=emp.phone)
 
 
 class CheckPhoneRequest(BaseModel):
@@ -493,18 +571,38 @@ def sms_login(req: MpSmsLoginRequest, db: Session = Depends(get_db)):
     emp = db.query(Employee).filter(Employee.phone == phone).first()
     display = emp.name if emp and emp.name else phone
 
-    token = secrets.token_hex(24)
-    _set_token(token, {
-        # kind=mp：小程序会话没有密码的概念，不能套用 web 的密码指纹校验
-        "kind": "mp",
-        "username": phone,
-        "name": display,
-        "role": "employee",
-        "phone": phone,
-        "is_test": True,
-        "expires": (datetime.now() + timedelta(hours=24)).isoformat(),
-    })
+    token = _issue_mp_session(
+        db,
+        phone=phone,
+        name=display,
+        employee_id=emp.id if emp else "",
+        is_test=True,
+    )
     return WxLoginResponse(token=token, phone=phone)
+
+
+@router.post("/logout")
+def mp_logout(authorization: str = Header(""), db: Session = Depends(get_db)):
+    """退出登录：吊销当前会话，并解除这个微信在员工身上的 openid 绑定。
+
+    用 Header 直接取 token、不用 _get_mp_user 拦截：token 已过期时前端也要退出，
+    接口保持幂等。解绑只按「当前会话记录的那个 openid」清，员工后来换了微信
+    重新绑定的话不会被误清。
+    """
+    from app.models.production import MpSession
+
+    token = authorization.replace("Bearer ", "").strip()
+    if token:
+        row = db.query(MpSession).filter(MpSession.token == token).first()
+        if row:
+            openid = row.openid or ""
+            if openid:
+                db.query(Employee).filter(Employee.wx_openid == openid).update(
+                    {Employee.wx_openid: ""}, synchronize_session=False
+                )
+            db.delete(row)
+            db.commit()
+    return {"ok": True}
 
 
 @router.post("/bind-employee")
