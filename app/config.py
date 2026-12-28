@@ -120,6 +120,16 @@ class Settings(BaseSettings):
     drawing_oss_sk: str = ""
     drawing_oss_prefix: str = "drawings"
 
+    # ---- 百度网盘（合同资料同步）----
+    # 官方开放平台 OAuth 目录授权。AppKey/SecretKey 在百度网盘开放平台控制台创建应用后获得；
+    # 回调地址必须与开放平台「授权回调地址」里登记的一致（不能是 localhost，生产填公网域名）。
+    # 两项留空时所有网盘接口返回「未配置」，导入合同/其它业务不受影响。
+    baidu_pan_app_key: str = ""
+    baidu_pan_secret_key: str = ""
+    baidu_pan_redirect_uri: str = "https://zsd-fab.com/api/baidu-pan/oauth/callback"
+    # worker 定时拉取网盘新资料的间隔（分钟），默认 60；手动拉取不受此限制
+    baidu_pan_sync_interval_minutes: int = 60
+
     @property
     def database_url(self) -> str:
         return f"mysql+pymysql://{self.db_user}:{self.db_password}@{self.db_host}:{self.db_port}/{self.db_name}?charset=utf8mb4"

@@ -43,6 +43,7 @@ from app.models.revenue import RevenueRecord
 from app.models.permission import PositionModulePermission
 from app.models.drawing import DrawingFile
 from app.models.ai import AiJob
+from app.models.baidu_pan import BaiduPanAuth, BaiduPanPullBatch, BaiduPanSyncFile
 
 __all__ = [
     "Order", "OrderStep", "OrderMaterial", "QualityResult",
@@ -63,4 +64,5 @@ __all__ = [
     "PositionModulePermission",
     "DrawingFile",
     "AiJob",
+    "BaiduPanAuth", "BaiduPanPullBatch", "BaiduPanSyncFile",
 ]

@@ -305,6 +305,26 @@ def confirm_drawings(
         for p in files_dir.rglob("*") if p.is_file()
     }
 
+    # 百度网盘拉取批次：除自动匹配冲突外，还要处理「合同内已存在同名资料」的覆盖确认
+    is_pan = False
+    meta_file = box / "meta.json"
+    if meta_file.exists():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            is_pan = isinstance(meta, dict) and meta.get("source") == "baidu_pan"
+        except (OSError, ValueError):
+            is_pan = False
+    existing_by_name: dict[str, list[DrawingFile]] = defaultdict(list)
+    if is_pan and not req.replace_existing:
+        old_rows = (
+            db.query(DrawingFile)
+            .filter(scoped(db, DrawingFile))
+            .filter(DrawingFile.contract_id == contract_id)
+            .all()
+        )
+        for r in old_rows:
+            existing_by_name[r.original_name].append(r)
+
     conflicts: list[str] = []
     for b in req.bindings:
         if not b.enabled or not b.order_id:
@@ -318,6 +338,8 @@ def confirm_drawings(
             and b.order_id == auto["suggested_order_id"]
         ):
             conflicts.append(f"{b.rel_name}：{auto['reason']}")
+        if is_pan and existing_by_name.get(Path(b.rel_name).name) and not b.replace_duplicate:
+            conflicts.append(f"{b.rel_name}：合同中已存在同名资料，确认请勾选「覆盖同名旧资料」")
     if conflicts:
         raise HTTPException(409, "以下资料文件名匹配有冲突（命中多个订单型号等），请改绑或确认后重试：" + "；".join(conflicts[:8]))
 
@@ -337,6 +359,23 @@ def confirm_drawings(
         for r in old_rows:
             db.delete(r)
         db.flush()
+
+    # 网盘批次里勾选了「覆盖同名旧资料」的行：只删对应同名旧记录，不动其它资料
+    if is_pan and not req.replace_existing and existing_by_name:
+        replaced_ids: set[int] = set()
+        for b in req.bindings:
+            if not b.enabled or not b.order_id or not b.replace_duplicate:
+                continue
+            for r in existing_by_name.get(Path(b.rel_name).name, []):
+                if r.id in replaced_ids:
+                    continue
+                replaced_ids.add(r.id)
+                if r.local_path:
+                    stale_local.append(r.local_path)
+                db.delete(r)
+                replaced += 1
+        if replaced_ids:
+            db.flush()
 
     created = 0
     skipped = 0
@@ -411,6 +450,14 @@ def confirm_drawings(
                 + (f"，替换移除 {replaced} 个" if replaced else ""),
     )
     db.commit()
+    # 网盘拉取批次：确认成功后把批次及对应文件台账标记为 confirmed，避免重复拉取
+    if is_pan:
+        try:
+            from app import baidu_pan_sync
+
+            baidu_pan_sync.mark_batch_status(req.upload_id, "confirmed")
+        except Exception:  # noqa: BLE001
+            log.exception("标记百度网盘批次已确认失败 upload_id=%s", req.upload_id)
     # 旧本地文件等提交成功再删：万一上面任一步炸了，数据库回滚了、文件还在，不会两边都空
     for rel in stale_local:
         try:
@@ -513,6 +560,13 @@ def _prewarm_drawings(paths: list[str], hide_texts: tuple[str, ...] = ()) -> Non
 @router.delete("/contracts/{contract_id}/uploads/{upload_id}")
 def discard_upload(contract_id: str, upload_id: str):
     """预览弹窗取消时清临时文件。"""
+    # 网盘拉取批次被人工取消：标记 ignored，之后定时任务不再重复提示这批文件
+    try:
+        from app import baidu_pan_sync
+
+        baidu_pan_sync.mark_batch_status(upload_id, "ignored", "人工取消预览")
+    except Exception:  # noqa: BLE001
+        pass
     drawing_storage.discard_inbox(upload_id)
     return {"ok": True}
 

@@ -4,7 +4,7 @@ import re
 import time
 from datetime import date, datetime, timedelta
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
@@ -236,7 +236,11 @@ async def parse_contract(
 
 
 @router.post("/import", response_model=ContractDetail)
-def import_contract(payload: ContractImport, db: Session = Depends(get_db)):
+def import_contract(
+    payload: ContractImport,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     purchase_no = payload.purchase_no.strip()
     if not purchase_no:
         raise HTTPException(400, "采购单号不能为空，无法生成合同id")
@@ -323,6 +327,13 @@ def import_contract(payload: ContractImport, db: Session = Depends(get_db)):
     )
     db.commit()
     db.refresh(contract)
+    # 导入成功后自动在百度网盘授权根目录建 <合同号> 文件夹（后台做，未配置/未授权时静默跳过）
+    try:
+        from app import baidu_pan_sync
+
+        background_tasks.add_task(baidu_pan_sync.ensure_contract_folder_bg, contract_id)
+    except Exception:  # noqa: BLE001 - 建目录只是顺手同步，绝不能影响合同导入
+        log.exception("登记百度网盘建目录任务失败 contract=%s", contract_id)
     return _to_detail(db, contract)
 
 

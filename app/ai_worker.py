@@ -233,6 +233,15 @@ def main() -> None:
                         log.info("谷时自动入队 program 任务 %d 条", scheduled)
                 except Exception as exc:  # noqa: BLE001 - 自动入队失败不影响手动任务
                     log.exception("自动入队检查失败: %s", exc)
+                # 百度网盘定时拉取（间隔在 .env 的 BAIDU_PAN_SYNC_INTERVAL_MINUTES，默认 60 分钟）
+                try:
+                    db.info["is_test"] = False
+                    from app import baidu_pan_sync
+
+                    if baidu_pan_sync.run_if_due(db):
+                        log.info("百度网盘定时拉取已执行")
+                except Exception as exc:  # noqa: BLE001 - 网盘异常不能影响 AI 任务
+                    log.exception("百度网盘定时拉取检查失败: %s", exc)
             did = run_once(db)
         except Exception as exc:  # noqa: BLE001 - 不让数据库抖动打挂常驻进程
             log.exception("worker 循环出错: %s", exc)

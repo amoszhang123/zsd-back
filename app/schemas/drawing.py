@@ -13,6 +13,8 @@ class DrawingBinding(BaseModel):
     enabled: bool = True
     # 序号/型号冲突时人工确认后仍按指定工单挂
     override_conflict: bool = False
+    # 百度网盘拉取批次专用：合同里已有同名资料时，人工确认后覆盖旧资料
+    replace_duplicate: bool = False
 
 
 class DrawingConfirmIn(BaseModel):

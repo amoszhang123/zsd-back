@@ -13,12 +13,13 @@ from app.routers import (
     health, dashboard, orders, contracts, quotes, shipments, production,
     employees, auth, mp, quality, costs, materials, machines, bank, permissions,
     mp_materials, cash, revenue, overview, attendance, audit, drawings, ai,
-    quick_entry, finance, quote_material,
+    quick_entry, finance, quote_material, baidu_pan,
 )
 from app.routers.auth import (
     PLAINTEXT_USERS,
     USING_DEFAULT_USERS,
     get_current_user,
+    require_admin,
     require_super_admin,
 )
 
@@ -162,6 +163,10 @@ app.include_router(attendance.router, dependencies=AUTH)
 app.include_router(audit.router, dependencies=[Depends(require_super_admin)])
 # 合同资料（图纸压缩包 → 挂工单 → 带二维码 PDF）
 app.include_router(drawings.router, dependencies=AUTH)
+# 百度网盘同步：OAuth 回调是浏览器跳转（无 Authorization 头，靠 state 签名校验），
+# 其余管理接口与后台一致要求登录 + 管理员/超管。
+app.include_router(baidu_pan.public_router)
+app.include_router(baidu_pan.router, dependencies=AUTH + [Depends(require_admin)])
 # AI 功能（报价估单队列；worker 是独立进程，见 app/ai_worker.py）
 app.include_router(ai.router, dependencies=AUTH)
 # 小程序经营管理：拍照识别记账（用 mp token，管理员门禁在路由内部 _require_admin；
