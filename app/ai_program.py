@@ -67,6 +67,29 @@ _CNC_FIX_HINT = (
 )
 
 
+def apply_ai_machining_minutes(order: Order, total_minutes: float) -> tuple[bool, list[dict]]:
+    """AI 程序完成后写回加工时长并重算预估工时。
+
+    重出程序（工单可能已过程序阶段）同样要自动重算工时，所以不再限定 PROGRAM_STEP。
+    """
+    if total_minutes is None or total_minutes <= 0:
+        return False, []
+    before_minutes = order.machining_minutes
+    before_hours = order.estimated_hours
+    order.machining_minutes = total_minutes
+    order.estimated_hours = hours_from_machining_minutes(total_minutes)
+    order.machining_source = "ai"
+    changes = audit.changes_of(
+        {"machining_minutes": before_minutes, "estimated_hours": before_hours},
+        {
+            "machining_minutes": order.machining_minutes,
+            "estimated_hours": order.estimated_hours,
+        },
+        {"machining_minutes": "加工时长", "estimated_hours": "预估工时"},
+    )
+    return True, changes
+
+
 def _summarize_cnc_output(output: str, limit: int = 1600) -> str:
     """从 cnc.py run 的长输出里提炼错误摘要，放最前面让模型一眼看到失败原因。"""
     lines: list[str] = []
@@ -1713,22 +1736,8 @@ class ProgramAgent:
         if (outputs_dir / "img_views.png").exists():
             outputs.append(entry("views", outputs_dir / "img_views.png"))
 
-        # 写回工单加工时长（仅程序阶段；AI 产出标识，人工可改）
-        written = False
-        changes: list[dict] = []
-        if order.current_step == PROGRAM_STEP and total_minutes > 0:
-            before_minutes = order.machining_minutes
-            before_hours = order.estimated_hours
-            order.machining_minutes = total_minutes
-            order.estimated_hours = hours_from_machining_minutes(total_minutes)
-            order.machining_source = "ai"
-            written = True
-            changes = audit.changes_of(
-                {"machining_minutes": before_minutes, "estimated_hours": before_hours},
-                {"machining_minutes": order.machining_minutes,
-                 "estimated_hours": order.estimated_hours},
-                {"machining_minutes": "加工时长", "estimated_hours": "预估工时"},
-            )
+        # 写回工单加工时长并自动重算预估工时（重出程序同样生效，不限程序阶段）
+        written, changes = apply_ai_machining_minutes(order, total_minutes)
 
         result = {
             "order_id": self.order_id,
@@ -1749,7 +1758,12 @@ class ProgramAgent:
         }
         summary_text = (
             f"AI 出程序完成：{len(outputs)} 个产物（NC/加工单/孔位图）"
-            + (f"，写入加工时长 {total_minutes:g} 分钟" if written else "，未写加工时长（非程序阶段）")
+            + (
+                f"，自动重算工时：加工时长 {total_minutes:g} 分钟、"
+                f"预估工时 {order.estimated_hours:g} 小时"
+                if written
+                else "，未生成有效加工时长，未更新工时"
+            )
             + f"（{self.rounds} 轮工具调用）"
         )
         audit.record(
