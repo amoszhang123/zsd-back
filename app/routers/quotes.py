@@ -199,6 +199,8 @@ def quote_history(quote_id: str, db: Session = Depends(get_db)):
                 list(triples)
             ),
             Order.current_step >= CONFIRMED_STEP,
+            # 历史报价只统计有单价的：单价 0 / 空（未填价、免费样品）不能拿来当历史参考
+            ContractItem.unit_price > 0,
         )
         .all()
     )
