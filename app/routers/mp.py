@@ -886,7 +886,7 @@ def get_my_disposition_losses(user=Depends(_get_mp_user), db: Session = Depends(
 
 
 class MpWorkOrderOut(BaseModel):
-    """列表项：工单号 + 开工时间 + 完工时间。"""
+    """列表项：工单号 + 开工时间 + 完工时间 + 单内工时。"""
 
     id: int
     # 工单号：14 位开单时间戳。界面只显示它，id 仅用于详情页路由参数
@@ -896,6 +896,8 @@ class MpWorkOrderOut(BaseModel):
     created_at: datetime
     completed_at: datetime | None = None
     item_count: int = 0
+    # 单内工时（小时）= 完工时间 − 开工时间；未完工为 0，前端显示「进行中」
+    hours: float = 0.0
     # 这张单是否含当前登录人。管理员看全厂时据此区分「我的」与「只读查看的」，
     # 前端只在含本人时给出可操作暗示，别的单点进去仍只读
     is_mine: bool = False
@@ -914,6 +916,9 @@ class MpWorkOrderListOut(BaseModel):
     can_view_all: bool = False
     # 本次返回的是哪个视图，前端据此高亮切换按钮
     scope: str = "mine"
+    # 本次筛选的月份（YYYY-MM）及该月列表内工单的总工时（小时）
+    month: str = ""
+    total_hours: float = 0.0
 
 
 class MpParticipantOut(BaseModel):
@@ -1316,6 +1321,17 @@ def _resolve_scanned_order(db: Session, candidates: list[str]) -> Order:
     raise HTTPException(404, f"二维码里的编号「{candidates[0]}」找不到对应订单")
 
 
+def _work_order_hours_float(w: WorkOrder) -> float:
+    """单内工时（小时）= 完工时间 − 开工时间；未完工不计时返回 0。"""
+    if not w.completed_at or not w.created_at:
+        return 0.0
+    try:
+        secs = (w.completed_at - w.created_at).total_seconds()
+    except Exception:
+        return 0.0
+    return max(0.0, round(secs / 3600.0, 2))
+
+
 def _work_order_rows(
     work_orders: list[WorkOrder], mine_ids: set[int] | None = None
 ) -> list[MpWorkOrderOut]:
@@ -1328,6 +1344,7 @@ def _work_order_rows(
             created_at=w.created_at,
             completed_at=w.completed_at,
             item_count=len(w.items),
+            hours=_work_order_hours_float(w),
             is_mine=w.id in (mine_ids or set()),
         )
         for w in work_orders
@@ -1337,14 +1354,19 @@ def _work_order_rows(
 @router.get("/work-orders", response_model=MpWorkOrderListOut)
 def list_my_work_orders(
     scope: str | None = None,
+    month: str | None = None,
     user=Depends(_get_mp_user),
     db: Session = Depends(get_db),
 ):
-    """开工单列表，按开工时间倒序。
+    """开工单列表（按月份筛选，默认当月），按开工时间倒序。
 
     scope=mine（默认）→ 只返回含本人的单；scope=all → 全厂。
     只有管理员能切到 all，操作工/编程/质检传什么都按 mine 处理，不会因为
     手改参数就看到别人的单。每行带 is_mine，前端据此区分可操作与只读。
+
+    month=YYYY-MM 按工单开工日期（work_date）所在月份筛选；默认当月。
+    每行带 hours（完工时间−开工时间，未完工 0），返回 total_hours 为当月列表
+    内已完工工单的总工时。
 
     can_start 一律按「本人名下有无未完工单」算 —— 管理员现在也能开工，
     不能再像改造前那样恒为 False（那会让他的开工按钮永远是灰的）。
@@ -1352,8 +1374,19 @@ def list_my_work_orders(
     测试账号（演示身份）默认给全厂，与改造前一致；但它也能切回「我的」。
     """
     emp = _current_employee(user, db)
+    month = (month or "").strip() or date.today().strftime("%Y-%m")
+    if not re.match(r"^\d{4}-(0[1-9]|1[0-2])$", month):
+        raise HTTPException(400, "月份格式应为 YYYY-MM")
+    y, m = int(month[:4]), int(month[5:7])
+    month_start = date(y, m, 1)
+    month_end = date(y + (1 if m == 12 else 0), 1 if m == 12 else m + 1, 1)
+
     # items 要用来算 item_count，不 joinedload 就会逐张单懒加载一次
-    query = db.query(WorkOrder).options(joinedload(WorkOrder.items))
+    query = (
+        db.query(WorkOrder)
+        .options(joinedload(WorkOrder.items))
+        .filter(WorkOrder.work_date >= month_start, WorkOrder.work_date < month_end)
+    )
 
     is_demo = emp.is_test
     can_view_all = is_demo or emp.position in ADMIN_POSITIONS
@@ -1385,13 +1418,17 @@ def list_my_work_orders(
     # 是否还能开工，必须和建单（create_my_work_order）用同一个查询，
     # 否则会出现「列表里只剩完工单、开工按钮却还是灰的」这种自相矛盾
     open_wo = _open_work_order(db, emp.id)
+    rows = _work_order_rows(work_orders, mine_ids)
+    total_hours = round(sum(r.hours for r in rows), 2)
     return MpWorkOrderListOut(
-        work_orders=_work_order_rows(work_orders, mine_ids),
+        work_orders=rows,
         can_start=open_wo is None,
         open_work_order_id=open_wo.id if open_wo else None,
         open_work_order_code=(open_wo.code if open_wo else ""),
         can_view_all=can_view_all,
         scope=scope,
+        month=month,
+        total_hours=total_hours,
     )
 
 
