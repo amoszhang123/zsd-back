@@ -36,7 +36,10 @@ from app.models.order import (
     resolve_order_status,
 )
 from app.models.production import (
+    Employee,
     OrderContribution,
+    WorkOrder,
+    WorkOrderEmployee,
     WorkOrderItem,
     in_production_order_ids,
 )
@@ -59,6 +62,7 @@ from app.schemas.order import (
     OrderLabelRequest,
     OrderResponse,
     OrderUpdate,
+    OrderWorkOrderOut,
     QuickProductionRequest,
     QuickProductionResponse,
     UndoConfirmResponse,
@@ -304,6 +308,60 @@ def list_orders(
             )
         )
     return result
+
+
+@router.get("/{order_id}/work-orders", response_model=list[OrderWorkOrderOut])
+def order_work_orders(order_id: str, db: Session = Depends(get_db)):
+    """该订单归属的开工单（工单详情页「当前流程=投产」时展示）。
+
+    下单人 = 开工单负责人（WorkOrderEmployee 关联的员工姓名）；完成度 = 本开工单
+    明细的完工数 / 订单数量。
+    """
+    order = db.query(Order).filter(Order.id == order_id).first()
+    if not order:
+        raise HTTPException(404, "工单不存在")
+    items = (
+        db.query(WorkOrderItem)
+        .filter(WorkOrderItem.order_id == order_id)
+        .all()
+    )
+    if not items:
+        return []
+    wo_ids = [it.work_order_id for it in items]
+    wos = {w.id: w for w in db.query(WorkOrder).filter(WorkOrder.id.in_(wo_ids)).all()}
+    names: dict[int, list[str]] = {}
+    for wo_id, emp_name in (
+        db.query(WorkOrderEmployee.work_order_id, Employee.name)
+        .join(Employee, Employee.id == WorkOrderEmployee.employee_id)
+        .filter(WorkOrderEmployee.work_order_id.in_(wo_ids))
+        .order_by(WorkOrderEmployee.id)
+        .all()
+    ):
+        names.setdefault(wo_id, []).append(emp_name or "")
+    qty = int(order.quantity or 0)
+    rows: list[OrderWorkOrderOut] = []
+    for it in items:
+        wo = wos.get(it.work_order_id)
+        if not wo:
+            continue
+        done = int(it.completed_qty or 0)
+        pct = round(min(100.0, (done / qty * 100.0) if qty > 0 else 0.0), 1)
+        rows.append(
+            OrderWorkOrderOut(
+                id=wo.id,
+                code=wo.code or "",
+                status=wo.status or "",
+                work_date=wo.work_date,
+                employees=names.get(wo.id, []),
+                created_at=wo.created_at,
+                completed_at=wo.completed_at,
+                completed_qty=done,
+                quantity=qty,
+                progress_percent=pct,
+            )
+        )
+    rows.sort(key=lambda r: (r.created_at, r.id), reverse=True)
+    return rows
 
 
 @router.get("/{order_id}", response_model=OrderResponse)

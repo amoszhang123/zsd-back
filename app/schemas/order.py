@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -26,6 +26,21 @@ class QualityResultSchema(BaseModel):
     rate: float = 0
     qc_status: str = "pass"
     remark: str = ""
+
+
+class OrderWorkOrderOut(BaseModel):
+    """工单详情「当前流程详情」用：该订单归属的开工单信息。"""
+
+    id: int
+    code: str = ""
+    status: str = "开工"
+    work_date: date
+    employees: list[str] = []
+    created_at: datetime
+    completed_at: datetime | None = None
+    completed_qty: int = 0
+    quantity: int = 0
+    progress_percent: float = 0
 
 
 class OrderResponse(BaseModel):

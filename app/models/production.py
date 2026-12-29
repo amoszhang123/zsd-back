@@ -3,7 +3,7 @@ from datetime import date, datetime
 from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
-from app.database import Base, TenantScoped
+from app.database import Base, TenantScoped, scoped
 
 
 # 员工属性（用工形式）：直属 / 外包。新建时默认直属，
@@ -247,21 +247,34 @@ WORK_ORDER_STATUS_DONE = "完工"
 
 
 def in_production_order_ids(db: Session, order_ids: list[str] | None = None) -> set[str]:
-    """处于「生产中」的工单 id 集合：被某张**未完工**的开工单包含。
+    """处于「生产中」的工单 id 集合。
 
-    只认未完工的开工单，是因为返工/维修会把工单退回生产阶段(step 3)，
-    而它早先那张开工单已经完工、开工明细还留着 —— 这种工单是在等重新开工，
-    应显示「待生产」而不是「生产中」。
+    满足任一条件即算生产中：
+      1. 被某张**未完工**的开工单包含；
+      2. 已有完成进度（任一开工单明细 completed_qty > 0）—— 即使那张开工单已完工，
+         只要订单还在投产阶段且做过一部分（或做到全量但还未流到质检），也算生产中，
+         不能因为开工单结单就退回「待生产」。
 
-    order_ids 传 None 表示不限范围（整库）；传空列表直接返回空集，避免 IN () 。
+    返工/维修退回投产阶段但历史没有任何完成数的单，仍显示「待生产」。
+    order_ids 传 None 表示不限范围（整库）；传空列表直接返回空集，避免 IN ()。
     """
-    query = (
+    if order_ids is not None and not order_ids:
+        return set()
+    open_query = (
         db.query(WorkOrderItem.order_id)
         .join(WorkOrder, WorkOrder.id == WorkOrderItem.work_order_id)
-        .filter(WorkOrder.status != WORK_ORDER_STATUS_DONE)
+        .filter(
+            WorkOrder.status != WORK_ORDER_STATUS_DONE,
+            scoped(db, WorkOrderItem),
+            scoped(db, WorkOrder),
+        )
+    )
+    progress_query = db.query(WorkOrderItem.order_id).filter(
+        WorkOrderItem.completed_qty.isnot(None),
+        WorkOrderItem.completed_qty > 0,
+        scoped(db, WorkOrderItem),
     )
     if order_ids is not None:
-        if not order_ids:
-            return set()
-        query = query.filter(WorkOrderItem.order_id.in_(order_ids))
-    return {row[0] for row in query.all()}
+        open_query = open_query.filter(WorkOrderItem.order_id.in_(order_ids))
+        progress_query = progress_query.filter(WorkOrderItem.order_id.in_(order_ids))
+    return {row[0] for row in open_query.all()} | {row[0] for row in progress_query.all()}
