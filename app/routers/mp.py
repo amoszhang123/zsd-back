@@ -645,6 +645,17 @@ def get_employee_info(user=Depends(_get_mp_user), db: Session = Depends(get_db))
         # 前端据此把这一小块整个隐掉 —— 显示「在职 0 天」比不显示更容易让人误会
         "hire_date": emp.hire_date.isoformat() if emp.hire_date else None,
         "tenure_days": ((date.today() - emp.hire_date).days + 1) if emp.hire_date else None,
+        # 本人名下未完工开工单数：工作台「我的工单」卡片据此显示红色数量角标
+        "open_work_orders": int(
+            db.query(func.count(WorkOrder.id))
+            .join(WorkOrderEmployee, WorkOrderEmployee.work_order_id == WorkOrder.id)
+            .filter(
+                WorkOrderEmployee.employee_id == emp.id,
+                WorkOrder.status != WORK_ORDER_STATUS_DONE,
+            )
+            .scalar()
+            or 0
+        ),
     }
 
 
