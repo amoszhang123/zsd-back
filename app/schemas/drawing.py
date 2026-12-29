@@ -32,9 +32,13 @@ class DrawingConfirmOut(BaseModel):
 
 
 class DrawingBatchPdfIn(BaseModel):
-    """批量打印图纸：一次把多张工单的图纸合成一个 PDF。"""
+    """批量打印图纸：一次把多张工单的图纸合成一个 PDF。
 
-    order_ids: list[str] = Field(min_length=1, max_length=100)
+    现场一次勾选上百张（131 张）很常见，原 100 上限会直接 422 挡住；
+    提到 500 足够覆盖整页全选，再大请分批选择。
+    """
+
+    order_ids: list[str] = Field(min_length=1, max_length=500)
     label_scale: float = Field(default=0.7, ge=0.35, le=1.4)
 
 
