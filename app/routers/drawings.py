@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import shutil
@@ -749,8 +750,8 @@ def _company_names_for_order(db: Session, order: Order) -> tuple[str, ...]:
     return tuple(dict.fromkeys(x for x in names if x))
 
 
-def _build_order_pdf(db: Session, order: Order, label_scale: float):
-    """一张工单 → 带标签的 PDF 字节 + 警告。单张下载与批量打印共用。"""
+def _order_drawings_pdf_inputs(db: Session, order: Order):
+    """组装生成带标签 PDF 所需的图纸清单 / 序号 / 遮盖公司名。"""
     drawings = (
         db.query(DrawingFile)
         .filter(DrawingFile.order_id == order.id)
@@ -765,10 +766,100 @@ def _build_order_pdf(db: Session, order: Order, label_scale: float):
          "source": "本地" if d.local_path else "云端"}
         for d in drawings
     ]
-    return build_order_pdf(
+    return data, seq, _company_names_for_order(db, order)
+
+
+# 成品 PDF 缓存（整张工单的带标签图纸）。同一工单 + 同一标签尺寸复用上次生成的
+# 字节结果；只有关联文件/订单信息变化（指纹变化）或前端点「重新出图」才重新生成。
+# 放在 uploads/drawings/_cache/order_pdf 下，容器重建不丢、多个 worker 共享。
+_ORDER_PDF_CACHE_VERSION = 1
+
+
+def _order_pdf_fingerprint(order, seq, data, hide_texts, label_scale) -> str:
+    parts = [
+        f"v{_ORDER_PDF_CACHE_VERSION}",
+        f"scale={float(label_scale):.4f}",
+        "order=" + "|".join(str(x if x is not None else "") for x in (
+            order.id, order.order_no, order.project_no, order.model,
+            order.material_no, order.product, int(order.quantity or 0),
+        )),
+        f"seq={seq}",
+        "hide=" + ";".join(hide_texts or ()),
+    ]
+    for d in data:
+        sig = "|".join(str(x if x is not None else "") for x in (
+            d.get("id"), d.get("kind"), d.get("seq"), d.get("original_name"),
+            d.get("local_path"), d.get("oss_key"), d.get("size"),
+        ))
+        lp = d.get("local_path") or ""
+        if lp:
+            try:
+                p = drawing_storage.resolve_rel(lp)
+                if p.exists():
+                    st = p.stat()
+                    # 本地文件被替换（同名同路径但内容/时间变了）也要让缓存失效
+                    sig += f"|{st.st_size}|{st.st_mtime_ns}"
+            except Exception:  # noqa: BLE001
+                pass
+        parts.append(sig)
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:32]
+
+
+def _order_pdf_cache_paths(order_id: str, label_scale: float, fp: str):
+    folder = drawing_storage.ensure_root() / "_cache" / "order_pdf"
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = f"{drawing_storage.safe_name(order_id)}__{float(label_scale):.3f}__{fp}"
+    return folder / f"{stem}.pdf", folder / f"{stem}.json", stem
+
+
+def _build_order_pdf(db: Session, order: Order, label_scale: float, *, refresh: bool = False):
+    """一张工单 → 带标签的 PDF 字节 + 警告。单张下载与批量打印共用。
+
+    默认走磁盘缓存：指纹（订单字段 + 图纸文件清单 + 本地文件大小/mtime + 标签尺寸）
+    命中就直接读缓存；refresh=True（手动「重新出图」）跳过读取强制重生成并覆盖。
+    """
+    data, seq, hide_texts = _order_drawings_pdf_inputs(db, order)
+    fp = _order_pdf_fingerprint(order, seq, data, hide_texts, label_scale)
+    cache_pdf, cache_meta, stem = _order_pdf_cache_paths(order.id, label_scale, fp)
+
+    if not refresh and cache_pdf.exists():
+        try:
+            pdf_bytes = cache_pdf.read_bytes()
+            if pdf_bytes:
+                warnings: list[str] = []
+                if cache_meta.exists():
+                    try:
+                        meta = json.loads(cache_meta.read_text(encoding="utf-8"))
+                        warnings = list(meta.get("warnings") or [])
+                    except (OSError, ValueError):
+                        warnings = []
+                return pdf_bytes, warnings
+        except OSError:
+            pass  # 缓存读失败就当未命中，继续重新生成
+
+    pdf_bytes, warnings = build_order_pdf(
         order, seq, data, _resolve_drawing, label_scale=label_scale,
-        hide_texts=_company_names_for_order(db, order),
+        hide_texts=hide_texts,
     )
+    try:
+        # 先写临时文件再原子替换，避免两个请求同时读半截 PDF
+        tmp = cache_pdf.with_suffix(".pdf.tmp")
+        tmp.write_bytes(pdf_bytes)
+        tmp.replace(cache_pdf)
+        mt = cache_meta.with_suffix(".json.tmp")
+        mt.write_text(json.dumps({"warnings": warnings}, ensure_ascii=False), encoding="utf-8")
+        mt.replace(cache_meta)
+        # 清理同一工单同一尺寸下的旧指纹缓存（文件变更/重新出图后的历史版本）
+        for old in cache_pdf.parent.glob(f"{drawing_storage.safe_name(order.id)}__{float(label_scale):.3f}__*"):
+            if old.stem.startswith(stem):
+                continue
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError:
+        log.warning("写入图纸 PDF 缓存失败 order=%s", order.id)
+    return pdf_bytes, warnings
 
 
 @router.post("/orders/pdf-batch")
@@ -838,18 +929,20 @@ def orders_drawings_pdf_batch(
 def order_drawings_pdf(
     order_id: str,
     label_scale: float = Query(0.7, ge=0.35, le=1.4),
+    refresh: bool = Query(False),
     db: Session = Depends(get_db),
 ):
     """下载/打印图纸 PDF：原始 PDF 每页原样保留，在空白处叠一张订单码标签。
 
     label_scale 是标签尺寸系数（1.0 = 热敏标签原尺寸 80mm 宽）。
     前端图纸弹窗里可以调，调完重新请求就是新尺寸，不用改代码。
+    refresh=true 表示手动「重新出图」：忽略缓存强制重新生成。
     """
     order = db.query(Order).filter(Order.id == order_id).first()
     if not order:
         raise HTTPException(404, "工单不存在")
     try:
-        pdf, warnings = _build_order_pdf(db, order, label_scale)
+        pdf, warnings = _build_order_pdf(db, order, label_scale, refresh=refresh)
     except ImportError as exc:
         raise HTTPException(500, f"缺少 PDF 依赖（reportlab / pypdf）：{exc}") from exc
     except Exception as exc:
