@@ -185,6 +185,36 @@ def create_machine(req: MachineCreate, db: Session = Depends(get_db)):
     raise HTTPException(409, "机台编号冲突，请重试")
 
 
+@router.post("/{machine_id}/copy", response_model=MachineOut)
+def copy_machine(machine_id: str, db: Session = Depends(get_db)):
+    """复制同配置的新机台：沿用名称/型号，编号按当前最大号往后生成，默认启用。"""
+    src = _get_machine(db, machine_id)
+    name = src.name
+    model = src.model
+    for attempt in range(3):
+        machine = Machine(
+            id=_next_machine_code(db), name=name, model=model, active=True
+        )
+        db.add(machine)
+        audit.record(
+            db, action="create", module="machines",
+            target_id=machine.id, target_label=f"机台 {machine.name}（{machine.id}）",
+            summary=f"复制机台 {src.id} 新建：{machine.name}"
+                    + (f"（{machine.model}）" if machine.model else ""),
+            snapshot=audit.snapshot_of(machine, _MACHINE_LABELS),
+        )
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            if attempt == 2:
+                raise HTTPException(409, "机台编号冲突，请重试")
+            continue
+        db.refresh(machine)
+        return _to_out(machine, {})
+    raise HTTPException(409, "机台编号冲突，请重试")
+
+
 @router.patch("/{machine_id}", response_model=MachineOut)
 def update_machine(machine_id: str, req: MachineUpdate, db: Session = Depends(get_db)):
     machine = _get_machine(db, machine_id)

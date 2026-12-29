@@ -991,6 +991,32 @@ class MpMachineScanOut(BaseModel):
     work_order: MpWorkOrderDetailOut | None = None
 
 
+class MpMachineOptionOut(BaseModel):
+    """小程序选机台用：number 取编码里的数字位（MC0001 → 1）。"""
+
+    id: str
+    name: str = ""
+    model: str = ""
+    number: int = 0
+
+
+@router.get("/machines", response_model=list[MpMachineOptionOut])
+def list_mp_machines(user=Depends(_get_mp_user), db: Session = Depends(get_db)):
+    """在用工台列表（按编号排序），供工单添加图纸后弹窗选机台编号。"""
+    machines = (
+        db.query(Machine).filter(Machine.active.is_(True)).order_by(Machine.id).all()
+    )
+    return [
+        MpMachineOptionOut(
+            id=m.id,
+            name=m.name,
+            model=m.model,
+            number=int(re.sub(r"\D", "", m.id) or 0),
+        )
+        for m in machines
+    ]
+
+
 class MpMachineBindRequest(BaseModel):
     machine_id: str = Field(min_length=1, max_length=20)
     # 二选一：点选单里已有订单时直接给 order_id；现场扫订单码时传扫码原文 content，
