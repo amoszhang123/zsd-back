@@ -35,8 +35,11 @@ ALL_CONFIGURABLE_MODULES = [
     "orders", "contracts", "quotes", "shipping",
     "program", "production", "quality1", "surface", "quality2",
     "costs", "cashflow", "revenue", "inventory", "bank",
-    "materials", "machines", "employees", "attendance", "permissions",
+    "materials", "machines", "employees", "attendance", "salary", "permissions",
 ]
+
+# 仅管理员/超管可用的模块：不随工种授权，也不允许被配给其它工种。
+ADMIN_ONLY_MODULE_KEYS = {"salary", "permissions"}
 
 # 工种从没被配置过时的预置可见范围，与改造前车间实际在用的页面保持一致。
 # 表里没列到的新工种默认什么都看不到，由管理员在权限管理页逐个放开。
@@ -99,7 +102,13 @@ def _load(
     if not rows:
         return False, list(DEFAULT_VISIBLE.get(position, []))
 
-    modules = [r.module_key for r in rows if r.visible and r.module_key != SELF_MODULE_KEY]
+    modules = [
+        r.module_key
+        for r in rows
+        if r.visible
+        and r.module_key != SELF_MODULE_KEY
+        and r.module_key not in ADMIN_ONLY_MODULE_KEYS
+    ]
     return False, modules
 
 
@@ -145,6 +154,8 @@ def update_position_modules(
 
     visible = {m.key: m.visible for m in data.modules}
     visible.pop(SELF_MODULE_KEY, None)
+    for key in ADMIN_ONLY_MODULE_KEYS:
+        visible.pop(key, None)
 
     # 改权限是高危操作：谁能看到哪些模块直接决定哪些数据被谁看见，
     # 记下改前后的可见清单，出问题能对上时间点。
