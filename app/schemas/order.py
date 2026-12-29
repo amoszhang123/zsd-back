@@ -112,6 +112,10 @@ class OrderUpdate(BaseModel):
     quantity: int | None = Field(default=None, ge=0)
     # 同上，预估工时不从这里改
     priority: str | None = None
+    # 接单类型：接单后仍可在编辑工单里修改；非自主类型必须同时有外协方与外协单价
+    order_type: Literal["自主", "全外协", "半外协"] | None = None
+    outsource_vendor: str | None = Field(default=None, max_length=200)
+    outsource_unit_price: float | None = Field(default=None, ge=0)
 
 
 class MachiningUpdate(BaseModel):

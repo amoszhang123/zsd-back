@@ -391,6 +391,9 @@ _ORDER_LABELS = {
     "machining_minutes": "加工时长",
     "machining_source": "加工时长来源",
     "estimated_hours": "预估工时",
+    "order_type": "接单类型",
+    "outsource_vendor": "外协方",
+    "outsource_unit_price": "外协单价（元/件）",
 }
 
 
@@ -412,6 +415,86 @@ def _audit_order(db, action: str, order, changes=None, summary: str = "") -> Non
         summary=summary or audit.describe(changes),
         changes=changes,
     )
+
+
+def _outsource_fee_prefix(order_id: str) -> str:
+    """自动生成的外协支出备注前缀；撤销/修改接单时靠它精确匹配，不误删手工录入的支出。"""
+    return f"工单 {order_id} 外协费"
+
+
+def _delete_auto_outsource_fee(
+    db: Session, order_id: str, reason: str
+) -> tuple[int, float]:
+    entries = (
+        db.query(CashEntry)
+        .filter(
+            CashEntry.category == "外协",
+            CashEntry.direction == DIRECTION_OUT,
+            CashEntry.remark.like(f"{_outsource_fee_prefix(order_id)}%"),
+        )
+        .all()
+    )
+    ids = [e.id for e in entries]
+    total = round(sum(float(e.amount or 0) for e in entries), 2)
+    if not ids:
+        return 0, 0.0
+    db.query(CashVoucher).filter(CashVoucher.entry_id.in_(ids)).delete(
+        synchronize_session=False
+    )
+    for e in entries:
+        audit.record(
+            db, action="delete", module="cash",
+            target_id=str(e.id),
+            target_label=f"支出 外协 ¥{float(e.amount or 0):g}",
+            summary=f"{reason}，删除自动生成的外协支出 ¥{float(e.amount or 0):g}",
+            snapshot=[
+                {"label": "收/付", "value": "支出"},
+                {"label": "类别", "value": e.category or ""},
+                {"label": "金额", "value": f"{float(e.amount or 0):g}"},
+                {"label": "往来单位", "value": e.counterparty or ""},
+                {"label": "备注", "value": e.remark or ""},
+            ],
+        )
+        db.delete(e)
+    return len(ids), total
+
+
+def _create_auto_outsource_fee(
+    db: Session, order: Order, vendor: str, unit_price: float,
+    entry_date: date, reason: str,
+) -> CashEntry | None:
+    """按「外协单价 × 工单数量」生成一笔「外协」支出（与批量接单口径一致）。"""
+    amount = round(float(unit_price) * int(order.quantity or 0), 2)
+    if amount <= 0:
+        return None
+    entry = CashEntry(
+        direction=DIRECTION_OUT,
+        category="外协",
+        amount=amount,
+        counterparty=vendor,
+        remark=(
+            f"{_outsource_fee_prefix(order.id)}：{order.product or ''} {order.model or ''} "
+            f"¥{float(unit_price):g}/件 × {order.quantity}"
+        )[:500],
+        entry_date=entry_date,
+    )
+    db.add(entry)
+    db.flush()
+    audit.record(
+        db, action="create", module="cash",
+        target_id=str(entry.id),
+        target_label=f"支出 外协 ¥{amount:g}",
+        summary=f"{reason}自动生成外协支出：{vendor} ¥{amount:g}（{order.id}）",
+        snapshot=[
+            {"label": "收/付", "value": "支出"},
+            {"label": "类别", "value": "外协"},
+            {"label": "金额", "value": f"{amount:g}"},
+            {"label": "往来单位", "value": vendor},
+            {"label": "日期", "value": str(entry_date)},
+            {"label": "备注", "value": entry.remark},
+        ],
+    )
+    return entry
 
 
 @router.post("", response_model=OrderResponse)
@@ -536,6 +619,10 @@ def batch_confirm(req: BatchConfirmRequest, db: Session = Depends(get_db)):
         if outsource:
             order.outsource_vendor = outsource_vendor
             order.outsource_unit_price = round(float(outsource_price), 4)
+        else:
+            # 待确认时可能在编辑工单里预填过外协信息，接单为自主时一并清掉，避免残留
+            order.outsource_vendor = ""
+            order.outsource_unit_price = None
         steps[target].status = "processing"
         confirmed.append(order_id)
 
@@ -686,19 +773,85 @@ def quick_production(req: QuickProductionRequest, db: Session = Depends(get_db))
 
 @router.put("/{order_id}", response_model=OrderResponse)
 def update_order(order_id: str, data: OrderUpdate, db: Session = Depends(get_db)):
+    """编辑工单：基础信息 + 接单类型（接单后也可再改）。
+
+    接单类型与批量接单同一套口径：
+      * 自主：清空外协方/外协单价；
+      * 半外协/全外协：必须填外协方与大于 0 的外协单价（元/件）；
+      * 已接单（current_step > 0）的工单改成非自主、或改外协方/单价/数量时，
+        先删除旧的自动外协支出，再按「外协单价 × 数量」在费用收支重新生成一笔
+        「外协」支出；改回自主则只删除旧的自动外协支出。
+    尚未接单（待确认）的工单只保存接单类型与外协信息，不生成支出，
+    等真正接单时再由批量接单生成，避免重复记账。
+    """
     order = db.query(Order).filter(Order.id == order_id).first()
     if not order:
         raise HTTPException(404, "工单不存在")
-    update_data = data.model_dump(exclude_unset=True)
+    updates = data.model_dump(exclude_unset=True)
+    # 显式传 null 等同不修改接单类型（避免把类型清成空）
+    if updates.get("order_type") is None:
+        updates.pop("order_type", None)
+
+    old_type = order.order_type or ORDER_TYPE_SELF
+    old_vendor = order.outsource_vendor or ""
+    old_price = order.outsource_unit_price
+    old_qty = int(order.quantity or 0)
+
+    target_type = updates.get("order_type", old_type)
+    is_outsource = target_type in (ORDER_TYPE_HALF_OUTSOURCE, ORDER_TYPE_FULL_OUTSOURCE)
+    if is_outsource:
+        vendor = (updates.get("outsource_vendor", old_vendor) or "").strip()
+        price = updates.get("outsource_unit_price", old_price)
+        if not vendor:
+            raise HTTPException(400, f"{target_type}必须填写外协方")
+        if price is None or float(price) <= 0:
+            raise HTTPException(400, f"{target_type}必须填写大于 0 的外协单价")
+        updates["order_type"] = target_type
+        updates["outsource_vendor"] = vendor
+        updates["outsource_unit_price"] = round(float(price), 4)
+    else:
+        updates["order_type"] = ORDER_TYPE_SELF
+        updates["outsource_vendor"] = ""
+        updates["outsource_unit_price"] = None
+
     # 先拍快照再改：审计要的是「改成了什么」，不是「现在是什么」
-    before = {k: getattr(order, k, None) for k in update_data}
-    for k, v in update_data.items():
+    before = {k: getattr(order, k, None) for k in updates}
+    for k, v in updates.items():
         setattr(order, k, v)
     changes = audit.changes_of(
-        before, {k: getattr(order, k, None) for k in update_data}, _ORDER_LABELS
+        before, {k: getattr(order, k, None) for k in updates}, _ORDER_LABELS
     )
-    if changes:
-        _audit_order(db, "update", order, changes=changes)
+
+    # 已接单的工单：外协信息/数量变了就把费用收支里的自动外协支出同步到最新
+    fee_notes: list[str] = []
+    new_qty = int(order.quantity or 0)
+    fee_dirty = (
+        (order.order_type or ORDER_TYPE_SELF) != old_type
+        or (order.outsource_vendor or "") != old_vendor
+        or order.outsource_unit_price != old_price
+        or new_qty != old_qty
+    )
+    if order.current_step > 0 and fee_dirty:
+        deleted_count, deleted_total = _delete_auto_outsource_fee(
+            db, order.id, f"修改工单 {order.id} 接单信息"
+        )
+        if deleted_count:
+            fee_notes.append(f"删除原外协支出 {deleted_count} 笔（合计 ¥{deleted_total:g}）")
+        if is_outsource:
+            entry = _create_auto_outsource_fee(
+                db, order, updates["outsource_vendor"],
+                float(updates["outsource_unit_price"]), date.today(),
+                reason="修改接单类型",
+            )
+            if entry is not None:
+                fee_notes.append(f"生成外协支出 ¥{entry.amount:g}")
+
+    if changes or fee_notes:
+        summary = audit.describe(changes)
+        if fee_notes:
+            note = "；".join(fee_notes)
+            summary = f"{summary}；{note}" if summary else note
+        _audit_order(db, "update", order, changes=changes, summary=summary)
     db.commit()
     db.refresh(order)
     return _respond(db, order)
