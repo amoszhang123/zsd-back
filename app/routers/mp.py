@@ -9,6 +9,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Literal
 
@@ -1322,14 +1323,30 @@ def _resolve_scanned_order(db: Session, candidates: list[str]) -> Order:
 
 
 def _work_order_hours_float(w: WorkOrder) -> float:
-    """单内工时（小时）= 完工时间 − 开工时间；未完工不计时返回 0。"""
-    if not w.completed_at or not w.created_at:
-        return 0.0
-    try:
-        secs = (w.completed_at - w.created_at).total_seconds()
-    except Exception:
-        return 0.0
-    return max(0.0, round(secs / 3600.0, 2))
+    """单内工时（小时）= Σ 订单预估工时 × 本单完工数 ÷ 订单数量。
+
+    不是拿「完工时间 − 开工时间」凑时长：工人实际在车间耗的时间包含等料、
+    换刀、闲聊，和工单真正完成的活量对不上。按完成度折算，例如一张开工单
+    做了某订单的一半、订单预估 0.17h，这张单记 0.085h。
+    未完工时 completed_qty 尚未回写，自然按 0 计。
+    """
+    total = Decimal("0")
+    for item in w.items or []:
+        order = getattr(item, "order", None)
+        if order is None:
+            continue
+        qty = order.quantity or 0
+        if qty <= 0:
+            continue
+        est = Decimal(str(order.estimated_hours or 0))
+        if est <= 0:
+            continue
+        done = max(0, item.completed_qty or 0)
+        if done <= 0:
+            continue
+        ratio = min(Decimal("1"), Decimal(done) / Decimal(qty))
+        total += est * ratio
+    return float(total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def _work_order_rows(
@@ -1365,8 +1382,8 @@ def list_my_work_orders(
     手改参数就看到别人的单。每行带 is_mine，前端据此区分可操作与只读。
 
     month=YYYY-MM 按工单开工日期（work_date）所在月份筛选；默认当月。
-    每行带 hours（完工时间−开工时间，未完工 0），返回 total_hours 为当月列表
-    内已完工工单的总工时。
+    每行带 hours（Σ 订单预估工时 × 本单完工数 ÷ 订单数量），返回 total_hours
+    为当月列表内工单的工时合计。
 
     can_start 一律按「本人名下有无未完工单」算 —— 管理员现在也能开工，
     不能再像改造前那样恒为 False（那会让他的开工按钮永远是灰的）。
@@ -1381,10 +1398,13 @@ def list_my_work_orders(
     month_start = date(y, m, 1)
     month_end = date(y + (1 if m == 12 else 0), 1 if m == 12 else m + 1, 1)
 
-    # items 要用来算 item_count，不 joinedload 就会逐张单懒加载一次
+    # items 用来算 item_count 与单内工时（按订单预估工时×完成度），
+    # 连带 order 一起 joinedload，避免循环里逐行查订单
     query = (
         db.query(WorkOrder)
-        .options(joinedload(WorkOrder.items))
+        .options(
+            joinedload(WorkOrder.items).joinedload(WorkOrderItem.order)
+        )
         .filter(WorkOrder.work_date >= month_start, WorkOrder.work_date < month_end)
     )
 
