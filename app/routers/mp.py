@@ -956,6 +956,19 @@ class MpWorkOrderDetailOut(BaseModel):
 class MpScanRequest(BaseModel):
     # 扫码拿到的原始内容。解析放后端做：图纸码是 JSON，也要容忍扫到裸编号。
     content: str = Field(min_length=1, max_length=500)
+    # 仅 /work-orders/{id}/scan 使用：选中的加工机台；未选机台不允许加单
+    machine_id: str | None = Field(default=None, max_length=20)
+
+
+class MpScanPreviewOut(BaseModel):
+    """扫码识别结果（不落库）：先给前端确认订单并选机台，选完机台才真正加入工单。"""
+
+    order_id: str
+    order_no: str = ""
+    project_no: str = ""
+    product: str = ""
+    model: str = ""
+    quantity: int = 0
 
 
 class MpQuickScanOut(BaseModel):
@@ -1423,6 +1436,39 @@ def get_my_work_order(
     raise HTTPException(403, f"工单 {_wo_label(work_order)} 不在你名下，无权操作")
 
 
+@router.post("/work-orders/{work_order_id}/scan-preview", response_model=MpScanPreviewOut)
+def preview_scanned_order(
+    work_order_id: int,
+    req: MpScanRequest,
+    user=Depends(_get_mp_user),
+    db: Session = Depends(get_db),
+):
+    """扫图纸二维码，只识别并校验订单能否加入本工单，不写入工单。
+
+    新流程：扫码 → 选加工机台 → 点击机台数字才调 /scan 真正加单；
+    弹窗点「取消」时什么都不写进工单。
+    """
+    emp = _current_employee(user, db)
+    _require_operator(emp)
+    work_order = _owned_work_order(db, work_order_id, emp.id)
+
+    candidates = _parse_scan_candidates(req.content)
+    if not candidates:
+        raise HTTPException(400, "二维码内容为空，识别不出订单")
+    order = _resolve_scanned_order(db, candidates)
+    err = _work_order_add_error(db, work_order, order)
+    if err:
+        raise HTTPException(400, err)
+    return MpScanPreviewOut(
+        order_id=order.id,
+        order_no=order.order_no or "",
+        project_no=order.project_no or "",
+        product=order.product or "",
+        model=order.model or "",
+        quantity=int(order.quantity or 0),
+    )
+
+
 @router.post("/work-orders/{work_order_id}/scan", response_model=MpWorkOrderDetailOut)
 def scan_add_order(
     work_order_id: int,
@@ -1430,10 +1476,22 @@ def scan_add_order(
     user=Depends(_get_mp_user),
     db: Session = Depends(get_db),
 ):
-    """扫图纸二维码，把解析出的订单加进本张开工单。"""
+    """扫图纸二维码，选好加工机台后把订单加进本张开工单。
+
+    machine_id 必填：新流程只有点了机台数字按钮才调这里，未选机台不能落单。
+    """
     emp = _current_employee(user, db)
     _require_operator(emp)
     work_order = _owned_work_order(db, work_order_id, emp.id)
+
+    mid = (req.machine_id or "").strip()
+    if not mid:
+        raise HTTPException(400, "请选择加工机台后再添加订单")
+    machine = db.query(Machine).filter(Machine.id == mid).first()
+    if not machine:
+        raise HTTPException(404, f"机台不存在: {mid}")
+    if not machine.active:
+        raise HTTPException(400, f"机台 {machine.id} 已停用，不能开工")
 
     candidates = _parse_scan_candidates(req.content)
     if not candidates:
@@ -1445,7 +1503,7 @@ def scan_add_order(
     if err:
         raise HTTPException(400, err)
 
-    db.add(WorkOrderItem(work_order_id=work_order.id, order_id=order.id))
+    db.add(WorkOrderItem(work_order_id=work_order.id, order_id=order.id, machine_id=machine.id))
     db.commit()
     db.refresh(work_order)
     return _work_order_detail(db, work_order)
