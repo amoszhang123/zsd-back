@@ -1451,6 +1451,28 @@ def scan_add_order(
     return _work_order_detail(db, work_order)
 
 
+@router.delete("/work-orders/{work_order_id}/items/{order_id}", response_model=MpWorkOrderDetailOut)
+def remove_work_order_item(
+    work_order_id: int,
+    order_id: str,
+    user=Depends(_get_mp_user),
+    db: Session = Depends(get_db),
+):
+    """从本张未完工开工单里移除一个订单（只解除本工单的关联，不影响订单本身）。"""
+    emp = _current_employee(user, db)
+    _require_operator(emp)
+    work_order = _owned_work_order(db, work_order_id, emp.id)
+    if work_order.status == WORK_ORDER_STATUS_DONE:
+        raise HTTPException(400, "该工单已完工，不能移除订单")
+    item = next((i for i in work_order.items if i.order_id == order_id), None)
+    if not item:
+        raise HTTPException(404, f"订单 {order_id} 不在本工单内")
+    db.delete(item)
+    db.commit()
+    db.refresh(work_order)
+    return _work_order_detail(db, work_order)
+
+
 @router.post("/quick-scan", response_model=MpQuickScanOut)
 def quick_scan(req: MpScanRequest, user=Depends(_get_mp_user), db: Session = Depends(get_db)):
     """快捷扫码：扫订单二维码，按岗位分流，前端拿 action 决定跳转还是弹窗。
