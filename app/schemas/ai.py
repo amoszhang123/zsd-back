@@ -31,7 +31,9 @@ class AiStatusOut(BaseModel):
     enabled: bool = False
     quote_enabled: bool = False
     program_enabled: bool = False
-    configured: bool = False       # LLM_API_KEY 是否已配置
+    configured: bool = False       # 当前 AI 服务商的 API Key 是否已配置
+    provider: str = ""             # deepseek / gpt
+    provider_label: str = ""       # DeepSeek / GPT 6.3
     model: str = ""
     is_peak: bool = False          # 当前是否高峰时段（价格为空闲两倍）
     daily_token_limit: int = 0

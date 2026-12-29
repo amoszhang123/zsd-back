@@ -528,14 +528,15 @@ def ai_map_columns(head_rows: list[list[str]]) -> tuple[dict[str, int], float, s
     没配置 Key 时直接返回空 —— 上层就当作"认不出来"，让用户手工填，
     不会因为没配 AI 就整个功能不可用。
     """
-    from app.config import settings
+    from app import ai_providers
 
-    if not settings.llm_api_key:
+    cfg = ai_providers.provider_config()
+    if not cfg["api_key"]:
         return {}, 0.0, "未配置 AI，跳过兜底"
 
     payload = [[_cell(c) for c in row] for row in head_rows[:10]]
     body = {
-        "model": settings.llm_model,
+        "model": cfg["model"],
         "messages": [
             {"role": "system", "content": _AI_PROMPT},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
@@ -544,11 +545,11 @@ def ai_map_columns(head_rows: list[list[str]]) -> tuple[dict[str, int], float, s
         "response_format": {"type": "json_object"},
     }
     req = urllib.request.Request(
-        f"{settings.llm_base_url.rstrip('/')}/chat/completions",
+        f"{cfg['base_url'].rstrip('/')}/chat/completions",
         data=json.dumps(body).encode(),
         headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {settings.llm_api_key}",
+            "Authorization": f"Bearer {cfg['api_key']}",
         },
         method="POST",
     )

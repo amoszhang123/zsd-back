@@ -36,10 +36,11 @@ ALL_CONFIGURABLE_MODULES = [
     "program", "production", "quality1", "surface", "quality2",
     "costs", "cashflow", "revenue", "inventory", "bank",
     "materials", "machines", "employees", "attendance", "salary", "permissions",
+    "system_config",
 ]
 
 # 仅管理员/超管可用的模块：不随工种授权，也不允许被配给其它工种。
-ADMIN_ONLY_MODULE_KEYS = {"salary", "permissions"}
+ADMIN_ONLY_MODULE_KEYS = {"salary", "permissions", "system_config"}
 
 # 工种从没被配置过时的预置可见范围，与改造前车间实际在用的页面保持一致。
 # 表里没列到的新工种默认什么都看不到，由管理员在权限管理页逐个放开。

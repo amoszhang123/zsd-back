@@ -19,6 +19,7 @@ from datetime import datetime
 from sqlalchemy.orm import Session
 
 from app import ai_client, ai_program, ai_quote, audit
+from app import ai_providers
 from app.ai_jobs import daily_tokens_used
 from app.ai_schedule import is_peak
 from app.config import settings
@@ -89,8 +90,9 @@ def _process(db: Session, job: AiJob) -> None:
             raise ai_quote.AiJobError("AI 报价未启用（AI_QUOTE_ENABLED=false）")
         if job.kind == "program" and not settings.ai_program_enabled:
             raise ai_quote.AiJobError("AI 出程序未启用（AI_PROGRAM_ENABLED=true 后生效）")
-        if not ai_client.configured():
-            raise ai_quote.AiJobError("未配置 LLM_API_KEY，无法调用模型")
+        cfg = ai_providers.provider_config(db=db)
+        if not cfg["api_key"]:
+            raise ai_quote.AiJobError(f"{ai_providers.missing_key_message(cfg['provider'])}，无法调用模型")
         limit = int(settings.ai_daily_token_limit or 0)
         used = daily_tokens_used(db)
         if limit > 0 and used >= limit:
@@ -98,7 +100,7 @@ def _process(db: Session, job: AiJob) -> None:
                 f"今日 AI token 额度已用完（{used}/{limit}），任务未执行"
             )
 
-        job.model = settings.llm_model or "deepseek-chat"
+        job.model = cfg["model"]
         job.is_peak = is_peak()
         job.step = (
             "正在按图纸原料尺寸计算建议单价…"
@@ -218,7 +220,7 @@ def main() -> None:
         "ai_worker 启动: poll=%.1fs ai_enabled=%s quote_enabled=%s program_enabled=%s program_auto=%s model=%s",
         poll, settings.ai_enabled, settings.ai_quote_enabled,
         settings.ai_program_enabled, settings.ai_program_auto_enabled,
-        settings.llm_model or "deepseek-chat",
+        ai_providers.provider_config()["model"],
     )
     last_auto_check = 0.0
     while True:

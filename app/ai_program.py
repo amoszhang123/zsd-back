@@ -30,7 +30,7 @@ from urllib.parse import quote as url_quote
 
 from sqlalchemy.orm import Session
 
-from app import ai_client, audit, drawing_match, drawing_storage
+from app import ai_client, ai_providers, audit, drawing_match, drawing_storage
 from app.ai_quote import AiJobError
 from app.cnc_sheet import build_sheet_xlsx
 from app.config import settings
@@ -1696,7 +1696,7 @@ class ProgramAgent:
                 order, self.sheet_data or {},
                 views_png if views_png.exists() else None,
                 xlsx_path,
-                model=settings.llm_model or "",
+                model=(getattr(self.job, "model", "") or ai_providers.provider_config()["model"]),
                 job_id=job_id,
             )
             total_minutes = float(info.get("total_minutes") or 0)
@@ -1747,7 +1747,7 @@ class ProgramAgent:
             "outputs": outputs,
             "spec_count": len(list(self.specs_dir.glob("*.py"))),
             "tool_rounds": self.rounds,
-            "model": settings.llm_model or "deepseek-chat",
+            "model": (getattr(self.job, "model", "") or ai_providers.provider_config()["model"]),
         }
 
         actor = {

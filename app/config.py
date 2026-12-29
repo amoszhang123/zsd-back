@@ -48,6 +48,14 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_model: str = "deepseek-chat"
 
+    # ---- 备用文本模型：GPT（OpenAI 兼容接口） ----
+    # 后台「系统管理 → 系统配置」可以在 DeepSeek / GPT 6.3 之间切换；
+    # 切换只改数据库里的当前服务商，不重启容器。这里配 GPT 的 Key / 地址 / 模型名。
+    # 若走代理网关，把 GPT_BASE_URL 改成网关地址即可。
+    gpt_api_key: str = ""
+    gpt_base_url: str = "https://api.openai.com/v1"
+    gpt_model: str = "gpt-6.3"
+
     # ---- AI 报价 / 图纸出程序（同一个 DeepSeek key，一期只开了报价） ----
     # 总开关默认关：填好 LLM_API_KEY 后要在 .env 显式写 AI_ENABLED=true 并
     # docker compose up -d 才生效（restart 不会重读 env_file）。

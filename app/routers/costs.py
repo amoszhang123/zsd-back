@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from fastapi.responses import StreamingResponse
 
-from app import ai_client, ai_jobs, ai_ocr, audit
+from app import ai_client, ai_providers, ai_jobs, ai_ocr, audit
 from app.config import settings
 from app.cost_query import CostFilter
 from app.database import get_db, scoped
@@ -854,8 +854,8 @@ def _bill_ocr_disabled_reason() -> str:
         return "AI 功能未启用（服务器 .env 需设置 AI_ENABLED=true）"
     if not settings.ai_ocr_enabled:
         return "拍照识别未启用（服务器 .env 需设置 AI_OCR_ENABLED=true）"
-    if not ai_client.configured():
-        return "未配置 LLM_API_KEY，无法使用手写账单识别"
+    if not ai_client.configured(ai_providers.PROVIDER_DEEPSEEK):
+        return f"{ai_providers.missing_key_message(ai_providers.PROVIDER_DEEPSEEK)}，无法使用手写账单识别"
     return ""
 
 

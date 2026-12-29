@@ -27,7 +27,7 @@ from datetime import datetime
 import pdfplumber
 from sqlalchemy.orm import Session
 
-from app import ai_client
+from app import ai_client, ai_providers
 from app.config import settings
 from app.drawing_match import hint_seq, norm, strip_version
 from app.models.quote import Quote, QuoteItem
@@ -438,7 +438,6 @@ def estimate_market_prices(
             {"role": "system", "content": _MARKET_PRICE_SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
         ],
-        model=settings.llm_model or "deepseek-chat",
         temperature=0.2,
         max_tokens=4096,
     )
@@ -1006,7 +1005,7 @@ def recognize_drawing_dimensions(data: bytes) -> tuple[dict, str]:
             "hint": "",
         }, ""
 
-    if not settings.ai_enabled or not ai_client.configured():
+    if not settings.ai_enabled or not ai_client.configured(ai_providers.PROVIDER_DEEPSEEK):
         if geom_dims:
             return _geom_only()
         return {}, "未开启 AI 读图，长/宽/厚请手动填写"

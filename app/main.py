@@ -13,7 +13,7 @@ from app.routers import (
     health, dashboard, orders, contracts, quotes, shipments, production,
     employees, auth, mp, quality, costs, materials, machines, bank, permissions,
     mp_materials, cash, revenue, overview, attendance, audit, drawings, ai,
-    quick_entry, finance, quote_material, baidu_pan, payroll,
+    quick_entry, finance, quote_material, baidu_pan, payroll, system_config,
 )
 from app.routers.auth import (
     PLAINTEXT_USERS,
@@ -160,6 +160,8 @@ app.include_router(permissions.router, dependencies=AUTH)
 app.include_router(attendance.router, dependencies=AUTH)
 # 工资管理：仅管理员/超管（router 内部 require_admin）
 app.include_router(payroll.router, dependencies=AUTH)
+# 系统配置（AI 模型切换，仅管理员/超管）
+app.include_router(system_config.router, dependencies=AUTH)
 # 审计日志查询（只读）
 # 操作记录只给超管：管理员能改数据，不该同时拥有完整的操作痕迹
 app.include_router(audit.router, dependencies=[Depends(require_super_admin)])

@@ -14,7 +14,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Up
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app import ai_client, audit, drawing_storage, quote_archive
+from app import ai_client, ai_providers, audit, drawing_storage, quote_archive
 from app.config import settings
 from app.database import SessionLocal, get_db, scoped
 from app.invoice_storage import ensure_root
@@ -168,7 +168,7 @@ def refresh_material_prices_ai(
     if not settings.ai_enabled:
         raise HTTPException(400, "AI 功能未启用（服务器 .env 设置 AI_ENABLED=true 并重建容器）")
     if not ai_client.configured():
-        raise HTTPException(503, "未配置 LLM_API_KEY，无法使用 AI 询价")
+        raise HTTPException(503, f"{ai_providers.missing_key_message()}，无法使用 AI 询价")
 
     query = db.query(MaterialPrice)
     if req.ids:
@@ -205,7 +205,7 @@ def refresh_material_prices_ai(
         if row.get("name"):
             by_name[_compact_name(row["name"])] = row
 
-    model = settings.llm_model or "deepseek-chat"
+    model = ai_providers.provider_config(db=db)["model"]
     items: list[MaterialPriceAiItem] = []
     changes: list[dict] = []
     updated = 0

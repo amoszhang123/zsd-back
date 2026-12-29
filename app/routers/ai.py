@@ -11,7 +11,7 @@ import json
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from app import ai_client, ai_jobs
+from app import ai_client, ai_jobs, ai_providers
 from app.ai_schedule import is_peak
 from app.config import settings
 from app.database import get_db
@@ -53,12 +53,15 @@ def _require_program_module(
 @router.get("/status", response_model=AiStatusOut)
 def ai_status(db: Session = Depends(get_db)) -> AiStatusOut:
     """前端渲染按钮/提示用；不返回 key 与完整配置。"""
+    cfg = ai_providers.provider_config(db=db)
     return AiStatusOut(
         enabled=bool(settings.ai_enabled),
         quote_enabled=bool(settings.ai_enabled and settings.ai_quote_enabled),
         program_enabled=bool(settings.ai_enabled and settings.ai_program_enabled),
-        configured=ai_client.configured(),
-        model=settings.llm_model or "deepseek-chat",
+        configured=bool(cfg["api_key"]),
+        provider=cfg["provider"],
+        provider_label=cfg["label"],
+        model=cfg["model"],
         is_peak=is_peak(),
         daily_token_limit=int(settings.ai_daily_token_limit or 0),
         daily_tokens_used=ai_jobs.daily_tokens_used(db),
@@ -72,7 +75,7 @@ def _ensure_quote_ai_ready(db: Session) -> None:
     if not settings.ai_quote_enabled:
         raise HTTPException(400, "AI 报价未启用（AI_QUOTE_ENABLED=false）")
     if not ai_client.configured():
-        raise HTTPException(503, "未配置 LLM_API_KEY，无法使用 AI 报价")
+        raise HTTPException(503, f"{ai_providers.missing_key_message()}，无法使用 AI 报价")
     limit = int(settings.ai_daily_token_limit or 0)
     used = ai_jobs.daily_tokens_used(db)
     if limit > 0 and used >= limit:
@@ -233,7 +236,7 @@ def enqueue_program_ai(
     if not settings.ai_program_enabled:
         raise HTTPException(400, "AI 出程序未启用（AI_PROGRAM_ENABLED=true 后生效）")
     if not ai_client.configured():
-        raise HTTPException(503, "未配置 LLM_API_KEY，无法使用 AI 出程序")
+        raise HTTPException(503, f"{ai_providers.missing_key_message()}，无法使用 AI 出程序")
     limit = int(settings.ai_daily_token_limit or 0)
     used = ai_jobs.daily_tokens_used(db)
     if limit > 0 and used >= limit:

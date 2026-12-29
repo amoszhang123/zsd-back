@@ -44,6 +44,7 @@ from app.models.permission import PositionModulePermission
 from app.models.drawing import DrawingFile
 from app.models.ai import AiJob
 from app.models.baidu_pan import BaiduPanAuth, BaiduPanPullBatch, BaiduPanSyncFile
+from app.models.system_config import SystemConfig
 from app.models.payroll import (
     EmployeeSalaryProfile,
     PayrollItem,
@@ -72,6 +73,7 @@ __all__ = [
     "DrawingFile",
     "AiJob",
     "BaiduPanAuth", "BaiduPanPullBatch", "BaiduPanSyncFile",
+    "SystemConfig",
     "SalarySettings", "SalaryTemplate", "EmployeeSalaryProfile",
     "PayrollSheet", "PayrollItem",
 ]

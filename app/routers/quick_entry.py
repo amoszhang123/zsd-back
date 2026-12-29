@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from sqlalchemy.orm import Session
 
-from app import ai_client, ai_jobs, ai_ocr
+from app import ai_client, ai_providers, ai_jobs, ai_ocr
 from app.config import settings
 from app.database import get_db, scoped
 from app.invoice_storage import MAX_INVOICE_BYTES
@@ -25,8 +25,8 @@ def _disabled_reason() -> str:
         return "AI 功能未启用（服务器 .env 需设置 AI_ENABLED=true）"
     if not settings.ai_ocr_enabled:
         return "拍照识别未启用（服务器 .env 需设置 AI_OCR_ENABLED=true）"
-    if not ai_client.configured():
-        return "未配置 LLM_API_KEY，无法使用拍照识别"
+    if not ai_client.configured(ai_providers.PROVIDER_DEEPSEEK):
+        return f"{ai_providers.missing_key_message(ai_providers.PROVIDER_DEEPSEEK)}，无法使用拍照识别"
     return ""
 
 
@@ -40,7 +40,7 @@ def quick_entry_status(
     reason = _disabled_reason()
     return QuickEntryStatusOut(
         enabled=not reason,
-        configured=ai_client.configured(),
+        configured=ai_client.configured(ai_providers.PROVIDER_DEEPSEEK),
         model=(settings.vision_model or "deepseek-flash").strip(),
         reason=reason,
     )
