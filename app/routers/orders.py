@@ -23,6 +23,7 @@ from app.models.order import (
     ORDER_TYPE_HALF_OUTSOURCE,
     ORDER_TYPE_SELF,
     PROGRAM_STEP,
+    PRODUCTION_STEP,
     SHIPPING_STEP,
     STEP_KEYS,
     STEP_LABELS,
@@ -58,6 +59,8 @@ from app.schemas.order import (
     OrderLabelRequest,
     OrderResponse,
     OrderUpdate,
+    QuickProductionRequest,
+    QuickProductionResponse,
     UndoConfirmResponse,
 )
 
@@ -554,6 +557,72 @@ def batch_confirm(req: BatchConfirmRequest, db: Session = Depends(get_db)):
         confirmed=confirmed,
         skipped=skipped,
         missing=missing,
+    )
+
+
+@router.post("/quick-production", response_model=QuickProductionResponse)
+def quick_production(req: QuickProductionRequest, db: Session = Depends(get_db)):
+    """快速投产：把指定合同下所有「齐备」（程序阶段 step 2）的工单批量推进到「待生产」(step 3)。
+
+    只按合同整份处理（前端也要求先按合同号/合同下拉限定后才能点），
+    避免把其它合同的齐备工单一起推进；逐张写操作记录。
+    """
+    contract_id = (req.contract_id or "").strip()
+    contract = db.query(Contract).filter(Contract.id == contract_id).first()
+    if not contract:
+        raise HTTPException(404, f"合同不存在: {contract_id}")
+    order_ids = [
+        r[0]
+        for r in db.query(ContractItem.order_id)
+        .filter(
+            scoped(db, ContractItem),
+            ContractItem.contract_id == contract_id,
+            ContractItem.order_id.isnot(None),
+        )
+        .all()
+    ]
+    if not order_ids:
+        return QuickProductionResponse(
+            contract_id=contract_id, message="该合同下没有工单"
+        )
+    orders = (
+        db.query(Order)
+        .options(joinedload(Order.steps))
+        .filter(
+            Order.id.in_(order_ids),
+            Order.current_step == PROGRAM_STEP,
+        )
+        .order_by(Order.id)
+        .all()
+    )
+    if not orders:
+        return QuickProductionResponse(
+            contract_id=contract_id, message="该合同下没有「齐备」状态的工单"
+        )
+    today = date.today()
+    advanced: list[str] = []
+    for order in orders:
+        steps = sorted(order.steps, key=lambda s: s.sort_order)
+        if len(steps) <= PRODUCTION_STEP:
+            continue
+        steps[PROGRAM_STEP].status = "completed"
+        steps[PROGRAM_STEP].time = today
+        order.current_step = PRODUCTION_STEP
+        steps[PRODUCTION_STEP].status = "processing"
+        _audit_order(
+            db, "update", order,
+            summary=f"快速投产：{_step_label(PROGRAM_STEP)} → {_step_label(PRODUCTION_STEP)}",
+        )
+        advanced.append(order.id)
+    db.commit()
+    if not advanced:
+        return QuickProductionResponse(
+            contract_id=contract_id, message="该合同下没有可投产的「齐备」工单"
+        )
+    return QuickProductionResponse(
+        contract_id=contract_id,
+        advanced=advanced,
+        message=f"已将 {len(advanced)} 张「齐备」工单快速投产到「待生产」",
     )
 
 

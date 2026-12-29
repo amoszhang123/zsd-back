@@ -144,6 +144,19 @@ class BatchConfirmResponse(BaseModel):
     missing: list[str] = []
 
 
+class QuickProductionRequest(BaseModel):
+    """快速投产：按合同把「齐备」工单批量推进到「待生产」。"""
+
+    contract_id: str = Field(min_length=1, max_length=40)
+
+
+class QuickProductionResponse(BaseModel):
+    contract_id: str
+    target_status: str = "待生产"
+    advanced: list[str] = []
+    message: str = ""
+
+
 class UndoConfirmResponse(BaseModel):
     """撤销接单结果：工单退回待确认，并清掉自动生成的外协支出。"""
 
