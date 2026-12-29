@@ -328,6 +328,7 @@ def compute_actual(
     pay_mode: str,
     standard_hours: float,
     work_hours: float,
+    hourly_rate: float,
     base_salary: float,
     full_attendance: float,
     performance: float,
@@ -348,10 +349,13 @@ def compute_actual(
             - social_security - income_tax - leave_deduct - rent
         )
         return round2(total)
-    # 月薪制：(上班时间 / 月标准工时) × (基本工资 + 全勤奖 + 绩效奖) + 加项 - 减项
-    ratio = (work_hours / standard_hours) if standard_hours > 0 else 0.0
+    # 月薪制：基本工资是保底工资（不按工时折算）；
+    # 每月超过月标准工时的部分，按「时薪 × 超出工时」额外增加。
+    overtime_hours = max(0.0, work_hours - standard_hours)
+    overtime_pay = overtime_hours * hourly_rate
     total = (
-        ratio * (base_salary + full_attendance + performance)
+        base_salary + overtime_pay
+        + full_attendance + performance
         + night_allowance + subsidy
         - social_security - income_tax - leave_deduct - rent
     )
@@ -444,6 +448,7 @@ def apply_auto_to_item(
             item.pay_mode,
             standard_hours,
             float(item.work_hours or 0),
+            float(item.hourly_rate or 0),
             float(item.base_salary or 0),
             float(item.full_attendance or 0),
             float(item.performance or 0),
@@ -457,31 +462,12 @@ def apply_auto_to_item(
         )
 
 
-def recompute_actual(item: PayrollItem) -> None:
-    if "actual_salary" in load_manual(item):
-        return
-    item.actual_salary = compute_actual(
-        item.pay_mode,
-        getattr(item, "_standard_hours", 260.0),
-        float(item.work_hours or 0),
-        float(item.base_salary or 0),
-        float(item.full_attendance or 0),
-        float(item.performance or 0),
-        float(item.night_allowance or 0),
-        float(item.subsidy or 0),
-        float(item.social_security or 0),
-        float(item.income_tax or 0),
-        float(item.leave_deduct or 0),
-        float(item.rent or 0),
-        float(item.fixed_amount or 0),
-    )
-
-
 def compute_item_actual(item: PayrollItem, standard_hours: float) -> float:
     return compute_actual(
         item.pay_mode,
         standard_hours,
         float(item.work_hours or 0),
+        float(item.hourly_rate or 0),
         float(item.base_salary or 0),
         float(item.full_attendance or 0),
         float(item.performance or 0),
