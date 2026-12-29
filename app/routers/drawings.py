@@ -812,15 +812,26 @@ def _order_pdf_cache_paths(order_id: str, label_scale: float, fp: str):
     return folder / f"{stem}.pdf", folder / f"{stem}.json", stem
 
 
+def _order_pdf_state(db: Session, order: Order, label_scale: float) -> dict:
+    """计算指纹与缓存路径（不生成 PDF），建缓存/查缓存/前端校验指纹共用。"""
+    data, seq, hide_texts = _order_drawings_pdf_inputs(db, order)
+    fp = _order_pdf_fingerprint(order, seq, data, hide_texts, label_scale)
+    cache_pdf, cache_meta, stem = _order_pdf_cache_paths(order.id, label_scale, fp)
+    return {
+        "data": data, "seq": seq, "hide_texts": hide_texts,
+        "fp": fp, "cache_pdf": cache_pdf, "cache_meta": cache_meta, "stem": stem,
+    }
+
+
 def _build_order_pdf(db: Session, order: Order, label_scale: float, *, refresh: bool = False):
     """一张工单 → 带标签的 PDF 字节 + 警告。单张下载与批量打印共用。
 
     默认走磁盘缓存：指纹（订单字段 + 图纸文件清单 + 本地文件大小/mtime + 标签尺寸）
     命中就直接读缓存；refresh=True（手动「重新出图」）跳过读取强制重生成并覆盖。
     """
-    data, seq, hide_texts = _order_drawings_pdf_inputs(db, order)
-    fp = _order_pdf_fingerprint(order, seq, data, hide_texts, label_scale)
-    cache_pdf, cache_meta, stem = _order_pdf_cache_paths(order.id, label_scale, fp)
+    state = _order_pdf_state(db, order, label_scale)
+    data, seq, hide_texts = state["data"], state["seq"], state["hide_texts"]
+    cache_pdf, cache_meta, stem = state["cache_pdf"], state["cache_meta"], state["stem"]
 
     if not refresh and cache_pdf.exists():
         try:
@@ -923,6 +934,28 @@ def orders_drawings_pdf_batch(
             "X-Drawing-Orders": str(used),
         },
     )
+
+
+@router.get("/orders/{order_id}/pdf/meta")
+def order_drawings_pdf_meta(
+    order_id: str,
+    label_scale: float = Query(0.7, ge=0.35, le=1.4),
+    db: Session = Depends(get_db),
+):
+    """轻量校验接口：返回当前图纸 PDF 内容指纹与是否已有缓存。
+
+    前端打开弹窗时先用内存里的 PDF 秒开，再调这里比对指纹：
+    文件/订单没变什么都不用传（省掉几 MB PDF 传输）；变了再重新拉。
+    """
+    order = db.query(Order).filter(Order.id == order_id).first()
+    if not order:
+        raise HTTPException(404, "工单不存在")
+    state = _order_pdf_state(db, order, label_scale)
+    try:
+        cached = bool(state["cache_pdf"].exists() and state["cache_pdf"].stat().st_size > 0)
+    except OSError:
+        cached = False
+    return {"fingerprint": state["fp"], "cached": cached}
 
 
 @router.get("/orders/{order_id}/pdf")
