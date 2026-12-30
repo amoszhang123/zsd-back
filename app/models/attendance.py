@@ -63,6 +63,9 @@ class AttendanceSettings(TenantScoped, Base):
 
     work_start: Mapped[str] = mapped_column(String(5), default="08:00")
     work_end: Mapped[str] = mapped_column(String(5), default="17:00")
+    # 倒班制夜班：默认 20:00 — 次日 08:00（下班时间 ≤ 上班时间表示跨零点到次日）
+    night_start: Mapped[str] = mapped_column(String(5), default="20:00")
+    night_end: Mapped[str] = mapped_column(String(5), default="08:00")
     # 午休分钟数：只用于算工时（一天 9 小时减去 60 分钟 = 8 小时），不影响打卡
     rest_minutes: Mapped[int] = mapped_column(Integer, default=60)
     # 迟到宽限：机床旁洗手换鞋都要时间，卡到分秒只会天天吵架
@@ -86,6 +89,37 @@ class AttendanceSettings(TenantScoped, Base):
     # 现在就打开会让所有人打不了卡。等权限批下来再在页面上开。
     enforce_geofence: Mapped[bool] = mapped_column(Boolean, default=False)
 
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.now, onupdate=datetime.now
+    )
+
+
+SHIFT_DAY = "day"
+SHIFT_NIGHT = "night"
+SHIFT_REST = "rest"
+SHIFT_LABELS = {SHIFT_DAY: "日班", SHIFT_NIGHT: "夜班", SHIFT_REST: "休息"}
+
+
+class AttendanceSchedule(TenantScoped, Base):
+    """月度排班表：一个人某一天上日班/夜班/休息。
+
+    未排班的日期沿用全厂默认工作日（周一至周五算日班、其余休息），
+    所以排班表只用于覆盖倒班人员的具体日期，不需要每月把所有格子填满。
+    夜班记录挂在「班次开始那一天」：work_date=12-30、shift=night 表示
+    12-30 20:00 到 12-31 08:00 的班。
+    """
+
+    __tablename__ = "attendance_schedules"
+    __table_args__ = (
+        UniqueConstraint("employee_id", "work_date", name="uq_attendance_schedule"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    employee_id: Mapped[str] = mapped_column(String(20), index=True)
+    work_date: Mapped[date] = mapped_column(Date, index=True)
+    # day / night / rest
+    shift: Mapped[str] = mapped_column(String(8), default=SHIFT_DAY)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.now, onupdate=datetime.now
     )

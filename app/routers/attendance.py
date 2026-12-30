@@ -5,7 +5,7 @@
 """
 
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -13,6 +13,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import attendance_calc as calc
+from app import attendance_schedule as sched_mod
 from app import audit
 from app import attendance_calc as att_calc
 from app.routers.auth import require_admin
@@ -29,7 +30,12 @@ from app.models.attendance import (
     LEAVE_PENDING,
     LEAVE_REJECTED,
     SOURCE_MANUAL,
+    SHIFT_DAY,
+    SHIFT_LABELS,
+    SHIFT_NIGHT,
+    SHIFT_REST,
     AttendanceRecord,
+    AttendanceSchedule,
     AttendanceSettings,
     LeaveBalance,
     LeaveRequest,
@@ -44,6 +50,11 @@ from app.schemas.attendance import (
     AttendanceRecordIn,
     AttendanceSettingsIn,
     AttendanceSettingsOut,
+    ScheduleDayOut,
+    ScheduleEmployeeOut,
+    ScheduleEntryIn,
+    ScheduleOut,
+    ScheduleSaveIn,
     LeaveBalanceOut,
     LeaveBalanceUpdate,
     MakeupIn,
@@ -103,11 +114,15 @@ def geocode_address(req: GeocodeIn, _admin: dict = Depends(require_admin)):
 @router.put("/settings", response_model=AttendanceSettingsOut)
 def save_settings(req: AttendanceSettingsIn, db: Session = Depends(get_db)):
     if req.work_start >= req.work_end:
-        raise HTTPException(400, "下班时间要晚于上班时间")
+        raise HTTPException(400, "日班下班时间要晚于上班时间")
+    if req.night_start == req.night_end:
+        raise HTTPException(400, "夜班上班时间与下班时间不能相同")
     row = get_settings_row(db)
     payload = req.model_dump()
     _SETTING_LABELS = {
-        "work_start": "上班时间", "work_end": "下班时间", "rest_minutes": "午休分钟",
+        "work_start": "日班上班", "work_end": "日班下班",
+        "night_start": "夜班上班", "night_end": "夜班下班",
+        "rest_minutes": "午休分钟",
         "late_grace": "迟到宽限", "workdays": "工作日", "half_day_hours": "半天折算",
     }
     if row is None:
@@ -136,6 +151,91 @@ def save_settings(req: AttendanceSettingsIn, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(row)
     return AttendanceSettingsOut(**calc.settings_dict(row))
+
+
+# ---------------- 月度排班表 ----------------
+
+def _schedule_employees(db: Session) -> list[Employee]:
+    return (
+        db.query(Employee)
+        .filter(Employee.status == "在职", ~Employee.position.in_(EXCLUDED_POSITIONS))
+        .order_by(Employee.id)
+        .all()
+    )
+
+
+def _read_schedule_payload(db: Session, month: str) -> ScheduleOut:
+    start, end = calc.month_days(month)
+    emps = _schedule_employees(db)
+    rows = (
+        db.query(AttendanceSchedule)
+        .filter(
+            AttendanceSchedule.work_date >= start,
+            AttendanceSchedule.work_date <= end,
+        )
+        .all()
+    )
+    entries: dict[str, dict[str, str]] = {}
+    for r in rows:
+        entries.setdefault(r.employee_id, {})[r.work_date.isoformat()] = r.shift
+    days = []
+    for d in calc.iter_days(start, end):
+        wd = d.isoweekday()
+        days.append(
+            ScheduleDayOut(
+                date=d.isoformat(),
+                day=d.day,
+                weekday=wd,
+                week_label=WEEKDAY_LABELS[wd - 1],
+                weekend=wd >= 6,
+            )
+        )
+    return ScheduleOut(
+        month=month,
+        days=days,
+        employees=[
+            ScheduleEmployeeOut(employee_id=e.id, name=e.name or "", position=e.position or "")
+            for e in emps
+        ],
+        entries=entries,
+    )
+
+
+@router.get("/schedule", response_model=ScheduleOut)
+def read_schedule(month: str = Query(default=""), db: Session = Depends(get_db)):
+    month = month or datetime.now().strftime("%Y-%m")
+    try:
+        return _read_schedule_payload(db, month)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.put("/schedule", response_model=ScheduleOut)
+def save_schedule(req: ScheduleSaveIn, db: Session = Depends(get_db)):
+    """保存整月排班（整月覆盖）：传入的条目写入，未包含的员工/日期视为未排班。"""
+    try:
+        start, end = calc.month_days(req.month)
+        allowed = {e.id for e in _schedule_employees(db)}
+        counts = sched_mod.replace_month(
+            db,
+            start,
+            end,
+            [(e.employee_id, e.work_date, e.shift) for e in req.entries],
+            allowed_employee_ids=allowed,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    summary = sched_mod.labels_summary(counts)
+    audit.record(
+        db,
+        action="update",
+        module="attendance",
+        target_id=req.month,
+        target_label=f"{req.month} 月度排班",
+        summary=f"保存 {req.month} 月度排班：{summary or '全部清空'}",
+    )
+    db.commit()
+    return _read_schedule_payload(db, req.month)
 
 
 # ---------------- 假期类型 ----------------
@@ -685,12 +785,28 @@ def upsert_record(req: AttendanceRecordIn, db: Session = Depends(get_db)):
     if not emp:
         raise HTTPException(404, f"员工不存在: {req.employee_id}")
 
-    if req.clock_in and req.clock_out:
-        in_dt = _parse_day_time(req.work_date, req.clock_in)
-        out_dt = _parse_day_time(req.work_date, req.clock_out)
+    settings_row = settings_or_default(db)
+    explicit = sched_mod.shift_for(
+        sched_mod.load_range(db, req.work_date, req.work_date, emp.id),
+        emp.id,
+        req.work_date,
+    )
+    shift = calc.effective_shift(
+        req.work_date, explicit, calc.parse_workdays(settings_row["workdays"])
+    )
+    start_dt, end_dt, *_ = calc.shift_bounds(req.work_date, emp, settings_row, shift)
+
+    in_dt = _parse_day_time(req.work_date, req.clock_in) if req.clock_in else None
+    out_dt = _parse_day_time(req.work_date, req.clock_out) if req.clock_out else None
+    if in_dt and out_dt:
         if out_dt <= in_dt:
-            # 跨夜班一期不支持：固定白班不会有，真要上夜班得先定班次模型
-            raise HTTPException(400, "下班时间要晚于上班时间（跨夜班暂不支持）")
+            if shift == SHIFT_NIGHT:
+                # 夜班下班卡在次日早上：只填 HH:MM 时自动落到次日
+                out_dt = out_dt + timedelta(days=1)
+            else:
+                raise HTTPException(400, "日班下班时间要晚于上班时间（夜班需在月度排班表指定为夜班）")
+    elif out_dt and shift == SHIFT_NIGHT and out_dt <= start_dt:
+        out_dt = out_dt + timedelta(days=1)
 
     row = (
         db.query(AttendanceRecord)
@@ -708,8 +824,8 @@ def upsert_record(req: AttendanceRecordIn, db: Session = Depends(get_db)):
             operator_id="web",
         )
         db.add(row)
-    row.clock_in = _parse_day_time(req.work_date, req.clock_in) if req.clock_in else None
-    row.clock_out = _parse_day_time(req.work_date, req.clock_out) if req.clock_out else None
+    row.clock_in = in_dt
+    row.clock_out = out_dt
     row.source = SOURCE_MANUAL
     row.remark = req.remark
     # 补录会直接改考勤结论（迟到变正常、缺勤变出勤），必须留痕
@@ -769,6 +885,7 @@ def _person_month(db: Session, emp: Employee, month: str) -> AttendancePersonOut
         .all()
     }
     leaves = expand_leaves(db, start, end)
+    schedules = sched_mod.load_range(db, start, end, emp.id)
     days = []
     for day in calc.iter_days(start, end):
         days.append(
@@ -779,6 +896,7 @@ def _person_month(db: Session, emp: Employee, month: str) -> AttendancePersonOut
                 leaves.get((emp.id, day)),
                 settings,
                 workdays,
+                schedule_shift=sched_mod.shift_for(schedules, emp.id, day),
             )
         )
     start_t, end_t, _ = calc.shift_of(emp, settings)
@@ -823,6 +941,7 @@ def calendar(
     employees = q.order_by(Employee.id).all()
 
     leaves = expand_leaves(db, start, end)
+    schedules = sched_mod.load_range(db, start, end)
 
     records: dict[tuple[str, date], AttendanceRecord] = {}
     for r in (
@@ -859,6 +978,7 @@ def calendar(
                     leaves.get((emp.id, day)),
                     settings,
                     workdays,
+                    schedule_shift=sched_mod.shift_for(schedules, emp.id, day),
                 )
             )
         summary = calc.summarize(days, workdays, settings.get("enabled_from"))
@@ -925,6 +1045,21 @@ def apply_makeup(db: Session, makeup) -> None:
 
     hh, mm = (makeup.clock_time or "00:00").split(":")[:2]
     dt = datetime.combine(makeup.work_date, _time(int(hh), int(mm)))
+    # 夜班的下班补卡在次日早上（08:00 属于次日），按夜班开始时间判断是否跨零点
+    if makeup.action == "out":
+        settings_row = settings_or_default(db)
+        explicit = sched_mod.shift_for(
+            sched_mod.load_range(db, makeup.work_date, makeup.work_date),
+            makeup.employee_id,
+            makeup.work_date,
+        )
+        shift = calc.effective_shift(
+            makeup.work_date, explicit, calc.parse_workdays(settings_row["workdays"])
+        )
+        if shift == SHIFT_NIGHT:
+            n_start, _n_end, _nr = calc.night_shift_of(settings_row)
+            if _time(int(hh), int(mm)) <= n_start:
+                dt = dt + timedelta(days=1)
     if makeup.action == "in":
         if row.clock_in:
             raise HTTPException(400, f"该员工 {makeup.work_date} 已有上班打卡，请先在考勤记录里处理原记录")
@@ -1091,13 +1226,29 @@ def _build_timesheet(db: Session, month: str) -> TimesheetOut:
         for it in db.query(WorkOrderItem).filter(WorkOrderItem.work_order_id.in_(wo_ids)).all():
             items_by_wo.setdefault(it.work_order_id, []).append(it)
 
-    should = ts.month_workdays(month, workdays)
+    schedules = sched_mod.load_range(db, first, nxt - timedelta(days=1))
+    # 应出勤按排班逐日算：夜班/日班都算，排了休息的不算；未排班按默认工作日
+    should_by_emp: dict[str, int] = {}
+    for emp in emps:
+        cnt = 0
+        for d in att_calc.iter_days(first, nxt - timedelta(days=1)):
+            if att_calc.effective_shift(d, sched_mod.shift_for(schedules, emp.id, d), workdays) != SHIFT_REST:
+                cnt += 1
+        should_by_emp[emp.id] = cnt
     rows = []
     for emp in emps:
         start_t, end_t, rest = att_calc.shift_of(emp, settings)
+        emp_recs = by_emp.get(emp.id, [])
+        shift_by_date = {
+            r.work_date: att_calc.effective_shift(
+                r.work_date, sched_mod.shift_for(schedules, emp.id, r.work_date), workdays
+            )
+            for r in emp_recs
+        }
         att = ts.summarize_attendance(
-            by_emp.get(emp.id, []), settings,
+            emp_recs, settings,
             start_t.strftime("%H:%M"), end_t.strftime("%H:%M"), rest,
+            shift_by_date=shift_by_date,
         )
         # 加工侧：把 (id, created, completed) 拼成有属性的小对象，复用 summarize_production
         class _WO:
@@ -1111,7 +1262,7 @@ def _build_timesheet(db: Session, month: str) -> TimesheetOut:
             employee_id=emp.id,
             employee_name=emp.name,
             position=emp.position,
-            should_days=should,
+            should_days=should_by_emp.get(emp.id, 0),
             work_days=att["worked_days"],
             normal_hours=round(att["normal_minutes"] / 60, 2),
             overtime_hours=round(att["overtime_minutes"] / 60, 2),
@@ -1124,7 +1275,7 @@ def _build_timesheet(db: Session, month: str) -> TimesheetOut:
             process_hours=round(prod["process_minutes"] / 60, 2),
             suspicious_orders=prod["suspicious_orders"],
         ))
-    return TimesheetOut(month=month, workdays=should, rows=rows)
+    return TimesheetOut(month=month, workdays=should_by_emp.get(emps[0].id, 0) if emps else 0, rows=rows)
 
 
 @router.get("/timesheet", response_model=TimesheetOut)

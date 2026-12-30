@@ -34,6 +34,7 @@ from app.models.cash import CashEntry, CashVoucher
 from app.models.audit import AuditLog
 from app.models.attendance import (
     AttendanceRecord,
+    AttendanceSchedule,
     AttendanceSettings,
     LeaveBalance,
     LeaveRequest,
@@ -66,7 +67,7 @@ __all__ = [
     "MaterialScrapOrder", "MaterialScrapItem",
     "BankStatement", "BankTransaction",
     "CashEntry", "CashVoucher",
-    "AttendanceRecord", "AttendanceSettings", "LeaveBalance", "LeaveRequest", "LeaveType",
+    "AttendanceRecord", "AttendanceSchedule", "AttendanceSettings", "LeaveBalance", "LeaveRequest", "LeaveType",
     "AuditLog",
     "RevenueRecord",
     "PositionModulePermission",

@@ -12,6 +12,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from sqlalchemy.orm import Session
 
 from app import attendance_calc as att_calc
+from app import attendance_schedule as sched_mod
 from app.models.attendance import (
     AttendanceRecord,
     AttendanceSettings,
@@ -281,6 +282,7 @@ def attendance_for_month(
 
     out: dict[str, tuple[bool, str]] = {}
     days_all = list(att_calc.iter_days(start_d, end_d))
+    schedules = sched_mod.load_range(db, start_d, end_d)
     for emp in employees:
         if unpaid_leave.get(emp.id):
             out[emp.id] = (False, "有扣薪假")
@@ -301,6 +303,7 @@ def attendance_for_month(
                 leave_map.get((emp.id, day)),
                 settings,
                 workdays,
+                schedule_shift=sched_mod.shift_for(schedules, emp.id, day),
             )
             for day in days_all
         ]

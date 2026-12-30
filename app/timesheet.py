@@ -50,10 +50,17 @@ def day_work(
     start = _minutes(work_start) or 8 * 60
     end = _minutes(work_end) or 17 * 60
     if end <= start:
-        end = start + 9 * 60  # 配置异常时给个兜底，别让整张报表炸掉
+        # 夜班 20:00 → 次日 08:00：结束时刻落到次日
+        end += 24 * 60
 
     in_min = clock_in.hour * 60 + clock_in.minute
     out_min = clock_out.hour * 60 + clock_out.minute
+    # 夜班跨零点：凌晨的上班/下班时刻按次日算
+    if end > 24 * 60:
+        if in_min < 12 * 60:
+            in_min += 24 * 60
+        if out_min < 12 * 60:
+            out_min += 24 * 60
     # 跨零点（夜班加班到第二天）：把下班时间补一天
     if out_min < in_min:
         out_min += 24 * 60
@@ -82,6 +89,7 @@ def summarize_attendance(
     work_start: str | None = None,
     work_end: str | None = None,
     rest_minutes: int | None = None,
+    shift_by_date: dict | None = None,
 ) -> dict:
     """一批考勤记录（同一员工、同一月）→ 汇总数字。
 
@@ -94,6 +102,8 @@ def summarize_attendance(
     rest = int(rest_minutes if rest_minutes is not None else settings.get("rest_minutes") or 0)
     late_grace = int(settings.get("late_grace_minutes") or 0)
 
+    night_start = settings.get("night_start") or "20:00"
+    night_end = settings.get("night_end") or "08:00"
     normal = 0
     overtime = 0
     worked_days = 0
@@ -102,13 +112,14 @@ def summarize_attendance(
     late = 0
     early = 0
     makeup_days = 0
-    start_min = _minutes(work_start) or 0
-    end_min = _minutes(work_end) or 0
 
     for r in records:
         if not r.clock_in and not r.clock_out:
             continue
-        d = day_work(r.clock_in, r.clock_out, work_start, work_end, rest)
+        ws, we, rest_r = work_start, work_end, rest
+        if shift_by_date is not None and shift_by_date.get(r.work_date) == "night":
+            ws, we, rest_r = night_start, night_end, rest
+        d = day_work(r.clock_in, r.clock_out, ws, we, rest_r)
         if d["missing"] == "in":
             missing_in += 1
             continue
@@ -120,13 +131,23 @@ def summarize_attendance(
         overtime += d["overtime"]
         worked_days += 1
 
+        rec_start_min = _minutes(ws) or 0
+        rec_end_min = _minutes(we) or 0
+        overnight = rec_end_min <= rec_start_min
+        if overnight:
+            rec_end_min += 24 * 60
+        grace = late_grace
         if r.clock_in:
             in_min = r.clock_in.hour * 60 + r.clock_in.minute
-            if in_min > start_min + late_grace:
+            if overnight and in_min < 12 * 60:
+                in_min += 24 * 60
+            if in_min > rec_start_min + grace:
                 late += 1
         if r.clock_out:
             out_min = r.clock_out.hour * 60 + r.clock_out.minute
-            if out_min < end_min:
+            if overnight and out_min < 12 * 60:
+                out_min += 24 * 60
+            if out_min < rec_end_min:
                 early += 1
         # 补卡过的天单列计数：能看出谁经常补
         if (r.source or "") == "makeup":

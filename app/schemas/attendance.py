@@ -24,6 +24,9 @@ class AttendanceSettingsIn(BaseModel):
     enabled_from: date | None = None
     work_start: str = "08:00"
     work_end: str = "17:00"
+    # 倒班制夜班时段（默认 20:00 — 次日 08:00）
+    night_start: str = "20:00"
+    night_end: str = "08:00"
     rest_minutes: int = Field(default=60, ge=0, le=240)
     late_grace_minutes: int = Field(default=5, ge=0, le=120)
     # 逗号分隔的 1-7
@@ -48,6 +51,16 @@ class AttendanceSettingsIn(BaseModel):
     def v_end(cls, v: str) -> str:
         return _clean_hhmm(v, "下班时间")
 
+    @field_validator("night_start")
+    @classmethod
+    def v_night_start(cls, v: str) -> str:
+        return _clean_hhmm(v, "夜班上班时间")
+
+    @field_validator("night_end")
+    @classmethod
+    def v_night_end(cls, v: str) -> str:
+        return _clean_hhmm(v, "夜班下班时间")
+
     @field_validator("workdays")
     @classmethod
     def v_workdays(cls, v: str) -> str:
@@ -61,6 +74,8 @@ class AttendanceSettingsOut(BaseModel):
     enabled_from: date | None = None
     work_start: str = "08:00"
     work_end: str = "17:00"
+    night_start: str = "20:00"
+    night_end: str = "08:00"
     rest_minutes: int = 60
     late_grace_minutes: int = 5
     workdays: str = "1,2,3,4,5"
@@ -193,8 +208,13 @@ class AttendanceCellOut(BaseModel):
     weekday: int
     status: str
     status_label: str
+    # 当天班次：day 日班 / night 夜班 / rest 休息；未排班的按全厂工作日默认
+    shift: str = ""
+    shift_label: str = ""
+    workday: bool = True
     clock_in: str | None = None
     clock_out: str | None = None
+    clock_out_next_day: bool = False
     worked_minutes: int | None = None
     late_minutes: int = 0
     early_minutes: int = 0
@@ -259,10 +279,12 @@ class ClockIn(BaseModel):
 
 
 class TodayOut(BaseModel):
-    """小程序首页/打卡页用：今天的状态 + 班次 + 能不能打。"""
+    """小程序首页/打卡页用：当前班次的状态 + 班次 + 能不能打。"""
 
     date: str
     weekday_label: str = ""
+    shift: str = "day"
+    shift_label: str = "日班"
     work_start: str = "08:00"
     work_end: str = "17:00"
     clock_in: str | None = None
@@ -338,3 +360,38 @@ class TimesheetOut(BaseModel):
     month: str
     workdays: int = 0
     rows: list[TimesheetRow] = []
+
+
+# ---------------- 月度排班表 ----------------
+
+class ScheduleDayOut(BaseModel):
+    date: str
+    day: int
+    weekday: int
+    week_label: str = ""
+    weekend: bool = False
+
+
+class ScheduleEmployeeOut(BaseModel):
+    employee_id: str
+    name: str = ""
+    position: str = ""
+
+
+class ScheduleOut(BaseModel):
+    month: str
+    days: list[ScheduleDayOut] = []
+    employees: list[ScheduleEmployeeOut] = []
+    # {employee_id: {date: "day"|"night"|"rest"}}；未出现的日期 = 未排班（按默认工作日）
+    entries: dict[str, dict[str, str]] = {}
+
+
+class ScheduleEntryIn(BaseModel):
+    employee_id: str = Field(max_length=20)
+    work_date: date
+    shift: Literal["day", "night", "rest"]
+
+
+class ScheduleSaveIn(BaseModel):
+    month: str
+    entries: list[ScheduleEntryIn] = []

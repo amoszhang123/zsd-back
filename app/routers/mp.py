@@ -137,6 +137,7 @@ from app.models.attendance import (
     SOURCE_MP,
 )
 from app import attendance_calc as att_calc
+from app import attendance_schedule as sched_mod
 from app.routers.orders import (
     batch_confirm,
     confirm_order,
@@ -3295,19 +3296,35 @@ def _today_payload(db: Session, emp: Employee) -> TodayOut:
     settings = settings_or_default(db)
     workdays = att_calc.parse_workdays(settings["workdays"])
     now = datetime.now()
-    day = now.date()
+    yday = now.date() - timedelta(days=1)
+    schedules = sched_mod.load_range(db, yday, now.date(), emp.id)
+
+    def schedule_of(d):
+        return schedules.get((emp.id, d))
+
+    # 夜班跨零点：次日早上仍显示昨天那张夜班记录，方便打下班卡
+    day = att_calc.active_work_date(now, schedule_of)
+    explicit = schedule_of(day)
+    shift = att_calc.effective_shift(day, explicit, workdays)
+    start_dt, end_dt, _rest, start_t, end_t = att_calc.shift_bounds(
+        day, emp, settings, shift
+    )
     rec = (
         db.query(AttendanceRecord)
         .filter(AttendanceRecord.employee_id == emp.id, AttendanceRecord.work_date == day)
         .first()
     )
     leaves = expand_leaves(db, day, day)
-    cell = att_calc.day_status(day, emp, rec, leaves.get((emp.id, day)), settings, workdays)
-    start_t, end_t, _rest = att_calc.shift_of(emp, settings)
+    cell = att_calc.day_status(
+        day, emp, rec, leaves.get((emp.id, day)), settings, workdays,
+        schedule_shift=explicit, now=now,
+    )
     return TodayOut(
         geofence_enabled=bool(settings.get("enforce_geofence")) and settings.get("work_lat") is not None,
         date=day.isoformat(),
         weekday_label=WEEKDAY_LABELS[day.isoweekday() - 1],
+        shift=shift,
+        shift_label=att_calc.SHIFT_LABELS.get(shift, ""),
         work_start=start_t.strftime("%H:%M"),
         work_end=end_t.strftime("%H:%M"),
         clock_in=cell["clock_in"],
@@ -3333,7 +3350,19 @@ def mp_attendance_clock(
     emp = _current_employee(user, db)
     settings = settings_or_default(db)
     now = datetime.now()
-    day = now.date()
+    yday = now.date() - timedelta(days=1)
+    schedules = sched_mod.load_range(db, yday, now.date(), emp.id)
+
+    def schedule_of(d):
+        return schedules.get((emp.id, d))
+
+    # 先确定这一下打的是哪天的哪个班次（夜班次日早上打的是昨天夜班的下班卡）
+    info = att_calc.resolve_punch(now, emp, settings, schedule_of)
+    day = info["work_date"]
+    # 排了日班/夜班的人只能在有效打卡时段内打卡（班次前后各 2 小时）
+    vf, vt = info.get("valid_from"), info.get("valid_to")
+    if vf and vt and not (vf <= now <= vt):
+        raise HTTPException(400, att_calc.window_error(info))
 
     enabled_from = settings.get("enabled_from")
     if enabled_from and day < enabled_from:
@@ -3355,7 +3384,7 @@ def mp_attendance_clock(
 
     if req.action == "in":
         if row and row.clock_in:
-            raise HTTPException(400, f"今天已经打过上班卡了（{row.clock_in:%H:%M}）")
+            raise HTTPException(400, f"本班次已经打过上班卡了（{row.clock_in:%m-%d %H:%M}）")
         if row is None:
             row = AttendanceRecord(
                 employee_id=emp.id, work_date=day, source=SOURCE_MP, operator_id=emp.id
@@ -3371,7 +3400,7 @@ def mp_attendance_clock(
         if row is None or not row.clock_in:
             raise HTTPException(400, "还没打上班卡，先打上班卡")
         if row.clock_out:
-            raise HTTPException(400, f"今天已经打过下班卡了（{row.clock_out:%H:%M}）")
+            raise HTTPException(400, f"本班次已经打过下班卡了（{row.clock_out:%m-%d %H:%M}）")
         row.clock_out = now
         row.out_lat = req.lat
         row.out_lng = req.lng
