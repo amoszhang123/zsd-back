@@ -17,12 +17,14 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
 import re
 import urllib.error
 import urllib.request
+from datetime import date
 
 # ---------------------------------------------------------------- 字段映射
 
@@ -567,6 +569,273 @@ def ai_map_columns(head_rows: list[list[str]]) -> tuple[dict[str, int], float, s
         return {}, 0.0, f"AI 兜底失败：{exc}"
 
 
+# ---------------------------------------------------------------- 图片文字识别（扫描件/照片）
+
+_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
+
+_VISION_CONTRACT_SYSTEM = """你是合同/采购订单图片识别助手。只输出一个 JSON 对象，不要 Markdown、不要解释。"""
+
+_VISION_CONTRACT_PROMPT = """这是一张客户发来的采购订单/购销合同（可能是扫描件或照片）。请把关键信息识别成 JSON：
+
+{
+  "party_a": "需方/甲方/买方/客户名称（买零件付钱的一方）",
+  "purchase_no": "采购单号/合同编号/订单号/单据编号",
+  "signed_at": "YYYY-MM-DD 或 null",
+  "address": "需方/甲方地址，或合同里的收货地址",
+  "bank_name": "需方/甲方开户行",
+  "bank_account": "需方/甲方银行账号",
+  "tax_no": "需方/甲方税号/统一社会信用代码",
+  "phone": "需方/甲方联系电话（没有就用收货人/联系人电话）",
+  "total_amount": 合计总金额数字,
+  "items": [
+    {
+      "seq": 1,
+      "project_no": "项目号",
+      "brand": "品牌/材质",
+      "product": "产品名称/品名",
+      "material_no": "物料号/物料编码/料号",
+      "model": "型号/规格型号",
+      "unit": "单位",
+      "quantity": 数量数字,
+      "unit_price": 含税单价数字,
+      "amount": 含税金额数字,
+      "delivery": "交期，尽量 YYYY-MM-DD；只有月日时按签订年份补全"
+    }
+  ],
+  "confidence": 0.0-1.0,
+  "warnings": ["不确定或有遮挡的字段说明"]
+}
+
+规则：
+1. 必须区分买卖双方：需方/甲方/买方/客户是采购方（party_a）；供方/乙方/卖方（常见我方公司名，如苏州展晟达精密科技有限公司）不能填进 party_a，也不能把乙方开户行/账号/税号/电话填进 party_a 的字段。合同底部左右两栏时，只取"需方/甲方"那一栏的地址、开户行、账号、税号、电话。
+2. 明细每条对应表格中的一行产品，不要漏行、不要重复表头/合计行/以下空白行。品名、数量、单价、金额、型号务必按原文读取；数字不要带千分位符号。
+3. 没有的字段填 ""（字符串字段）或 null（日期），不要编造。
+4. 总金额没有单独写就填 null。
+5. 只输出 JSON。"""
+
+
+def _pil_to_jpeg_bytes(image, max_width: int = 1800) -> bytes:
+    from PIL import Image
+
+    im = image
+    if im.mode != "RGB":
+        im = im.convert("RGB")
+    if im.width > max_width:
+        h = int(round(im.height * max_width / im.width))
+        im = im.resize((max_width, h), Image.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=88, optimize=True)
+    return buf.getvalue()
+
+
+def _pdf_page_images(content: bytes, max_pages: int = 5) -> list[bytes]:
+    import pdfplumber
+
+    try:
+        pdf = pdfplumber.open(io.BytesIO(content))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(
+            "这个 PDF 打不开：可能已损坏、被加密，或者只是改了个后缀。"
+            "请用原始 PDF 后再导入"
+        ) from exc
+    out: list[bytes] = []
+    with pdf:
+        for page in pdf.pages[:max_pages]:
+            try:
+                image = page.to_image(resolution=200).original
+            except Exception as exc:  # noqa: BLE001
+                raise ValueError(f"PDF 转图片失败：{exc}") from exc
+            out.append(_pil_to_jpeg_bytes(image))
+    return out
+
+
+def _single_image_jpegs(content: bytes) -> list[bytes]:
+    from PIL import Image
+
+    try:
+        image = Image.open(io.BytesIO(content))
+        image.load()
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("这个图片打不开：请换 JPG / PNG 等常见格式原图") from exc
+    return [_pil_to_jpeg_bytes(image)]
+
+
+def _pdf_has_raster_images(content: bytes) -> bool:
+    try:
+        import pdfplumber
+
+        with pdfplumber.open(io.BytesIO(content)) as pdf:
+            return any(bool(page.images) for page in pdf.pages[:5])
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _num_ocr(value) -> float | None:
+    num = _num(value)
+    if num is not None:
+        return num
+    m = re.search(r"-?\d[\d,]*(?:\.\d+)?", str(value or ""))
+    if not m:
+        return None
+    return _num(m.group(0))
+
+
+def _ocr_delivery(value: str, signed_at: str | None) -> str:
+    """图片里交期常写「12月31日」「12/31」，按签订年份补全成 YYYY-MM-DD。"""
+    s = _cell(value)
+    if not s:
+        return ""
+    full = _norm_date(s)
+    if full:
+        return full
+    m = re.match(r"^(\d{1,2})\s*[月/.\-]\s*(\d{1,2})\s*[日号]?$", s)
+    if m:
+        year = (signed_at or "")[:4] or str(date.today().year)
+        return f"{year}-{int(m.group(1)):02d}-{int(m.group(2)):02d}"
+    return s
+
+
+def parse_contract_by_vision(filename: str, content: bytes, ext: str) -> dict:
+    """图片 / 图片型（扫描）PDF 合同 → 视觉模型识别成结构化数据。
+
+    识别结果与规则引擎输出保持同一结构，前端照常预览、人工核对后提交导入。
+    不写入模板沉淀（图片每次版式可能不同，没有稳定的列指纹）。
+    """
+    from app import ai_client, ai_providers
+    from app.config import settings
+
+    if not ai_client.configured(ai_providers.PROVIDER_DEEPSEEK):
+        raise RuntimeError(
+            "合同图片文字识别需要配置视觉模型（DeepSeek）API Key，"
+            "请在服务器 .env 配置 LLM_API_KEY 后重建容器"
+        )
+
+    images = _pdf_page_images(content) if ext == ".pdf" else _single_image_jpegs(content)
+    if not images:
+        raise ValueError("文件里没有可识别的页面")
+
+    merged = {
+        "party_a": "", "purchase_no": "", "signed_at": None,
+        "address": "", "bank_name": "", "bank_account": "", "tax_no": "", "phone": "",
+    }
+    items: list[dict] = []
+    skipped: list[dict] = []
+    warnings: list[str] = []
+    confs: list[float] = []
+    model_total: float | None = None
+
+    for idx, image_bytes in enumerate(images):
+        page_suffix = ""
+        if len(images) > 1:
+            page_suffix = f"\n这是第 {idx + 1}/{len(images)} 页，只识别本页内容；明细跨页时不要重复表头。"
+        prompt = _VISION_CONTRACT_PROMPT + page_suffix
+        obj = None
+        last_err = ""
+        for attempt in range(2):
+            try:
+                obj, _usage = ai_client.chat_image_json(
+                    base64.b64encode(image_bytes).decode("ascii"),
+                    "image/jpeg",
+                    prompt=prompt,
+                    system=_VISION_CONTRACT_SYSTEM,
+                    model=(settings.vision_model or "deepseek-flash").strip(),
+                    temperature=0.0,
+                    max_tokens=4096,
+                    timeout=120,
+                )
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_err = str(exc)
+                if attempt == 0 and ("不是合法 JSON" in last_err or "响应结构异常" in last_err):
+                    continue
+                raise RuntimeError(f"合同图片文字识别失败：{last_err[:300]}") from exc
+        if not isinstance(obj, dict):
+            raise RuntimeError(f"合同图片文字识别失败：{last_err or '模型未返回有效结果'}")
+
+        for key in ("party_a", "purchase_no", "address", "bank_name", "bank_account", "tax_no", "phone"):
+            if not merged[key]:
+                val = _clean_value(_cell(obj.get(key) or ""))
+                if val:
+                    merged[key] = val
+        signed = _norm_date(str(obj.get("signed_at") or ""))
+        if signed and not merged["signed_at"]:
+            merged["signed_at"] = signed
+        if model_total is None:
+            t = _num_ocr(obj.get("total_amount"))
+            if t is not None and t > 0:
+                model_total = round(t, 2)
+        try:
+            confs.append(max(0.0, min(1.0, float(obj.get("confidence") or 0))))
+        except (TypeError, ValueError):
+            pass
+        for w in obj.get("warnings") or []:
+            text = _clean_value(_cell(w))
+            if text and text not in warnings:
+                warnings.append(text)
+
+        for raw in obj.get("items") or []:
+            if not isinstance(raw, dict):
+                continue
+            product = _clean_value(_cell(raw.get("product") or raw.get("name") or ""))
+            if not product:
+                skipped.append({"row": len(items) + 1, "reason": "缺少品名"})
+                continue
+            seq = _num_ocr(raw.get("seq"))
+            qty_val = _num_ocr(raw.get("quantity"))
+            qty = int(round(qty_val)) if qty_val is not None else 0
+            price_val = _num_ocr(raw.get("unit_price"))
+            price = round(price_val, 4) if price_val is not None else 0.0
+            amount_val = _num_ocr(raw.get("amount"))
+            if amount_val is None and qty and price:
+                amount_val = round(qty * price, 2)
+            amount = round(amount_val or 0, 2)
+            items.append({
+                "seq": int(seq) if seq is not None and seq > 0 else 0,
+                "project_no": _clean_value(_cell(raw.get("project_no") or "")),
+                "brand": _clean_value(_cell(raw.get("brand") or "")),
+                "product": product,
+                "material_no": _clean_value(_cell(raw.get("material_no") or "")),
+                "model": _clean_value(_cell(raw.get("model") or "")),
+                "unit": _clean_value(_cell(raw.get("unit") or "")),
+                "quantity": qty,
+                "unit_price": price,
+                "amount": amount,
+                "delivery": _ocr_delivery(raw.get("delivery") or "", merged.get("signed_at")),
+            })
+
+    if not items:
+        raise ValueError("图片里没有识别到工件明细，请换更清晰的图片/PDF 或人工导入")
+
+    # 多页时每页序号可能重新从 1 开始：有重复就整体顺排
+    seqs = [i["seq"] for i in items]
+    if len(set(seqs)) != len(seqs) or any(s <= 0 for s in seqs):
+        for n, item in enumerate(items, start=1):
+            item["seq"] = n
+
+    item_total = round(sum(i["amount"] or 0 for i in items), 2)
+    if model_total is not None and abs(model_total - item_total) > 0.5:
+        warnings.append(
+            f"图片上识别的总金额 ¥{model_total:,.2f} 与明细合计 ¥{item_total:,.2f} 不一致，导入前请核对"
+        )
+    warnings.insert(0, "这份合同是按图片文字识别（OCR）提取的，请重点核对抬头、明细数量、单价与金额后再导入")
+
+    contract = {
+        **merged,
+        "total_amount": item_total,
+        "file_total": model_total,
+        "items": items,
+        "skipped": skipped,
+        "warnings": warnings,
+        "sheet_name": "图片识别",
+        "engine": "vision",
+        "confidence": round(sum(confs) / len(confs), 2) if confs else 0.85,
+        "fingerprint": "",
+        "header_row": 0,
+        "columns": {},
+    }
+    return contract
+
+
 # ---------------------------------------------------------------- 模板沉淀
 
 _DIGIT_RE = re.compile(r"\d")
@@ -604,22 +873,22 @@ def parse_contract_file(
     由调用方注入，解析层不碰数据库（便于单测）。
     """
     lower = filename.lower()
-    # 2026-12-24 起合同导入入口只收 PDF（前后端同口径）；历史 Excel 解析分支保留备查
+    ext = "." + lower.rsplit(".", 1)[-1] if "." in lower else ""
+    # 图片文件直接走视觉识别（照片/截图），不依赖 PDF 文本层
+    if ext in _IMAGE_EXTS:
+        return parse_contract_by_vision(filename, content, ext)
     if not lower.endswith(".pdf"):
         if lower.endswith((".xlsx", ".xlsm")):
-            raise ValueError("合同导入仅支持 PDF 文件（文本型），不再接受 Excel")
+            raise ValueError("合同导入仅支持 PDF 或图片文件，不再接受 Excel")
         if lower.endswith(".xls"):
-            raise ValueError("不支持老式 .xls，合同导入仅支持 PDF 文件（文本型）")
-        raise ValueError("合同导入只支持 PDF 文件（文本型）")
-    if lower.endswith((".xlsx", ".xlsm")):
-        grid, sheet = grid_from_xlsx(content)
-    elif lower.endswith(".pdf"):
-        grid, sheet = grid_from_pdf(content)
-    elif lower.endswith(".xls"):
-        raise ValueError("不支持老式 .xls，请另存为 .xlsx 或 PDF 后再导入")
-    else:
-        raise ValueError("只支持 .xlsx / .xlsm / .pdf")
+            raise ValueError("不支持老式 .xls，合同导入支持 PDF 或图片文件")
+        raise ValueError("合同导入只支持 PDF / JPG / PNG 等图片文件")
 
+    grid, sheet = grid_from_pdf(content)
+    text_chars = sum(len(str(c or "")) for row in grid for c in row)
+    # 扫描件/图片型 PDF：几乎抽不出文字且页面里有图片 → 视觉模型识别
+    if (not grid or text_chars < 200) and _pdf_has_raster_images(content):
+        return parse_contract_by_vision(filename, content, ".pdf")
     if not grid:
         raise ValueError("文件里没有可读内容")
 
